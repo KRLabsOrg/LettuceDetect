@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 import weakref
@@ -12,12 +13,19 @@ from typing import Any
 
 import torch
 from huggingface_hub import try_to_load_from_cache
+from huggingface_hub.errors import HFValidationError
+from huggingface_hub.utils import validate_repo_id
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from transformers import AutoModelForTokenClassification, AutoTokenizer
 
 from lettucedetect.datasets.hallucination_dataset import HallucinationDataset
 from lettucedetect.detectors.base import BaseDetector
-from lettucedetect.detectors.errors import ConfigurationError, LettuceDetectError, UpstreamError
+from lettucedetect.detectors.errors import (
+    ConfigurationError,
+    InvalidInputError,
+    LettuceDetectError,
+    UpstreamError,
+)
 from lettucedetect.detectors.prompt_utils import LANG_TO_PASSAGE, PromptUtils
 from lettucedetect.detectors.types import (
     BatchResult,
@@ -53,9 +61,36 @@ def _resolved_commit(model_id: str, loader_kwargs: dict[str, Any]) -> str | None
 # Makes two racing first calls get the same scoring lock.
 _LOCK_GUARD = threading.Lock()
 # One scoring lock per tokenizer, by id(tokenizer). A fast tokenizer fails with "Already borrowed"
-# when two threads use it at once, also through two detectors. An entry lives as long as a
-# detector holds its lock, and that detector holds the tokenizer, so an id is never reused.
+# when two threads use it at once, also through two detectors or a detector and a typer. An entry
+# lives as long as a detector or typer holds its lock, and that holder holds the tokenizer, so an
+# id is never reused.
 _TOKENIZER_LOCKS: weakref.WeakValueDictionary[int, threading.RLock] = weakref.WeakValueDictionary()
+
+
+def _tokenizer_lock(holder: Any) -> threading.RLock:  # noqa: ANN401
+    """Return the scoring lock of a detector or typer, taking it on first use (not in ``__init__``).
+
+    Detectors and typers built on the same tokenizer share one lock. The holder keeps it in
+    ``_scoring_lock``.
+    """
+    lock = vars(holder).get("_scoring_lock")
+    if lock is None:
+        with _LOCK_GUARD:
+            lock = vars(holder).get("_scoring_lock")
+            if lock is None:
+                lock = _TOKENIZER_LOCKS.get(id(holder.tokenizer))
+                if lock is None:
+                    lock = threading.RLock()
+                    _TOKENIZER_LOCKS[id(holder.tokenizer)] = lock
+                holder._scoring_lock = lock
+    return lock
+
+
+def _state_without_lock(holder: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Return the state to pickle or copy: a lock cannot be pickled, and a copy takes its own."""
+    state = vars(holder).copy()
+    state.pop("_scoring_lock", None)
+    return state
 
 
 def _resolve_taxonomy(
@@ -72,19 +107,26 @@ def _resolve_taxonomy(
 def _model_load_error(model_id: str, is_local: bool) -> ConfigurationError | UpstreamError:
     """Build the error for a model that could not be loaded; the caller chains the cause.
 
-    A local path is the caller's configuration, a hub id is an upstream failure. The message
-    never carries the loader's own text, which may hold paths or tokens.
+    A local path is the caller's configuration, a hub id is an upstream failure. A ``model_id``
+    that is not a directory and cannot be a hub id is a local path that does not exist. The
+    message never carries the loader's own text, which may hold paths or tokens.
     """
+    if not is_local:
+        try:
+            validate_repo_id(model_id)
+        except HFValidationError:
+            is_local = True
     if is_local:
         return ConfigurationError(
             "The model could not be loaded from the local path. Check that model_id "
-            "is a directory with a saved model and tokenizer.",
+            "is an existing directory with a saved model and tokenizer.",
             code="model_load_failed",
             param="model_id",
         )
     return UpstreamError(
         f"The model {model_id!r} could not be loaded. Check the id, the network or "
-        "HF_HUB_OFFLINE setting and your access to the repository.",
+        "HF_HUB_OFFLINE setting and your access to the repository. If model_id is a local "
+        "path, check that the directory exists.",
         code="model_load_failed",
         service="huggingface",
     )
@@ -94,6 +136,16 @@ def _model_load_error(model_id: str, is_local: bool) -> ConfigurationError | Ups
 # environment, not one repository, so the typing head is loaded with the same ones. ``revision``
 # is left out on purpose: it names a revision of the encoder's repository, not of the head's.
 _HEAD_LOADER_KWARGS = ("cache_dir", "local_files_only", "token")
+
+
+def _invalid_output_error() -> UpstreamError:
+    """Build the error for model output that is no valid result; the caller chains the cause."""
+    return UpstreamError(
+        "The model returned scores or offsets that do not form a valid result. Check that "
+        "the model is a token classifier for this tokenizer and that its weights are intact.",
+        code="invalid_model_output",
+        service="encoder",
+    )
 
 
 def _head_loader_kwargs(loader_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -313,7 +365,8 @@ class EncoderDetector(BaseDetector):
         try:
             tokenizer = AutoTokenizer.from_pretrained(model_id, **loader_kwargs)
             model = AutoModelForTokenClassification.from_pretrained(model_id, **loader_kwargs)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            # The loaders raise ValueError for a directory that holds no model they know.
             raise _model_load_error(model_id, is_local) from exc
         device, typer = _finish_load(
             model, device, taxonomy_head, categories, subcategories, loader_kwargs
@@ -343,19 +396,13 @@ class EncoderDetector(BaseDetector):
     def _get_scoring_lock(self) -> threading.RLock:
         """Return the scoring lock, taking it on first use (not in ``__init__``).
 
-        Detectors built on the same tokenizer share one lock.
+        Detectors and typers built on the same tokenizer share one lock.
         """
-        lock = vars(self).get("_scoring_lock")
-        if lock is None:
-            with _LOCK_GUARD:
-                lock = vars(self).get("_scoring_lock")
-                if lock is None:
-                    lock = _TOKENIZER_LOCKS.get(id(self.tokenizer))
-                    if lock is None:
-                        lock = threading.RLock()
-                        _TOKENIZER_LOCKS[id(self.tokenizer)] = lock
-                    self._scoring_lock = lock
-        return lock
+        return _tokenizer_lock(self)
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the state to pickle or copy, without the scoring lock."""
+        return _state_without_lock(self)
 
     # ------------------------------------------------------------------
     # Detection
@@ -399,11 +446,14 @@ class EncoderDetector(BaseDetector):
     ) -> list[BatchResult]:
         """Score many requests in padded groups of ``batch_size``, one forward pass per group.
 
-        Each result equals what :meth:`detect` returns for that request. A request whose sources
-        need several passage groups is scored on its own, as ``detect`` scores it. The scoring
+        Each result equals what :meth:`detect` returns for that request, up to floating-point
+        noise: a padded forward pass can move a score in its last digits, and in half precision
+        that can flip a token whose score is near 0.5. A request whose sources need several
+        passage groups is scored on its own, as ``detect`` scores it. A tokenizer without a pad
+        token, or one that pads on the left, gets one forward pass per request. The scoring
         lock is held for the whole batch, so a batch and single calls never score at the same
         time. A typed error raised while a padded group is scored is the result of every request
-        of that group.
+        of that group; a request that fails before scoring fails alone.
 
         :param requests: the requests, any mix of ``SourcesInput`` and ``PromptInput``.
         :param min_score: drop spans scored below this value, in ``[0, 1]``. Tokens are kept.
@@ -432,9 +482,19 @@ class EncoderDetector(BaseDetector):
         scored = [[] for _ in requests]
         scoring_ms = [0.0] * len(requests)
         with self._get_scoring_lock():
-            prepared = [self._prompts_and_units(request) for request in requests]
-            # Without right padding a group of one needs no padding at all.
-            batch_size = self.batch_size if self.tokenizer.padding_side == "right" else 1
+            prepared: list[tuple[list[str], dict[str, int]]] = []
+            for i, request in enumerate(requests):
+                try:
+                    prepared.append(self._prompts_and_units(request))
+                except LettuceDetectError as exc:
+                    # No prompts: the request joins no group and keeps its error.
+                    scored[i] = exc
+                    prepared.append(([], {}))
+            # Without a pad token or right padding nothing is padded: groups of one.
+            can_pad = (
+                self.tokenizer.pad_token is not None and self.tokenizer.padding_side == "right"
+            )
+            batch_size = self.batch_size if can_pad else 1
             single = [i for i, (prompts, _) in enumerate(prepared) if len(prompts) == 1]
             groups = [single[i : i + batch_size] for i in range(0, len(single), batch_size)]
             groups += [[i] for i, (prompts, _) in enumerate(prepared) if len(prompts) > 1]
@@ -487,8 +547,21 @@ class EncoderDetector(BaseDetector):
 
         :param request: the sources (or prompt) and the answer to check.
         :returns: one prompt per passage group, and the usage units.
+        :raises InvalidInputError: (``input_too_long``) the answer does not fit in ``max_length``.
         """
         answer = request.answer
+        answer_tokens = self.tokenizer(answer, add_special_tokens=False, return_tensors="pt")[
+            "input_ids"
+        ].shape[1]
+        # Only the prompt is truncated, and the tokenizer keeps at least one token of it.
+        limit = self.max_length - self.tokenizer.num_special_tokens_to_add(pair=True) - 1
+        if answer_tokens > limit:
+            raise InvalidInputError(
+                f"The answer has {answer_tokens} tokens, but at most {limit} fit in "
+                f"max_length={self.max_length}; pass a shorter answer or raise max_length.",
+                code="input_too_long",
+                param="request",
+            )
         units: dict[str, int] = {"answer_chars": len(answer)}
         if isinstance(request, SourcesInput):
             context = [chunk.text for chunk in request.sources]
@@ -546,6 +619,9 @@ class EncoderDetector(BaseDetector):
             if len(scored) == 1
             else self._max_aggregate([group_tokens for group_tokens, _, _ in scored])
         )
+        if any(math.isnan(token["prob"]) for token in tokens):
+            # NaN compares false with every threshold, so it would read as "no hallucination".
+            raise _invalid_output_error()
         span_items = self._spans_from_scored_tokens(tokens, answer)
         typing_ms = 0.0
         if self.typer is not None and span_items:
@@ -554,17 +630,36 @@ class EncoderDetector(BaseDetector):
             typer_started = time.perf_counter()
             span_items = self.typer.type_spans(answer, self._typer_context(request), span_items)
             typing_ms = (time.perf_counter() - typer_started) * 1000
-        spans = [
-            DetectedSpan(
-                start=item["start"],
-                end=item["end"],
-                text=item["text"],
-                score=item["confidence"],
-                category=item.get("category"),
-                subcategory=item.get("subcategory"),
+        try:
+            spans = [
+                DetectedSpan(
+                    start=item["start"],
+                    end=item["end"],
+                    text=item["text"],
+                    score=item["confidence"],
+                    category=item.get("category"),
+                    subcategory=item.get("subcategory"),
+                )
+                for item in span_items
+            ]
+            token_scores = (
+                [
+                    TokenScore(
+                        token=t["token"],
+                        start=t["start"],
+                        end=t["end"],
+                        score=t["prob"],
+                        flagged=t["pred"] == 1,
+                    )
+                    for t in tokens
+                    # Special tokens such as the trailing [SEP] are zero-width: not answer tokens.
+                    if t["end"] > t["start"]
+                ]
+                if include_tokens
+                else None
             )
-            for item in span_items
-        ]
+        except ValidationError as exc:
+            raise _invalid_output_error() from exc
         logger.debug(
             "detect finished: spans=%d answer_tokens=%d input_tokens=%d groups=%d "
             "truncated=%s scoring_ms=%.1f typed=%s typing_ms=%.1f",
@@ -576,22 +671,6 @@ class EncoderDetector(BaseDetector):
             scoring_ms,
             self.typer is not None,
             typing_ms,
-        )
-        token_scores = (
-            [
-                TokenScore(
-                    token=t["token"],
-                    start=t["start"],
-                    end=t["end"],
-                    score=t["prob"],
-                    flagged=t["pred"] == 1,
-                )
-                for t in tokens
-                # Special tokens such as the trailing [SEP] are zero-width: not answer tokens.
-                if t["end"] > t["start"]
-            ]
-            if include_tokens
-            else None
         )
         warnings = (
             [
@@ -992,7 +1071,7 @@ class EncoderDetector(BaseDetector):
             answers,
             truncation="only_first",
             max_length=self.max_length,
-            padding=True,
+            padding=len(prompts) > 1,
             return_offsets_mapping=True,
             return_tensors="pt",
             add_special_tokens=True,

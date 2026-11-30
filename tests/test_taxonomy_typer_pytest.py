@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
+import pickle
 import socket
 import threading
 import time
@@ -47,7 +49,8 @@ class _StubEncoder:
 
     def __call__(self, input_ids, attention_mask):
         self.calls += 1
-        hidden = torch.arange(input_ids.numel() * 8, dtype=torch.float).reshape(*input_ids.shape, 8)
+        hidden = torch.arange(input_ids.numel() * 8, dtype=torch.float, device=input_ids.device)
+        hidden = hidden.reshape(*input_ids.shape, 8)
         return SimpleNamespace(last_hidden_state=hidden)
 
 
@@ -177,6 +180,13 @@ def test_from_pretrained_builds_a_typer_and_passes_device_and_kwargs(head_loader
     assert typer.model_id == "org/head"
 
 
+def test_from_pretrained_takes_max_length(head_loaders):
+    _, _, model_loader = head_loaders
+    assert TaxonomyTyper.from_pretrained("org/head").max_length == 1024
+    assert TaxonomyTyper.from_pretrained("org/head", max_length=64).max_length == 64
+    assert "max_length" not in model_loader.call_args.kwargs
+
+
 def test_hub_id_reports_the_resolved_commit(head_loaders, offline_cache):
     typer = TaxonomyTyper.from_pretrained("org/head", cache_dir=str(offline_cache))
     assert typer.model_version == SHA_HEAD
@@ -247,6 +257,17 @@ def test_loader_failure_for_a_local_path_is_a_configuration_error(head_loaders, 
     assert (exc.value.code, exc.value.param) == ("model_load_failed", "model_id")
     assert "secret detail" not in str(exc.value)
     assert isinstance(exc.value.__cause__, OSError)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_a_bad_local_path_is_a_configuration_error(offline_cache, tmp_path, missing):
+    """The real loaders run here: they read only the local folder."""
+    path = tmp_path / "missing" if missing else tmp_path
+    with pytest.raises(ConfigurationError) as exc:
+        TaxonomyTyper.from_pretrained(str(path))
+    assert (exc.value.code, exc.value.param) == ("model_load_failed", "model_id")
+    assert str(tmp_path) not in str(exc.value)
+    assert isinstance(exc.value.__cause__, OSError if missing else ValueError)
 
 
 # ----------------------------------------------------------------------
@@ -364,13 +385,36 @@ def test_concurrent_type_spans_calls_run_one_at_a_time(local_wordpiece_tokenizer
     assert all(r[0]["category"] == "pricing_claim" for r in results)
 
 
-def test_the_typing_lock_is_per_typer_and_reentrant(local_wordpiece_tokenizer):
+def test_the_typing_lock_is_per_tokenizer_and_reentrant(local_wordpiece_tokenizer):
+    # A fast tokenizer fails with "Already borrowed" when a typer and a detector use it at once.
+    other_tokenizer = copy.deepcopy(local_wordpiece_tokenizer)
     first = TaxonomyTyper(_StubEncoder(), local_wordpiece_tokenizer)
     second = TaxonomyTyper(_StubEncoder(), local_wordpiece_tokenizer)
+    detector = EncoderDetector(_stub_model(), local_wordpiece_tokenizer)
     assert first._get_scoring_lock() is first._get_scoring_lock()
-    assert first._get_scoring_lock() is not second._get_scoring_lock()
+    assert first._get_scoring_lock() is second._get_scoring_lock()
+    assert first._get_scoring_lock() is detector._get_scoring_lock()
+    assert (
+        TaxonomyTyper(_StubEncoder(), other_tokenizer)._get_scoring_lock()
+        is not first._get_scoring_lock()
+    )
     with first._get_scoring_lock(), first._get_scoring_lock():
         pass
+
+
+@pytest.mark.parametrize("clone", [copy.deepcopy, lambda typer: pickle.loads(pickle.dumps(typer))])  # noqa: S301
+def test_a_used_typer_can_be_pickled_and_copied(local_wordpiece_tokenizer, clone):
+    typer = TaxonomyTyper(
+        _StubEncoder(), local_wordpiece_tokenizer, categories=CATS, subcategories=SUBS
+    )
+
+    def run(target: TaxonomyTyper) -> list[dict]:
+        return target.type_spans("the capital", "paris", [{"start": 0, "end": 3}])
+
+    expected = run(typer)
+    twin = clone(typer)
+    assert run(twin) == expected
+    assert twin._get_scoring_lock() is not typer._get_scoring_lock()
 
 
 # ----------------------------------------------------------------------
@@ -442,6 +486,9 @@ def test_the_old_call_takes_a_path_and_raises_the_loader_error(head_loaders, tmp
     assert typer.model_id == str(tmp_path)
     tok_loader.side_effect = OSError("gone")
     with pytest.warns(LettuceDetectDeprecationWarning), pytest.raises(OSError, match="gone"):
+        TaxonomyTyper("org/head")
+    tok_loader.side_effect = ValueError("no model here")
+    with pytest.warns(LettuceDetectDeprecationWarning), pytest.raises(ValueError, match="no model"):
         TaxonomyTyper("org/head")
 
 

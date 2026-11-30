@@ -23,10 +23,11 @@ from transformers import AutoModel, AutoTokenizer
 
 from lettucedetect.detectors._deprecation import _UNSET, _message, _warn
 from lettucedetect.detectors.encoder import (
-    _LOCK_GUARD,
     _log_model_loaded,
     _model_load_error,
     _resolved_commit,
+    _state_without_lock,
+    _tokenizer_lock,
 )
 from lettucedetect.detectors.errors import LettuceDetectError
 from lettucedetect.prompts.generative import CATEGORY_DESCRIPTIONS, SUBCATEGORY_DESCRIPTIONS
@@ -67,8 +68,9 @@ class TaxonomyTyper:
     Built from an encoder and tokenizer the caller already holds, so construction downloads
     nothing. :meth:`from_pretrained` is where a model name becomes a model.
 
-    Typing runs under one private lock, so concurrent calls on one typer (for example from
-    ``adetect`` worker threads, or from several detectors sharing it) run one at a time.
+    Typing runs under the scoring lock of its tokenizer, so concurrent calls on one typer (for
+    example from ``adetect`` worker threads, or from several detectors sharing it) run one at a
+    time, and so do typing and scoring of a detector built on the same tokenizer object.
 
     Example, loading the typing head once at startup and giving it to an encoder::
 
@@ -163,7 +165,7 @@ class TaxonomyTyper:
                 )
             except LettuceDetectError as exc:
                 # The old call raised the loader's own error.
-                if isinstance(exc.__cause__, OSError):
+                if isinstance(exc.__cause__, (OSError, ValueError)):
                     raise exc.__cause__
                 raise
             vars(self).update(vars(loaded))
@@ -205,6 +207,7 @@ class TaxonomyTyper:
         device: torch.device | str | None = None,
         categories: dict[str, str] | None = None,
         subcategories: dict[str, str] | None = None,
+        max_length: int = 1024,
         model_version: str | None = None,
         **loader_kwargs: Any,  # noqa: ANN401
     ) -> TaxonomyTyper:
@@ -217,6 +220,7 @@ class TaxonomyTyper:
         :param device: device for the encoder; CUDA when available, else CPU, when ``None``.
         :param categories: custom category labels, see the class docstring.
         :param subcategories: custom subcategory labels.
+        :param max_length: max tokens for the ``answer + context`` input.
         :param model_version: version reported in ``usage`` for a local path. For a hub id the
             resolved commit is used and this is only the fallback.
         :param loader_kwargs: passed to both ``from_pretrained`` loaders.
@@ -228,7 +232,8 @@ class TaxonomyTyper:
         try:
             tokenizer = AutoTokenizer.from_pretrained(model_id, **loader_kwargs)
             encoder = AutoModel.from_pretrained(model_id, **loader_kwargs)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            # The loaders raise ValueError for a directory that holds no model they know.
             raise _model_load_error(model_id, is_local) from exc
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         encoder = encoder.to(device).eval()
@@ -240,6 +245,7 @@ class TaxonomyTyper:
             tokenizer,
             categories=categories,
             subcategories=subcategories,
+            max_length=max_length,
             model_id=model_id,
             model_version=version,
         )
@@ -261,15 +267,15 @@ class TaxonomyTyper:
         return torch.nn.functional.normalize((h * m).sum(1) / m.sum(1).clamp(min=1), dim=-1)
 
     def _get_scoring_lock(self) -> threading.RLock:
-        """Return the typing lock, creating it on first use (not in ``__init__``)."""
-        lock = vars(self).get("_scoring_lock")
-        if lock is None:
-            with _LOCK_GUARD:
-                lock = vars(self).get("_scoring_lock")
-                if lock is None:
-                    lock = threading.RLock()
-                    self._scoring_lock = lock
-        return lock
+        """Return the typing lock, taking it on first use (not in ``__init__``).
+
+        It is the scoring lock of the tokenizer, shared with every detector and typer built on it.
+        """
+        return _tokenizer_lock(self)
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the state to pickle or copy, without the typing lock."""
+        return _state_without_lock(self)
 
     @torch.no_grad()
     def type_spans(self, answer: str, context: str, spans: list[dict]) -> list[dict]:

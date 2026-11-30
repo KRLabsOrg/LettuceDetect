@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
+import pickle
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from lettucedetect.detectors.encoder import EncoderConfig, EncoderDetector
-from lettucedetect.detectors.errors import ConfigurationError
+from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError, UpstreamError
 from lettucedetect.detectors.prompt_utils import PromptUtils
 from lettucedetect.detectors.types import Chunk, PromptInput, SourcesInput
 from tests.detector_contract import DetectorContract
@@ -806,8 +809,6 @@ async def test_gathered_adetect_and_adetect_batch_equal_sequential_and_never_ove
 def test_typed_error_while_scoring_a_group_is_the_result_of_that_group_only(
     local_wordpiece_tokenizer,
 ):
-    from lettucedetect.detectors.errors import UpstreamError
-
     error = UpstreamError("the stub failed", code="upstream_unavailable", service="stub")
     calls = []
 
@@ -827,8 +828,6 @@ def test_typed_error_while_scoring_a_group_is_the_result_of_that_group_only(
 
 
 def test_batch_with_a_left_padding_tokenizer_equals_single_calls(local_wordpiece_tokenizer):
-    import copy
-
     tokenizer = copy.deepcopy(local_wordpiece_tokenizer)
     tokenizer.padding_side = "left"
     det = _batch_detector(tokenizer, 4)
@@ -875,3 +874,139 @@ def test_batch_logs_counts_and_no_customer_text(local_wordpiece_tokenizer, caplo
     )
     for request in requests:
         assert not any(request.answer in m for m in messages)
+
+
+def test_batch_with_a_tokenizer_without_a_pad_token_equals_single_calls(local_wordpiece_tokenizer):
+    tokenizer = copy.deepcopy(local_wordpiece_tokenizer)
+    tokenizer.pad_token = None
+    det = _batch_detector(tokenizer, 4)
+    requests = _single_group_requests(5)
+    expected = [det.detect(request) for request in requests]
+    det.model.reset_mock()
+    assert [result.get_or_raise() for result in det.detect_batch(requests)] == expected
+    assert det.model.call_count == 5  # nothing can be padded, so one pass per request
+
+
+# -- an answer that does not fit in max_length ----------------------------------------------
+
+LONG_ANSWER_MAX_LENGTH = 16
+# max_length minus [CLS], two [SEP] and the one prompt token the tokenizer keeps.
+LONGEST_ANSWER = " ".join(["paris"] * 12)
+TOO_LONG_ANSWER = " ".join(["paris"] * 13)
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        PromptInput(prompt="the capital of france", answer=TOO_LONG_ANSWER),
+        _sources(["the capital of france"], TOO_LONG_ANSWER, "word ?"),
+    ],
+)
+def test_an_answer_that_does_not_fit_is_an_invalid_input(local_wordpiece_tokenizer, request_):
+    det = _detector(local_wordpiece_tokenizer, max_length=LONG_ANSWER_MAX_LENGTH)
+    with pytest.raises(InvalidInputError) as exc:
+        det.detect(request_)
+    assert (exc.value.code, exc.value.param) == ("input_too_long", "request")
+    assert "paris" not in str(exc.value)
+    det.model.assert_not_called()
+
+
+def test_the_longest_answer_that_fits_is_scored(local_wordpiece_tokenizer):
+    det = _detector(local_wordpiece_tokenizer, max_length=LONG_ANSWER_MAX_LENGTH)
+    result = det.detect(PromptInput(prompt="the capital of france", answer=LONGEST_ANSWER))
+    assert _warning_codes(result) == ["input_truncated"]
+    assert result.usage[0].units["input_tokens"] == LONG_ANSWER_MAX_LENGTH
+
+
+def test_an_answer_that_does_not_fit_fails_alone_in_a_batch(local_wordpiece_tokenizer):
+    det = _batch_detector(local_wordpiece_tokenizer, 16, max_length=LONG_ANSWER_MAX_LENGTH)
+    ok = PromptInput(prompt="the capital of france", answer="paris is the capital")
+    too_long = PromptInput(prompt="the capital of france", answer=TOO_LONG_ANSWER)
+    expected = det.detect(ok)
+    det.model.reset_mock()
+
+    results = det.detect_batch([ok, too_long, ok])
+
+    assert [result.ok for result in results] == [True, False, True]
+    assert (results[0].detection, results[2].detection) == (expected, expected)
+    assert isinstance(results[1].error, InvalidInputError)
+    assert results[1].error.code == "input_too_long"
+    sizes = [call.kwargs["input_ids"].shape[0] for call in det.model.call_args_list]
+    assert sizes == [2]  # the two requests that fit still share one padded pass
+
+
+# -- model output that is no valid result ---------------------------------------------------
+
+PARIS_ID = 10
+
+
+def _nan_for_paris(input_ids=None, attention_mask=None, **kwargs):
+    """Stub logits, but NaN for every row that holds the token ``paris``."""
+    output = _stub_forward(input_ids=input_ids, attention_mask=attention_mask)
+    output.logits[(input_ids == PARIS_ID).any(dim=1)] = float("nan")
+    return output
+
+
+def _nan_detector(tokenizer) -> EncoderDetector:
+    return EncoderDetector(MagicMock(side_effect=_nan_for_paris), tokenizer, model_id="stub")
+
+
+@pytest.mark.parametrize("include_tokens", [False, True])
+def test_nan_scores_are_an_upstream_error(local_wordpiece_tokenizer, include_tokens):
+    det = _nan_detector(local_wordpiece_tokenizer)
+    with pytest.raises(UpstreamError) as exc:
+        det.detect(
+            PromptInput(prompt="the capital", answer="paris word"), include_tokens=include_tokens
+        )
+    assert (exc.value.code, exc.value.service) == ("invalid_model_output", "encoder")
+    assert "paris" not in str(exc.value)
+
+
+def test_nan_scores_fail_only_their_request_in_a_batch(local_wordpiece_tokenizer):
+    det = _nan_detector(local_wordpiece_tokenizer)
+    ok = PromptInput(prompt="the capital", answer="word answer word")
+    expected = det.detect(ok)
+    results = det.detect_batch([ok, PromptInput(prompt="the capital", answer="paris word"), ok])
+    assert [result.ok for result in results] == [True, False, True]
+    assert (results[0].detection, results[2].detection) == (expected, expected)
+    assert results[1].error.code == "invalid_model_output"
+
+
+def test_a_span_that_fails_validation_is_an_upstream_error(local_wordpiece_tokenizer):
+    class BadOffsets(_Typer):
+        def type_spans(self, answer, context, spans):
+            for span in spans:
+                span["end"] = len(answer) + 5
+            return spans
+
+    det = _typed(local_wordpiece_tokenizer, BadOffsets())
+    request = _sources(*PREDICT_INPUTS[0])
+    assert _typed(local_wordpiece_tokenizer).detect(request).spans
+    with pytest.raises(UpstreamError) as exc:
+        det.detect(request)
+    assert (exc.value.code, exc.value.service) == ("invalid_model_output", "encoder")
+    assert type(exc.value.__cause__).__name__ == "ValidationError"
+    results = det.detect_batch([request, ZERO_SPAN_REQUEST])
+    assert [result.ok for result in results] == [False, True]
+
+
+# -- pickling and copying -------------------------------------------------------------------
+
+
+class _PlainModel:
+    """The stub model as a plain class: a ``MagicMock`` cannot be pickled."""
+
+    def __call__(self, input_ids=None, attention_mask=None, **kwargs):
+        return SimpleNamespace(logits=_stub_forward(input_ids=input_ids).logits)
+
+
+@pytest.mark.parametrize("clone", [copy.deepcopy, lambda det: pickle.loads(pickle.dumps(det))])  # noqa: S301
+def test_a_used_detector_can_be_pickled_and_copied(local_wordpiece_tokenizer, clone):
+    det = EncoderDetector(_PlainModel(), local_wordpiece_tokenizer, model_id="stub-encoder")
+    request = _sources(*PREDICT_INPUTS[0])
+    expected = det.detect(request)
+    twin = clone(det)
+    assert twin.detect(request) == expected
+    assert twin.tokenizer is not det.tokenizer
+    assert twin._get_scoring_lock() is not det._get_scoring_lock()
+    assert det.detect(request) == expected
