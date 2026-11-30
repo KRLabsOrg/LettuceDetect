@@ -121,7 +121,16 @@ def test_no_key_sends_no_authorization_header(mock_transport):
 
 @pytest.mark.parametrize(
     ("kwargs", "param"),
-    [({"base_url": " "}, "base_url"), ({"model": ""}, "model"), ({"timeout": 0}, "timeout")],
+    [
+        ({"base_url": " "}, "base_url"),
+        ({"base_url": "localhost:8001"}, "base_url"),
+        ({"base_url": "vela.test/api"}, "base_url"),
+        ({"base_url": "ftp://vela.test"}, "base_url"),
+        ({"base_url": "http://"}, "base_url"),
+        ({"base_url": "http://[::1"}, "base_url"),
+        ({"model": ""}, "model"),
+        ({"timeout": 0}, "timeout"),
+    ],
 )
 def test_invalid_options_raise_configuration_error(kwargs, param):
     options = {"base_url": BASE_URL, "model": MODEL, **kwargs}
@@ -168,6 +177,24 @@ def test_invalid_options_raise_configuration_error(kwargs, param):
             7.0,
         ),
         (httpx.Response(429), UpstreamError, "rate_limited", True, None),
+        (
+            httpx.Response(429, headers={"Retry-After": "0"}),
+            UpstreamError,
+            "rate_limited",
+            True,
+            0.0,
+        ),
+        *(
+            (
+                httpx.Response(status, headers={"Retry-After": value}),
+                UpstreamError,
+                code,
+                True,
+                None,
+            )
+            for status, code in ((429, "rate_limited"), (503, "server_error"))
+            for value in ("-5", "nan", "inf", "-inf", "Wed, 21 Oct 2026 07:28:00 GMT")
+        ),
         (httpx.Response(503, text=SECRET), UpstreamError, "server_error", True, None),
         (
             httpx.Response(
@@ -222,6 +249,40 @@ def test_transport_failures_raise_retryable_upstream_errors(raised, code):
     assert exc.value.__cause__ is raised
 
 
+def test_a_reply_that_cannot_be_decoded_raises_invalid_model_output():
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=b"not gzip")
+
+    with pytest.raises(UpstreamError) as exc:
+        _client(handle).system_one(state=STATE, questions=QUESTIONS)
+    assert (exc.value.code, exc.value.service, exc.value.retryable) == (
+        "invalid_model_output",
+        "vela",
+        False,
+    )
+    assert isinstance(exc.value.__cause__, httpx.DecodingError)
+
+
+def test_a_redirect_loop_raises_request_rejected():
+    http = httpx.Client(
+        base_url=BASE_URL,
+        follow_redirects=True,
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(307, headers={"Location": "/v1/systemone"})
+        ),
+    )
+    with pytest.raises(UpstreamError) as exc:
+        SystemOneClient(BASE_URL, model=MODEL, http_client=http).system_one(
+            state=STATE, questions=QUESTIONS
+        )
+    assert (exc.value.code, exc.value.service, exc.value.retryable) == (
+        "request_rejected",
+        "vela",
+        False,
+    )
+    assert isinstance(exc.value.__cause__, httpx.TooManyRedirects)
+
+
 # -- the detector over a server -------------------------------------------------------------
 
 
@@ -273,11 +334,22 @@ def test_local_models_still_run_one_call_at_a_time():
     assert _served_detector()._lock_calls is False
 
 
-def test_close_closes_the_http_client():
-    client = _client(_served(FakeVela()))
+def test_close_closes_the_http_client_it_built(mock_transport):
+    client = SystemOneClient(BASE_URL, model=MODEL)
     with client:
         pass
     assert client._http.is_closed
+
+
+def test_close_leaves_a_given_http_client_open():
+    http = httpx.Client(base_url=BASE_URL, transport=httpx.MockTransport(_served(FakeVela())))
+    with SystemOneClient(BASE_URL, model=MODEL, http_client=http) as client:
+        pass
+    client.close()
+    assert not http.is_closed
+    VelaDetector(client, model_id=MODEL).close()
+    assert not http.is_closed
+    http.close()
 
 
 def test_detector_close_closes_the_client_from_server(mock_transport):
