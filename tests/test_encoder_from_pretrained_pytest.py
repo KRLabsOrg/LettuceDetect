@@ -196,3 +196,34 @@ def test_loader_failure_for_a_local_path_is_a_configuration_error(loaders, tmp_p
     assert (exc.value.code, exc.value.param) == ("model_load_failed", "model_id")
     assert "secret detail" not in str(exc.value)
     assert isinstance(exc.value.__cause__, OSError)
+
+
+@pytest.mark.parametrize(
+    ("config", "cause"),
+    [
+        (None, ValueError),  # an empty folder
+        ('{"model_type": "no-such-model"}', ValueError),
+        ("missing", OSError),  # no folder at all
+    ],
+)
+def test_a_bad_local_path_is_a_configuration_error(offline_cache, tmp_path, config, cause):
+    """The real loaders run here: they read only the local folder."""
+    path = tmp_path / "model"
+    if config != "missing":
+        path.mkdir()
+        if config is not None:
+            (path / "config.json").write_text(config)
+    with pytest.raises(ConfigurationError) as exc:
+        EncoderDetector.from_pretrained(str(path))
+    assert (exc.value.code, exc.value.param) == ("model_load_failed", "model_id")
+    assert "local path" in str(exc.value)
+    assert str(tmp_path) not in str(exc.value)
+    assert isinstance(exc.value.__cause__, cause)
+
+
+def test_a_missing_folder_that_reads_like_a_hub_id_names_both_causes(offline_cache):
+    with pytest.raises(UpstreamError) as exc:
+        EncoderDetector.from_pretrained("missing/folder", cache_dir=str(offline_cache))
+    assert exc.value.code == "model_load_failed"
+    assert "network" in str(exc.value)
+    assert "local path" in str(exc.value)

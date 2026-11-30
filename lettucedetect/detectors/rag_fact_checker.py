@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Any
@@ -10,7 +11,12 @@ from typing import Any
 from pydantic import ValidationError
 
 from lettucedetect.detectors.base import BaseDetector, _deprecated_predict
-from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError, UpstreamError
+from lettucedetect.detectors.errors import (
+    ConfigurationError,
+    InvalidInputError,
+    LettuceDetectError,
+    UpstreamError,
+)
 from lettucedetect.detectors.types import (
     Chunk,
     DetailedResult,
@@ -43,6 +49,8 @@ class RAGFactCheckerDetector(BaseDetector):
 
     :param openai_api_key: OpenAI API key; unused when ``fact_checker`` is passed.
     :param model: OpenAI model (default ``"gpt-4o"``); also the ``model_id`` in ``usage``.
+        Unused when ``fact_checker`` is passed: ``model_id`` is then the ``model`` attribute of
+        the fact checker when that is a string, otherwise ``None``.
     :param base_url: optional base URL of the API, for example ``"http://localhost:1234/v1"``.
     :param temperature: sampling temperature (default ``0.0``).
     :param fact_checker: an object with ``detect_hallucinations(context, answer, question)``.
@@ -81,9 +89,9 @@ class RAGFactCheckerDetector(BaseDetector):
                 code="invalid_config",
                 param="max_concurrency",
             )
-        self.model_id = model
         self.max_concurrency = max_concurrency
         if fact_checker is None:
+            self.model_id: str | None = model
             # Kept for backward compatibility; pass fact_checker= to skip building a client.
             from lettucedetect.ragfactchecker import RAGFactChecker
 
@@ -93,6 +101,9 @@ class RAGFactCheckerDetector(BaseDetector):
                 base_url=base_url,
                 temperature=temperature,
             )
+        else:
+            checker_model = getattr(fact_checker, "model", None)
+            self.model_id = checker_model if isinstance(checker_model, str) else None
         self.rag = fact_checker
         # The LLM calls happen inside the fact checker and can't be counted from outside, so the
         # bound is on whole fact-check calls.
@@ -108,8 +119,10 @@ class RAGFactCheckerDetector(BaseDetector):
         :param include_detail: whether to fill ``Detection.detail`` with the triplets, the
             fact-check results and the source triplet of each span.
         :returns: the detection result.
-        :raises UpstreamError: (``invalid_model_output``) ``include_detail`` is set and the fact
-            checker returned triplets or results of an unexpected shape.
+        :raises UpstreamError: (``upstream_error``) the fact checker raised an error;
+            (``invalid_model_output``) it returned no dict, hallucinated triplets that are not
+            lists of strings or, with ``include_detail`` set, triplets or results of an
+            unexpected shape.
         """
         answer = request.answer
         if isinstance(request, SourcesInput):
@@ -134,16 +147,36 @@ class RAGFactCheckerDetector(BaseDetector):
                 self.model_id,
                 (started - requested) * 1000,
             )
-            result = self.rag.detect_hallucinations(context, answer, question)
+            try:
+                result = self.rag.detect_hallucinations(context, answer, question)
+            except LettuceDetectError:
+                raise
+            # The fact checker is code we don't control: whatever it raises is a failed call.
+            except Exception as exc:
+                raise UpstreamError(
+                    f"The fact checker raised {type(exc).__name__}; see the chained error.",
+                    service="rag_fact_checker",
+                ) from exc
             check_ms = (time.perf_counter() - started) * 1000
 
+        self._check_result(result)
         raw_spans = self._convert_to_spans(answer, result)
-        spans = [
-            DetectedSpan(
-                start=item["start"], end=item["end"], text=item["text"], score=item["confidence"]
-            )
-            for item in raw_spans
-        ]
+        try:
+            spans = [
+                DetectedSpan(
+                    start=item["start"],
+                    end=item["end"],
+                    text=item["text"],
+                    score=item["confidence"],
+                )
+                for item in raw_spans
+            ]
+        except ValidationError as exc:
+            raise UpstreamError(
+                "The fact checker result gave a span that does not fit the answer.",
+                code="invalid_model_output",
+                service="rag_fact_checker",
+            ) from exc
         detail = self._detail(result, raw_spans) if include_detail else None
         warnings = (
             [
@@ -165,6 +198,27 @@ class RAGFactCheckerDetector(BaseDetector):
             usage=[Usage(model_id=self.model_id, model_version=None, units=units)],
             warnings=warnings,
         )
+
+    @staticmethod
+    def _check_result(result: Any) -> None:  # noqa: ANN401
+        """Raise ``UpstreamError`` unless the hallucinated triplets are lists of strings."""
+        triplets = result.get("hallucinated_triplets", []) if isinstance(result, dict) else None
+        if not isinstance(triplets, (list, tuple)):
+            raise UpstreamError(
+                "The fact checker must return a dict whose hallucinated_triplets is a list.",
+                code="invalid_model_output",
+                service="rag_fact_checker",
+            )
+        for index, triplet in enumerate(triplets):
+            if not isinstance(triplet, (list, tuple)) or not all(
+                isinstance(element, str) for element in triplet
+            ):
+                raise UpstreamError(
+                    f"hallucinated_triplets[{index}] of the fact checker result must be a list "
+                    "of strings.",
+                    code="invalid_model_output",
+                    service="rag_fact_checker",
+                )
 
     @staticmethod
     def _detail(result: dict[str, Any], raw_spans: list[dict[str, Any]]) -> DetailedResult:
@@ -397,10 +451,11 @@ class RAGFactCheckerDetector(BaseDetector):
                 # Try exact match first, then case-insensitive
                 start = answer.find(pattern)
                 if start == -1:
-                    start = answer.lower().find(pattern.lower())
-                    if start != -1:
+                    match = re.search(re.escape(pattern), answer, re.IGNORECASE)
+                    if match:
                         # Get the actual text from the answer with correct case
-                        pattern = answer[start : start + len(pattern)]
+                        start = match.start()
+                        pattern = match.group()
 
                 if start != -1:
                     spans.append(
@@ -419,14 +474,13 @@ class RAGFactCheckerDetector(BaseDetector):
             if not found_span:
                 for element in triplet:
                     if element and element.strip() and len(element) > 3:  # Skip short words
-                        start = answer.lower().find(element.lower())
-                        if start != -1:
-                            actual_text = answer[start : start + len(element)]
+                        match = re.search(re.escape(element), answer, re.IGNORECASE)
+                        if match:
                             spans.append(
                                 {
-                                    "start": start,
-                                    "end": start + len(element),
-                                    "text": actual_text,
+                                    "start": match.start(),
+                                    "end": match.end(),
+                                    "text": match.group(),
                                     "confidence": 0.7,  # Lower confidence for partial matches
                                     "triplet": triplet,
                                 }

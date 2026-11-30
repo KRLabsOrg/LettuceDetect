@@ -51,6 +51,19 @@ RESULT = {
 }
 
 
+class _FailsFor(dict):
+    """Results that raise ``RuntimeError`` when the result of one answer is read."""
+
+    def __init__(self, results: dict[str, dict], failing_answer: str) -> None:
+        super().__init__(results)
+        self.failing_answer = failing_answer
+
+    def __getitem__(self, answer: str) -> dict:
+        if answer == self.failing_answer:
+            raise RuntimeError("fact checker failed")
+        return super().__getitem__(answer)
+
+
 class FakeFactChecker:
     """Returns a fixed result per answer and records every call; never touches the network."""
 
@@ -79,6 +92,20 @@ def _detector(results: dict[str, dict] | None = None, **kwargs) -> RAGFactChecke
     return RAGFactCheckerDetector(fact_checker=fake, **kwargs)
 
 
+class HookedDetector(RAGFactCheckerDetector):
+    """Calls ``on_call`` once per ``detect`` call, in the detector and not in the fact checker."""
+
+    def __init__(self, on_call: Callable[[], None] | None) -> None:
+        """Use a fake fact checker and keep the hook."""
+        super().__init__(fact_checker=FakeFactChecker({ANSWER: RESULT}))
+        self.on_call = on_call
+
+    def _detect(self, request, **kwargs):
+        if self.on_call:
+            self.on_call()
+        return super()._detect(request, **kwargs)
+
+
 class TestRAGFactCheckerDetectorContract(DetectorContract):
     """The detector contract holds with a fake fact checker."""
 
@@ -86,7 +113,7 @@ class TestRAGFactCheckerDetectorContract(DetectorContract):
     prompt_request = PROMPT
 
     def make_detector(self, on_call=None):  # noqa: D102
-        return RAGFactCheckerDetector(fact_checker=FakeFactChecker({ANSWER: RESULT}, on_call))
+        return HookedDetector(on_call)
 
 
 # -- constructor -----------------------------------------------------------------------------
@@ -110,10 +137,24 @@ def test_without_fact_checker_builds_rag_fact_checker_from_the_old_arguments():
     assert detector.rag is built.return_value
 
 
-def test_model_id_is_model():
-    """``model_id`` is the ``model`` argument."""
-    assert _detector().model_id == "gpt-4o"
-    assert _detector(model="gpt-4o-mini").model_id == "gpt-4o-mini"
+def test_model_id_is_model_when_the_fact_checker_is_built():
+    """Without ``fact_checker``, ``model_id`` is the ``model`` argument."""
+    with patch(RAG_FACT_CHECKER):
+        assert RAGFactCheckerDetector().model_id == "gpt-4o"
+        assert RAGFactCheckerDetector(model="gpt-4o-mini").model_id == "gpt-4o-mini"
+
+
+def test_model_id_comes_from_the_injected_fact_checker():
+    """With ``fact_checker``, ``model_id`` is its ``model`` string, or ``None`` without one."""
+    assert _detector().model_id is None
+    assert _detector(model="gpt-4o-mini").model_id is None
+    fake = FakeFactChecker({ANSWER: RESULT})
+    fake.model = "local-model"
+    detector = RAGFactCheckerDetector(fact_checker=fake)
+    assert detector.model_id == "local-model"
+    assert detector.detect(SOURCES).usage[0].model_id == "local-model"
+    fake.model = object()
+    assert RAGFactCheckerDetector(fact_checker=fake).model_id is None
 
 
 def test_max_concurrency_defaults_to_30():
@@ -184,7 +225,7 @@ def test_usage_has_one_entry_with_sources_and_char_counts():
     """``usage`` has one entry: model id, no version, sources and character counts."""
     detector = _detector()
     (usage,) = detector.detect(SOURCES).usage
-    assert usage.model_id == "gpt-4o"
+    assert usage.model_id is None
     assert usage.model_version is None
     assert usage.units == {
         "sources": 2,
@@ -237,6 +278,124 @@ def test_malformed_fact_check_results_raise_upstream_error_only_with_detail():
         detector.detect(SOURCES, include_detail=True)
     assert exc.value.code == "invalid_model_output"
     assert detector.detect(SOURCES).spans
+
+
+def test_a_failing_fact_checker_raises_upstream_error_chained_to_its_error():
+    """An error from the fact checker becomes ``UpstreamError`` with the error as its cause."""
+    failure = RuntimeError("fact checker failed")
+
+    def fail() -> None:
+        raise failure
+
+    detector = RAGFactCheckerDetector(fact_checker=FakeFactChecker({ANSWER: RESULT}, fail))
+    with pytest.raises(UpstreamError) as exc:
+        detector.detect(SOURCES)
+    assert exc.value.code == "upstream_error"
+    assert exc.value.service == "rag_fact_checker"
+    assert exc.value.retryable is False
+    assert exc.value.__cause__ is failure
+    assert "fact checker failed" not in str(exc.value)
+
+
+def test_a_typed_error_from_the_fact_checker_is_not_wrapped():
+    """A ``LettuceDetectError`` raised inside the fact checker reaches the caller unchanged."""
+    typed = UpstreamError("rate limited", code="rate_limited", service="openai", retryable=True)
+
+    def fail() -> None:
+        raise typed
+
+    detector = RAGFactCheckerDetector(fact_checker=FakeFactChecker({ANSWER: RESULT}, fail))
+    with pytest.raises(UpstreamError) as exc:
+        detector.detect(SOURCES)
+    assert exc.value is typed
+
+
+def test_cancellation_inside_the_fact_checker_is_not_wrapped():
+    """A ``BaseException`` such as ``CancelledError`` passes through."""
+
+    def cancel() -> None:
+        raise asyncio.CancelledError
+
+    detector = RAGFactCheckerDetector(fact_checker=FakeFactChecker({ANSWER: RESULT}, cancel))
+    with pytest.raises(asyncio.CancelledError):
+        detector.detect(SOURCES)
+
+
+def test_detect_batch_reports_a_failing_fact_check_beside_the_other_results():
+    """One failing fact check gives one failed result; the other requests keep their spans."""
+    other = "Madrid is the largest city."
+    results = {ANSWER: RESULT, other: {"hallucinated_triplets": [["Madrid", "is", "largest"]]}}
+    fake = FakeFactChecker(results)
+    fake.results = _FailsFor(results, other)
+    requests = [SOURCES, PromptInput(prompt="p", answer=other), PROMPT]
+    batch = RAGFactCheckerDetector(fact_checker=fake).detect_batch(requests)
+    assert [result.ok for result in batch] == [True, False, True]
+    assert isinstance(batch[1].error, UpstreamError)
+    assert batch[1].error.code == "upstream_error"
+    assert [s.text for s in batch[0].detection.spans] == ["69 million", "Madrid"]
+    assert batch[2].detection.spans == batch[0].detection.spans
+    assert len(fake.calls) == 3
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        [["France", "population", "69 million"]],
+        {"hallucinated_triplets": None},
+        {"hallucinated_triplets": ["France"]},
+        {"hallucinated_triplets": [["France", "population", "69 million"], ["France", "is", 69]]},
+        {"hallucinated_triplets": [[None, "population", "69 million"]]},
+    ],
+)
+@pytest.mark.parametrize("include_detail", [False, True])
+def test_a_result_of_an_unexpected_shape_raises_invalid_model_output(result, include_detail):
+    """No dict, or hallucinated triplets that are not lists of strings, raise ``UpstreamError``."""
+    detector = _detector({ANSWER: result})
+    with pytest.raises(UpstreamError) as exc:
+        detector.detect(SOURCES, include_detail=include_detail)
+    assert exc.value.code == "invalid_model_output"
+    assert exc.value.service == "rag_fact_checker"
+    assert "France" not in str(exc.value)
+
+
+def test_malformed_triplet_is_named_by_position():
+    """The message names the position of the malformed triplet."""
+    result = {"hallucinated_triplets": [["France", "population", "69 million"], ["a", "b", 3]]}
+    with pytest.raises(UpstreamError, match=r"hallucinated_triplets\[1\]"):
+        _detector({ANSWER: result}).detect(SOURCES)
+
+
+def test_case_insensitive_match_keeps_offsets_of_the_answer():
+    """A match that ignores case is located in the answer itself, also after ``"İ"``.
+
+    ``"İ".lower()`` is two code points, so offsets taken from the lowercased answer would be
+    shifted.
+    """
+    answer = "İİ Barcelona is on the coast of Greece"
+    result = {"hallucinated_triplets": [["Madrid", "north", "sea", "GREECE"]]}
+    (span,) = _detector({answer: result}).detect(PromptInput(prompt="p", answer=answer)).spans
+    assert (span.start, span.end, span.text, span.score) == (32, 38, "Greece", 0.7)
+    assert answer[span.start : span.end] == span.text
+
+    phrase = {"hallucinated_triplets": [["BARCELONA", "IS ON", "THE COAST"]]}
+    (span,) = _detector({answer: phrase}).detect(PromptInput(prompt="p", answer=answer)).spans
+    assert (span.start, span.end, span.text, span.score) == (
+        3,
+        28,
+        "Barcelona is on the coast",
+        0.9,
+    )
+
+
+def test_a_span_that_does_not_fit_the_answer_raises_invalid_model_output():
+    """A span that fails validation raises ``UpstreamError``, not a pydantic error."""
+    detector = _detector()
+    bad = [{"start": 0, "end": 500, "text": "France", "confidence": 0.9, "triplet": None}]
+    with patch.object(detector, "_convert_to_spans", return_value=bad):
+        with pytest.raises(UpstreamError) as exc:
+            detector.detect(SOURCES)
+    assert exc.value.code == "invalid_model_output"
 
 
 def test_include_tokens_raises_tokens_not_supported():
@@ -377,7 +536,7 @@ def test_a_failing_fact_check_frees_its_concurrency_slot():
     detector = RAGFactCheckerDetector(
         fact_checker=FakeFactChecker({ANSWER: RESULT}, on_call=fail_once), max_concurrency=1
     )
-    with pytest.raises(RuntimeError):
+    with pytest.raises(UpstreamError):
         detector.detect(SOURCES)
     assert detector.detect(SOURCES).spans
 
