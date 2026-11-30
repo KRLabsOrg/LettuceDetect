@@ -9,7 +9,10 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
+import httpx
+import openai
 import pytest
 
 from lettucedetect.datasets.taxonomy import CATEGORY_DEFINITIONS, SUBCATEGORY_DEFINITIONS
@@ -21,7 +24,7 @@ from lettucedetect.detectors import (
     make_cache_key,
 )
 from lettucedetect.detectors.errors import ConfigurationError, UpstreamError
-from lettucedetect.detectors.llm_client import LLMClient
+from lettucedetect.detectors.llm_client import LLMClient, OpenAIClient
 from lettucedetect.detectors.types import Chunk, Detection, PromptInput, SourcesInput
 from tests.detector_contract import CONTENT_LOGGER, DetectorContract
 from tests.golden import GOLDEN_DIR
@@ -300,6 +303,43 @@ def test_reasoned_span_without_confidence_is_synthetic():
     assert _codes(result) == ["synthetic_score"]
 
 
+def _confidences(*values: float) -> str:
+    texts = ["Berlin", "3 million", "France"]
+    items = [
+        {"text": text, "reasoning": "r", "confidence": value}
+        for text, value in zip(texts, values, strict=False)
+    ]
+    return json.dumps({"hallucination_list": items})
+
+
+def test_confidence_outside_zero_to_one_is_clamped_and_is_not_synthetic():
+    """A numeric confidence below 0 scores 0.0 and one above 1 scores 1.0, without a warning."""
+    result = _detector(_confidences(-0.2, 1.3), include_reasoning=True).detect(SOURCES)
+    assert [(s.text, s.score) for s in result.spans] == [("Berlin", 0.0), ("3 million", 1.0)]
+    assert result.warnings == []
+
+
+def test_span_with_a_confidence_below_zero_does_not_pass_min_score():
+    """A span the model rated below 0 is dropped by a ``min_score`` filter."""
+    result = _detector(_confidences(-0.2, 0.6), include_reasoning=True).detect(
+        SOURCES, min_score=0.5
+    )
+    assert [(s.text, s.score) for s in result.spans] == [("3 million", 0.6)]
+
+
+def test_nan_confidence_is_synthetic():
+    """A NaN confidence is not a number: the span scores 1.0 with ``synthetic_score``."""
+    result = _detector(_confidences(float("nan"), 0.6), include_reasoning=True).detect(SOURCES)
+    assert [(s.text, s.score) for s in result.spans] == [("Berlin", 1.0), ("3 million", 0.6)]
+    assert _codes(result) == ["synthetic_score"]
+
+
+@pytest.mark.parametrize("reply", [f"```json\n{PLAIN}\n```", f"```\n{PLAIN}\n```\n"])
+def test_fenced_json_is_read(reply):
+    """A code fence around the JSON object is tolerated."""
+    assert [s.text for s in _detector(reply).detect(SOURCES).spans] == ["Berlin", "3 million"]
+
+
 def test_no_spans_means_no_synthetic_score_warning():
     """An empty list is a clean result without warnings."""
     result = _detector(json.dumps({"hallucination_list": []})).detect(SOURCES)
@@ -462,6 +502,69 @@ def test_semaphore_is_released_when_the_client_raises():
     for _ in range(3):
         with pytest.raises(OwnClientError):
             detector.detect(SOURCES)
+
+
+def test_client_that_returns_no_string_raises_empty_response():
+    """A client that returns ``None`` in place of a reply raises a typed error."""
+    with pytest.raises(UpstreamError) as exc:
+        _detector({ANSWER: None}).detect(SOURCES)
+    assert exc.value.code == "empty_response"
+
+
+def openai_client(reply: Callable[[str, dict], str | None]) -> OpenAIClient:
+    """Build an ``OpenAIClient`` whose SDK call is ``reply(user prompt, schema)``.
+
+    ``reply`` returns the content of the message, or raises an error of the SDK.
+    """
+    client = OpenAIClient(api_key="test-key")
+
+    def create(**kwargs):
+        content = reply(
+            kwargs["messages"][1]["content"], kwargs["response_format"]["json_schema"]["schema"]
+        )
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+    client._client.chat.completions.create = create
+    return client
+
+
+def openai_status_error(cls: type[openai.APIStatusError], status: int) -> openai.APIStatusError:
+    """Build an error of the OpenAI SDK for a reply with ``status``."""
+    response = httpx.Response(status, request=httpx.Request("POST", "http://test/v1"))
+    return cls("provider message", response=response, body=None)
+
+
+def test_detect_batch_reports_a_provider_error_beside_the_other_results():
+    """A request the provider rejects gets a typed error; the other requests get their spans."""
+    requests, replies = _numbered(3)
+
+    def reply(user: str, schema: dict) -> str:
+        if requests[1].answer in user:
+            raise openai_status_error(openai.BadRequestError, 400)
+        return next(reply for answer, reply in replies.items() if answer in user)
+
+    results = LLMJudgeDetector(openai_client(reply), MODEL).detect_batch(requests)
+    assert [result.ok for result in results] == [True, False, True]
+    assert results[1].error.code == "request_rejected"
+    assert isinstance(results[1].error.__cause__, openai.BadRequestError)
+    assert [[s.text for s in results[i].detection.spans] for i in (0, 2)] == [
+        ["word-a"],
+        ["word-c"],
+    ]
+
+
+def test_detect_batch_reports_a_reply_without_content_beside_the_other_results():
+    """A request the model refuses gets ``empty_response``; the other requests get their spans."""
+    requests, replies = _numbered(3)
+
+    def reply(user: str, schema: dict) -> str | None:
+        if requests[1].answer in user:
+            return None
+        return next(reply for answer, reply in replies.items() if answer in user)
+
+    results = LLMJudgeDetector(openai_client(reply), MODEL).detect_batch(requests)
+    assert [result.ok for result in results] == [True, False, True]
+    assert results[1].error.code == "empty_response"
 
 
 # -- golden fixtures -------------------------------------------------------------------------
@@ -880,6 +983,20 @@ async def test_verify_fallback_does_not_swallow_other_errors(error):
     with pytest.raises(type(error)) as async_exc:
         await _verifying(error).adetect(SOURCES)
     assert async_exc.value is error
+
+
+def test_verify_call_the_provider_rejects_keeps_first_pass_spans_with_a_warning():
+    """A 403 from the provider in the verify call skips the verification."""
+
+    def reply(user: str, schema: dict) -> str:
+        if "verifications" in schema["properties"]:
+            raise openai_status_error(openai.PermissionDeniedError, 403)
+        return PLAIN
+
+    detector = LLMJudgeDetector(openai_client(reply), MODEL, config=LLMJudgeConfig(verify=True))
+    result = detector.detect(SOURCES)
+    assert [s.text for s in result.spans] == ["Berlin", "3 million"]
+    assert _codes(result) == ["verification_skipped", "synthetic_score"]
 
 
 def test_verify_reply_is_cached_under_the_verify_key():

@@ -9,6 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import openai
 import pytest
 
 from lettucedetect.detectors import (
@@ -33,6 +34,8 @@ from tests.test_llm_judge_detector_pytest import (
     OwnClientError,
     RaisingClient,
     SyncOnlyCache,
+    openai_client,
+    openai_status_error,
 )
 
 MODEL = "generative-model"
@@ -378,6 +381,46 @@ def test_semaphore_is_released_when_the_client_raises():
     for _ in range(3):
         with pytest.raises(OwnClientError):
             detector.detect(SOURCES)
+
+
+def test_client_that_returns_no_string_raises_empty_response():
+    """A client that returns ``None`` in place of a reply raises a typed error."""
+    with pytest.raises(UpstreamError) as exc:
+        _detector({ANSWER: None}).detect(SOURCES)
+    assert exc.value.code == "empty_response"
+
+
+def test_detect_batch_reports_a_provider_error_beside_the_other_results():
+    """A request the provider rejects gets a typed error; the other requests get their spans."""
+    requests, replies = _numbered(3)
+
+    def reply(user: str, schema: dict) -> str:
+        if requests[1].answer in user:
+            raise openai_status_error(openai.BadRequestError, 400)
+        return next(reply for answer, reply in replies.items() if answer in user)
+
+    results = GenerativeDetector(openai_client(reply), MODEL).detect_batch(requests)
+    assert [result.ok for result in results] == [True, False, True]
+    assert results[1].error.code == "request_rejected"
+    assert isinstance(results[1].error.__cause__, openai.BadRequestError)
+    assert [[s.text for s in results[i].detection.spans] for i in (0, 2)] == [
+        ["word-a"],
+        ["word-c"],
+    ]
+
+
+def test_detect_batch_reports_a_reply_without_content_beside_the_other_results():
+    """A request the model refuses gets ``empty_response``; the other requests get their spans."""
+    requests, replies = _numbered(3)
+
+    def reply(user: str, schema: dict) -> str | None:
+        if requests[1].answer in user:
+            return None
+        return next(reply for answer, reply in replies.items() if answer in user)
+
+    results = GenerativeDetector(openai_client(reply), MODEL).detect_batch(requests)
+    assert [result.ok for result in results] == [True, False, True]
+    assert results[1].error.code == "empty_response"
 
 
 # -- golden fixtures -------------------------------------------------------------------------
@@ -734,6 +777,20 @@ async def test_verify_fallback_does_not_swallow_other_errors(error):
     with pytest.raises(type(error)) as async_exc:
         await _verifying(error).adetect(SOURCES)
     assert async_exc.value is error
+
+
+def test_verify_call_the_provider_rejects_keeps_first_pass_spans_with_a_warning():
+    """A 403 from the provider in the verify call skips the verification."""
+
+    def reply(user: str, schema: dict) -> str:
+        if "verifications" in schema["properties"]:
+            raise openai_status_error(openai.PermissionDeniedError, 403)
+        return TYPED
+
+    detector = GenerativeDetector(openai_client(reply), MODEL, config=GenerativeConfig(verify=True))
+    result = detector.detect(SOURCES)
+    assert [s.text for s in result.spans] == ["Berlin", "3 million"]
+    assert _codes(result) == ["verification_skipped", "synthetic_score"]
 
 
 def test_verify_reply_is_cached_under_the_verify_key():

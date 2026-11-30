@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import numbers
 import re
 import threading
@@ -104,15 +105,26 @@ def request_context(request: DetectRequest, lang: str) -> tuple[str, dict[str, i
     return context, units
 
 
+def strip_code_fence(reply: str) -> str:
+    """Return a reply without the whitespace and the code fence (```` ```json ````) around it."""
+    text = reply.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\n?|\n?```$", "", text).strip()
+    return text
+
+
 def span_score(item: dict[str, Any]) -> float | None:
-    """Return the model's ``confidence`` of an item, or ``None`` if it is not a number in [0, 1]."""
+    """Return the model's ``confidence`` of an item, clamped into [0, 1].
+
+    :returns: ``None`` if the confidence is missing, not a number or NaN.
+    """
     confidence = item.get("confidence")
     if (
         isinstance(confidence, numbers.Real)
         and not isinstance(confidence, bool)
-        and 0.0 <= confidence <= 1.0
+        and not math.isnan(confidence)
     ):
-        return float(confidence)
+        return min(1.0, max(0.0, float(confidence)))
     return None
 
 
@@ -260,7 +272,8 @@ def fetch_parsed(
     :param units: the usage counts of the detect call; ``cache_hits`` or ``llm_calls`` is
         incremented.
     :returns: what ``parse`` returned.
-    :raises UpstreamError: whatever ``parse`` raised.
+    :raises UpstreamError: (``empty_response``) the client returned no string; or whatever
+        ``parse`` raised.
     """
     reply = cache.get(key) if cache is not None else None
     from_cache = reply is not None
@@ -271,6 +284,12 @@ def fetch_parsed(
         with semaphore:
             reply = client.complete(
                 system=system, user=user, model=model, temperature=temperature, schema=schema
+            )
+        if not isinstance(reply, str):
+            raise UpstreamError(
+                "The LLM client returned no reply text; retry, or use another model.",
+                code="empty_response",
+                service="llm",
             )
     content_logger.debug("LLM reply: %s", reply)
     try:
@@ -350,9 +369,10 @@ def verify_spans(
     """Re-judge the flagged spans with one strict LLM call and drop the rejected ones.
 
     A span the verifier does not mention is kept. When the verify call fails with an
-    ``UpstreamError`` (its reply can't be parsed, or the client reports the service failed), the
-    spans are returned unchanged and ``fallback_used`` is logged with the code
-    ``verification_skipped``. Any other error propagates.
+    ``UpstreamError`` (its reply can't be parsed, or the client reports the service failed or
+    rejected the request), the spans are returned unchanged and ``fallback_used`` is logged with
+    the code ``verification_skipped``. Any other error propagates, a ``ConfigurationError`` of
+    the client included.
 
     :param spans: the first-pass spans, dicts with ``text``.
     :returns: the kept spans, and whether the verification was skipped.

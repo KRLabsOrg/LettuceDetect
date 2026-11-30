@@ -17,6 +17,7 @@ from lettucedetect.detectors._llm_shared import (
     locate_items,
     request_context,
     resolve_taxonomy,
+    strip_code_fence,
     to_detected_spans,
     unparseable_response,
     verify_spans,
@@ -44,9 +45,7 @@ def parse_hallucinated_spans(reply: str) -> list[Any]:
     :raises UpstreamError: (``unparseable_response``) the reply is not JSON, has no
         ``hallucinated_spans`` or has one that is not a list.
     """
-    text = reply.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\n?|\n?```$", "", text).strip()
+    text = strip_code_fence(reply)
     try:
         try:
             payload = json.loads(text)
