@@ -14,34 +14,6 @@ from lettucedetect.detectors.llm_client import LLMClient
 
 __all__ = ["load_detector"]
 
-# Every model id the library knows, with the detector class that runs it.
-_REGISTRY: dict[str, type[BaseDetector]] = {
-    "KRLabsOrg/lettucedect-base-modernbert-en-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-large-modernbert-en-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-v2-mmbert-base": EncoderDetector,
-    "KRLabsOrg/lettucedect-mmbert-base-hu-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-mmbert-small-hu-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-de-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-pl-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-it-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-fr-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-es-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-cn-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-610m-eurobert-de-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-610m-eurobert-pl-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-610m-eurobert-it-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-610m-eurobert-fr-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-610m-eurobert-es-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-610m-eurobert-cn-v1": EncoderDetector,
-    "KRLabsOrg/tinylettuce-ettin-17m-en": EncoderDetector,
-    "KRLabsOrg/tinylettuce-ettin-32m-en": EncoderDetector,
-    "KRLabsOrg/tinylettuce-ettin-68m-en": EncoderDetector,
-    "KRLabsOrg/tinylettuce-ettin-17m-en-bioasq": EncoderDetector,
-    "KRLabsOrg/tinylettuce-ettin-32m-en-bioasq": EncoderDetector,
-    "KRLabsOrg/tinylettuce-ettin-68m-en-bioasq": EncoderDetector,
-    "KRLabsOrg/lettucedect-v2-qwen-2b": GenerativeDetector,
-}
-
 # The prompt language of every encoder id: the default of ``lang``. The multilingual
 # ``lettucedect-v2-mmbert-base`` uses the English template.
 _ENCODER_LANG: dict[str, str] = {
@@ -68,6 +40,12 @@ _ENCODER_LANG: dict[str, str] = {
     "KRLabsOrg/tinylettuce-ettin-17m-en-bioasq": "en",
     "KRLabsOrg/tinylettuce-ettin-32m-en-bioasq": "en",
     "KRLabsOrg/tinylettuce-ettin-68m-en-bioasq": "en",
+}
+
+# Every model id the library knows, with the detector class that runs it.
+_REGISTRY: dict[str, type[BaseDetector]] = {
+    **dict.fromkeys(_ENCODER_LANG, EncoderDetector),
+    "KRLabsOrg/lettucedect-v2-qwen-2b": GenerativeDetector,
 }
 
 

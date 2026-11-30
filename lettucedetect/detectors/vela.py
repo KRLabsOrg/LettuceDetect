@@ -320,8 +320,8 @@ class VelaDetector(BaseDetector):
         :param timeout: seconds to wait for the server, per request.
         :param config: options, ``VelaConfig()`` when ``None``.
         :param model_version: version reported in ``usage``.
-        :raises ConfigurationError: (``invalid_config``) ``base_url`` or ``model`` is blank, or
-            ``timeout`` is not positive.
+        :raises ConfigurationError: (``invalid_config``) ``base_url`` or ``model`` is blank,
+            ``base_url`` is not an ``http://`` or ``https://`` URL, or ``timeout`` is not positive.
         """
         client = SystemOneClient(base_url, model=model, api_key=api_key, timeout=timeout)
         return cls(client, config=config, model_id=model, model_version=model_version)
