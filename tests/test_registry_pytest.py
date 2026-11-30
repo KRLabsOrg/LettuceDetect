@@ -23,20 +23,32 @@ from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError
 from tests.test_encoder_detector_pytest import _stub_model
 from tests.test_llm_judge_detector_pytest import FakeClient
 
-ENCODER_IDS = [
-    "KRLabsOrg/lettucedect-base-modernbert-en-v1",
-    "KRLabsOrg/lettucedect-large-modernbert-en-v1",
-    "KRLabsOrg/lettucedect-v2-mmbert-base",
-    "KRLabsOrg/lettucedect-mmbert-base-hu-v1",
-    "KRLabsOrg/lettucedect-210m-eurobert-de-v1",
-    "KRLabsOrg/lettucedect-210m-eurobert-pl-v1",
-    "KRLabsOrg/lettucedect-210m-eurobert-it-v1",
-    "KRLabsOrg/lettucedect-210m-eurobert-fr-v1",
-    "KRLabsOrg/lettucedect-210m-eurobert-es-v1",
-    "KRLabsOrg/lettucedect-210m-eurobert-cn-v1",
-    "KRLabsOrg/lettucedect-610m-eurobert-de-v1",
-    "KRLabsOrg/tinylettuce-ettin-17m-en",
-]
+ENCODER_LANGS = {
+    "KRLabsOrg/lettucedect-base-modernbert-en-v1": "en",
+    "KRLabsOrg/lettucedect-large-modernbert-en-v1": "en",
+    "KRLabsOrg/lettucedect-v2-mmbert-base": "en",
+    "KRLabsOrg/lettucedect-mmbert-base-hu-v1": "hu",
+    "KRLabsOrg/lettucedect-mmbert-small-hu-v1": "hu",
+    "KRLabsOrg/lettucedect-210m-eurobert-de-v1": "de",
+    "KRLabsOrg/lettucedect-210m-eurobert-pl-v1": "pl",
+    "KRLabsOrg/lettucedect-210m-eurobert-it-v1": "it",
+    "KRLabsOrg/lettucedect-210m-eurobert-fr-v1": "fr",
+    "KRLabsOrg/lettucedect-210m-eurobert-es-v1": "es",
+    "KRLabsOrg/lettucedect-210m-eurobert-cn-v1": "cn",
+    "KRLabsOrg/lettucedect-610m-eurobert-de-v1": "de",
+    "KRLabsOrg/lettucedect-610m-eurobert-pl-v1": "pl",
+    "KRLabsOrg/lettucedect-610m-eurobert-it-v1": "it",
+    "KRLabsOrg/lettucedect-610m-eurobert-fr-v1": "fr",
+    "KRLabsOrg/lettucedect-610m-eurobert-es-v1": "es",
+    "KRLabsOrg/lettucedect-610m-eurobert-cn-v1": "cn",
+    "KRLabsOrg/tinylettuce-ettin-17m-en": "en",
+    "KRLabsOrg/tinylettuce-ettin-32m-en": "en",
+    "KRLabsOrg/tinylettuce-ettin-68m-en": "en",
+    "KRLabsOrg/tinylettuce-ettin-17m-en-bioasq": "en",
+    "KRLabsOrg/tinylettuce-ettin-32m-en-bioasq": "en",
+    "KRLabsOrg/tinylettuce-ettin-68m-en-bioasq": "en",
+}
+ENCODER_IDS = list(ENCODER_LANGS)
 GENERATIVE_IDS = ["KRLabsOrg/lettucedect-v2-qwen-2b"]
 ENCODER_ID = ENCODER_IDS[0]
 GENERATIVE_ID = GENERATIVE_IDS[0]
@@ -91,6 +103,21 @@ def test_a_generative_id_builds_a_generative_detector_on_the_client(model_id):
     assert detector.model_id == model_id
     assert detector.model_version == "v-test"
     assert detector.config == GenerativeConfig()
+
+
+@pytest.mark.parametrize(("model_id", "lang"), ENCODER_LANGS.items())
+def test_an_encoder_id_defaults_to_the_language_of_its_model(model_id, lang, loaders):
+    assert load_detector(model_id).config.lang == lang
+    assert load_detector(model_id, batch_size=2).config == EncoderConfig(batch_size=2, lang=lang)
+    config = EncoderConfig(max_length=256)
+    assert load_detector(model_id, config=config).config == EncoderConfig(max_length=256, lang=lang)
+
+
+def test_a_language_the_caller_sets_is_kept(loaders):
+    german = "KRLabsOrg/lettucedect-210m-eurobert-de-v1"
+    assert load_detector(german, lang="en").config.lang == "en"
+    config = EncoderConfig(lang="en")
+    assert load_detector(german, config=config).config is config
 
 
 def test_encoder_options_reach_from_pretrained_and_the_config(loaders):
