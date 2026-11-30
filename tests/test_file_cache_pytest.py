@@ -9,6 +9,9 @@ import json
 import logging
 import math
 import os
+import stat
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -209,6 +212,116 @@ class TestFileFormat:
         assert first.get("b") == "2"
         assert second.get("a") == "1"
         assert first._lock is second._lock
+
+
+class TestReload:
+    """The file is parsed again only when it changed on disk."""
+
+    def test_reads_of_an_unchanged_file_parse_it_once(self, tmp_path):
+        """After the first read, ``get`` on either object of the path parses nothing."""
+        path = tmp_path / "cache.json"
+        path.write_text(json.dumps({"k": "v"}), encoding="utf-8")
+        first, second = FileCache(path), FileCache(path)
+        with patch("lettucedetect.detectors.file_cache.json.loads", wraps=json.loads) as loads:
+            for _ in range(5):
+                assert first.get("k") == "v"
+                assert second.get("k") == "v"
+                assert first.get("missing") is None
+        assert loads.call_count == 1
+
+    def test_own_writes_are_not_read_back(self, tmp_path):
+        """``set`` and ``delete`` keep what they wrote; the next calls parse nothing."""
+        cache = FileCache(tmp_path / "cache.json")
+        with patch("lettucedetect.detectors.file_cache.json.loads", wraps=json.loads) as loads:
+            cache.set("a", "1")
+            cache.set("b", "2")
+            cache.delete("a")
+            assert cache.get("a") is None
+            assert cache.get("b") == "2"
+        assert loads.call_count == 0
+
+    def test_a_write_by_another_process_is_seen(self, tmp_path):
+        """A process that replaces the file changes what ``get`` returns, and nothing is lost."""
+        path = tmp_path / "cache.json"
+        cache = FileCache(path)
+        cache.set("k", "old")
+        assert cache.get("k") == "old"
+        code = (
+            "import sys; from lettucedetect.detectors import FileCache; "
+            "c = FileCache(sys.argv[1]); c.set('k', 'new'); c.set('other', 'x')"
+        )
+        subprocess.run([sys.executable, "-c", code, str(path)], check=True)  # noqa: S603
+        assert cache.get("k") == "new"
+        cache.set("mine", "y")
+        assert json.loads(path.read_text(encoding="utf-8")) == {
+            "k": "new",
+            "other": "x",
+            "mine": "y",
+        }
+
+    def test_a_change_of_the_same_size_is_seen_by_its_modification_time(self, tmp_path):
+        """Content rewritten in place with the same length is read again."""
+        path = tmp_path / "cache.json"
+        cache = FileCache(path)
+        cache.set("k", "aaa")
+        assert cache.get("k") == "aaa"
+        status = path.stat()
+        path.write_text(json.dumps({"k": "bbb"}), encoding="utf-8")
+        os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns + 1))
+        assert path.stat().st_size == status.st_size
+        assert cache.get("k") == "bbb"
+
+    def test_a_removed_file_reads_as_empty(self, tmp_path):
+        """Deleting the file empties the cache; the next write starts a new file."""
+        path = tmp_path / "cache.json"
+        cache = FileCache(path)
+        cache.set("k", "v")
+        path.unlink()
+        assert cache.get("k") is None
+        cache.set("other", "x")
+        assert json.loads(path.read_text(encoding="utf-8")) == {"other": "x"}
+
+    def test_a_failed_write_does_not_change_what_is_read(self, tmp_path):
+        """The data in memory follows the file, not the write that failed."""
+        cache = FileCache(tmp_path / "cache.json")
+        cache.set("k", "old")
+        with patch(REPLACE, side_effect=OSError("disk full")):
+            with pytest.raises(OSError, match="disk full"):
+                cache.set("other", "x")
+        assert cache.get("other") is None
+        assert cache.get("k") == "old"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+class TestPermissions:
+    """A write keeps the permissions of the file; a new file follows the umask."""
+
+    @pytest.fixture
+    def umask(self):
+        """Yield a function that sets the process umask; the old one is restored afterwards."""
+        old = os.umask(0o022)
+        yield os.umask
+        os.umask(old)
+
+    @pytest.mark.parametrize(("mask", "mode"), [(0o022, 0o644), (0o027, 0o640), (0o077, 0o600)])
+    def test_a_new_file_gets_the_permissions_of_the_umask(self, tmp_path, umask, mask, mode):
+        """The first write creates the file as any other new file of the process."""
+        umask(mask)
+        path = tmp_path / "cache.json"
+        FileCache(path).set("k", "v")
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+
+    @pytest.mark.parametrize("mode", [0o664, 0o640, 0o600])
+    def test_a_write_keeps_the_permissions_of_the_file(self, tmp_path, umask, mode):
+        """``set`` and ``delete`` leave the mode of an existing file as it was."""
+        path = tmp_path / "cache.json"
+        cache = FileCache(path)
+        cache.set("k", "v")
+        path.chmod(mode)
+        cache.set("other", "x")
+        assert stat.S_IMODE(path.stat().st_mode) == mode
+        cache.delete("k")
+        assert stat.S_IMODE(path.stat().st_mode) == mode
 
 
 class TestInvalidTtl:

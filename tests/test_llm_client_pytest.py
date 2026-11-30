@@ -9,6 +9,7 @@ Bedrock construction paths are guarded / faked rather than importing it.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import types
@@ -649,9 +650,13 @@ class TestOpenAIClientComplete:
         assert json_schema["schema"] is PLAIN_SCHEMA
 
 
-def _openai_status_error(cls: type, status: int, code: str | None = None) -> Exception:
+def _openai_status_error(
+    cls: type, status: int, code: str | None = None, headers: dict[str, str] | None = None
+) -> Exception:
     """Build an OpenAI status error as the SDK does, from a response and its body."""
-    response = httpx.Response(status, request=httpx.Request("POST", "http://test/v1"))
+    response = httpx.Response(
+        status, headers=headers, request=httpx.Request("POST", "http://test/v1")
+    )
     return cls("provider message", response=response, body={"code": code})
 
 
@@ -681,6 +686,22 @@ OPENAI_ERRORS = [
         UpstreamError,
         "upstream_unavailable",
     ),
+    (_openai_status_error(openai.APIStatusError, 408), UpstreamError, "upstream_unavailable"),
+    (_openai_status_error(openai.BadRequestError, 400), UpstreamError, "request_rejected"),
+    (
+        _openai_status_error(openai.BadRequestError, 400, "context_length_exceeded"),
+        UpstreamError,
+        "request_rejected",
+    ),
+    (_openai_status_error(openai.PermissionDeniedError, 403), UpstreamError, "request_rejected"),
+    (_openai_status_error(openai.NotFoundError, 404), UpstreamError, "request_rejected"),
+    (
+        _openai_status_error(openai.UnprocessableEntityError, 422),
+        UpstreamError,
+        "request_rejected",
+    ),
+    (_openai_status_error(openai.APIStatusError, 418), UpstreamError, "request_rejected"),
+    (openai.APIError("provider message", _REQUEST, body=None), UpstreamError, "upstream_error"),
 ]
 
 
@@ -703,20 +724,48 @@ class TestOpenAIClientErrors:
         assert exc.value.code == code
         assert exc.value.__cause__ is raised
         assert "provider message" not in str(exc.value)
+        if expected is UpstreamError:
+            assert exc.value.service == "openai"
+            assert exc.value.retryable is (code == "upstream_unavailable")
 
-    def test_other_sdk_errors_propagate(self):
-        """An SDK error that is neither of the above (a bad request) is raised as it is."""
+    @pytest.mark.parametrize(
+        ("headers", "retry_after"),
+        [
+            ({"retry-after": "7"}, 7.0),
+            ({"retry-after": "1.5"}, 1.5),
+            ({"retry-after": "0"}, 0.0),
+            ({}, None),
+            ({"retry-after": "-5"}, None),
+            ({"retry-after": "nan"}, None),
+            ({"retry-after": "inf"}, None),
+            ({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, None),
+        ],
+    )
+    def test_rate_limit_carries_a_usable_retry_after_header(self, headers, retry_after):
+        """A 429 sets ``retry_after`` from the header when it is a finite, non-negative number."""
         client = OpenAIClient(api_key="test-key")
-        raised = _openai_status_error(openai.BadRequestError, 400)
+        raised = _openai_status_error(openai.RateLimitError, 429, headers=headers)
 
         def fake_create(**kwargs):
             raise raised
 
         client._client.chat.completions.create = fake_create
 
-        with pytest.raises(openai.BadRequestError) as exc:
+        with pytest.raises(UpstreamError) as exc:
             client.complete("sys", "user", "gpt-test", 0.0, PLAIN_SCHEMA)
-        assert exc.value is raised
+        assert exc.value.retryable is True
+        assert exc.value.retry_after == retry_after
+
+    def test_reply_without_content_raises_empty_response(self):
+        """A reply whose content is ``None`` (a refusal) raises ``empty_response``."""
+        client = OpenAIClient(api_key="test-key")
+        client._client.chat.completions.create = lambda **kwargs: _StubResponse(None)
+
+        with pytest.raises(UpstreamError) as exc:
+            client.complete("sys", "user", "gpt-test", 0.0, PLAIN_SCHEMA)
+        assert exc.value.code == "empty_response"
+        assert exc.value.service == "openai"
+        assert exc.value.retryable is False
 
 
 def _make_bedrock_client_with_fake(fake_runtime) -> BedrockClient:
@@ -740,6 +789,32 @@ class _FakeBedrockRuntime:
         return self.response
 
 
+_BOTOCORE_ERRORS = (
+    "BotoCoreError",
+    "ClientError",
+    "ConnectionError",
+    "CredentialRetrievalError",
+    "HTTPClientError",
+    "NoCredentialsError",
+    "PartialCredentialsError",
+)
+
+
+@pytest.fixture
+def botocore_exceptions(monkeypatch):
+    """Stand in for ``botocore.exceptions``, which ``complete`` imports, when boto3 is absent."""
+    if importlib.util.find_spec("botocore") is not None:
+        return
+    exceptions = types.ModuleType("botocore.exceptions")
+    for name in _BOTOCORE_ERRORS:
+        setattr(exceptions, name, type(name, (Exception,), {}))
+    package = types.ModuleType("botocore")
+    package.exceptions = exceptions
+    monkeypatch.setitem(sys.modules, "botocore", package)
+    monkeypatch.setitem(sys.modules, "botocore.exceptions", exceptions)
+
+
+@pytest.mark.usefixtures("botocore_exceptions")
 class TestBedrockClientComplete:
     """Tests for BedrockClient.complete without real network access."""
 
@@ -793,3 +868,87 @@ class TestBedrockClientComplete:
             client.complete("s", "u", "m", 0.0, PLAIN_SCHEMA)
         assert exc.value.code == "empty_response"
         assert "no tool call here" not in str(exc.value)
+
+
+def _client_error(aws_code: str, status: int):
+    """Return a builder of the error botocore raises for an error reply of the service."""
+    response = {
+        "Error": {"Code": aws_code, "Message": "provider message"},
+        "ResponseMetadata": {"HTTPStatusCode": status},
+    }
+    return lambda aws: aws.ClientError(response, "Converse")
+
+
+# (builder of the error botocore raises, expected class, expected code)
+BEDROCK_ERRORS = [
+    (_client_error("ThrottlingException", 429), UpstreamError, "upstream_unavailable"),
+    (_client_error("ModelTimeoutException", 408), UpstreamError, "upstream_unavailable"),
+    (_client_error("ServiceUnavailableException", 503), UpstreamError, "upstream_unavailable"),
+    (
+        lambda aws: aws.ReadTimeoutError(endpoint_url="http://test"),
+        UpstreamError,
+        "upstream_unavailable",
+    ),
+    (
+        lambda aws: aws.ConnectTimeoutError(endpoint_url="http://test"),
+        UpstreamError,
+        "upstream_unavailable",
+    ),
+    (
+        lambda aws: aws.EndpointConnectionError(endpoint_url="http://test"),
+        UpstreamError,
+        "upstream_unavailable",
+    ),
+    (_client_error("ValidationException", 400), UpstreamError, "request_rejected"),
+    (_client_error("AccessDeniedException", 403), UpstreamError, "request_rejected"),
+    (_client_error("ResourceNotFoundException", 404), UpstreamError, "request_rejected"),
+    (
+        lambda aws: aws.ParamValidationError(report="provider message"),
+        UpstreamError,
+        "upstream_error",
+    ),
+    (
+        _client_error("UnrecognizedClientException", 403),
+        ConfigurationError,
+        "authentication_failed",
+    ),
+    (_client_error("ExpiredTokenException", 403), ConfigurationError, "authentication_failed"),
+    (lambda aws: aws.NoCredentialsError(), ConfigurationError, "authentication_failed"),
+    (
+        lambda aws: aws.PartialCredentialsError(provider="env", cred_var="secret_key"),
+        ConfigurationError,
+        "authentication_failed",
+    ),
+]
+
+
+class _RaisingBedrockRuntime:
+    """Fake bedrock-runtime client whose converse() raises a fixed error."""
+
+    def __init__(self, error: Exception) -> None:
+        """Keep the error to raise."""
+        self.error = error
+
+    def converse(self, **kwargs):
+        """Raise the error."""
+        raise self.error
+
+
+class TestBedrockClientErrors:
+    """BedrockClient.complete turns botocore's errors into typed errors."""
+
+    @pytest.mark.parametrize(("build", "expected", "code"), BEDROCK_ERRORS)
+    def test_botocore_error_is_mapped_and_chained(self, build, expected, code):
+        """Each botocore error maps to its class and code, with the botocore error as the cause."""
+        raised = build(pytest.importorskip("botocore.exceptions"))
+        client = _make_bedrock_client_with_fake(_RaisingBedrockRuntime(raised))
+
+        with pytest.raises(expected) as exc:
+            client.complete("s", "u", "m", 0.0, PLAIN_SCHEMA)
+        assert type(exc.value) is expected
+        assert exc.value.code == code
+        assert exc.value.__cause__ is raised
+        assert "provider message" not in str(exc.value)
+        if expected is UpstreamError:
+            assert exc.value.service == "bedrock"
+            assert exc.value.retryable is (code == "upstream_unavailable")

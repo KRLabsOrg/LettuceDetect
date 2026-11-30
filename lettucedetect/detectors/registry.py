@@ -14,20 +14,37 @@ from lettucedetect.detectors.llm_client import LLMClient
 
 __all__ = ["load_detector"]
 
+# The prompt language of every encoder id: the default of ``lang``. The multilingual
+# ``lettucedect-v2-mmbert-base`` uses the English template.
+_ENCODER_LANG: dict[str, str] = {
+    "KRLabsOrg/lettucedect-base-modernbert-en-v1": "en",
+    "KRLabsOrg/lettucedect-large-modernbert-en-v1": "en",
+    "KRLabsOrg/lettucedect-v2-mmbert-base": "en",
+    "KRLabsOrg/lettucedect-mmbert-base-hu-v1": "hu",
+    "KRLabsOrg/lettucedect-mmbert-small-hu-v1": "hu",
+    "KRLabsOrg/lettucedect-210m-eurobert-de-v1": "de",
+    "KRLabsOrg/lettucedect-210m-eurobert-pl-v1": "pl",
+    "KRLabsOrg/lettucedect-210m-eurobert-it-v1": "it",
+    "KRLabsOrg/lettucedect-210m-eurobert-fr-v1": "fr",
+    "KRLabsOrg/lettucedect-210m-eurobert-es-v1": "es",
+    "KRLabsOrg/lettucedect-210m-eurobert-cn-v1": "cn",
+    "KRLabsOrg/lettucedect-610m-eurobert-de-v1": "de",
+    "KRLabsOrg/lettucedect-610m-eurobert-pl-v1": "pl",
+    "KRLabsOrg/lettucedect-610m-eurobert-it-v1": "it",
+    "KRLabsOrg/lettucedect-610m-eurobert-fr-v1": "fr",
+    "KRLabsOrg/lettucedect-610m-eurobert-es-v1": "es",
+    "KRLabsOrg/lettucedect-610m-eurobert-cn-v1": "cn",
+    "KRLabsOrg/tinylettuce-ettin-17m-en": "en",
+    "KRLabsOrg/tinylettuce-ettin-32m-en": "en",
+    "KRLabsOrg/tinylettuce-ettin-68m-en": "en",
+    "KRLabsOrg/tinylettuce-ettin-17m-en-bioasq": "en",
+    "KRLabsOrg/tinylettuce-ettin-32m-en-bioasq": "en",
+    "KRLabsOrg/tinylettuce-ettin-68m-en-bioasq": "en",
+}
+
 # Every model id the library knows, with the detector class that runs it.
 _REGISTRY: dict[str, type[BaseDetector]] = {
-    "KRLabsOrg/lettucedect-base-modernbert-en-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-large-modernbert-en-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-v2-mmbert-base": EncoderDetector,
-    "KRLabsOrg/lettucedect-mmbert-base-hu-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-de-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-pl-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-it-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-fr-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-es-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-210m-eurobert-cn-v1": EncoderDetector,
-    "KRLabsOrg/lettucedect-610m-eurobert-de-v1": EncoderDetector,
-    "KRLabsOrg/tinylettuce-ettin-17m-en": EncoderDetector,
+    **dict.fromkeys(_ENCODER_LANG, EncoderDetector),
     "KRLabsOrg/lettucedect-v2-qwen-2b": GenerativeDetector,
 }
 
@@ -79,7 +96,9 @@ def load_detector(
 
     An encoder id loads through :meth:`EncoderDetector.from_pretrained`, which may download.
     Its ``options`` are the fields of :class:`EncoderConfig` (or ``config``), ``taxonomy_head``,
-    ``include_taxonomy`` and the keyword arguments of the Hugging Face loaders.
+    ``include_taxonomy`` and the keyword arguments of the Hugging Face loaders. ``lang`` defaults
+    to the language of the model, for example ``"de"`` for a German model; a ``lang`` the caller
+    sets, as an option or in ``config``, is kept.
 
     A generative id builds a :class:`GenerativeDetector` on ``client``. Its ``options`` are the
     fields of :class:`GenerativeConfig` (or ``config``) and ``cache``.
@@ -109,11 +128,15 @@ def load_detector(
     if detector_class is EncoderDetector:
         if client is not None:
             raise _not_accepted(model_id, "client")
+        config = _pop_config(EncoderConfig, options) or EncoderConfig()
+        lang = _ENCODER_LANG[model_id]
+        if "lang" not in config.model_fields_set and config.lang != lang:
+            config = config.model_copy(update={"lang": lang})
         return EncoderDetector.from_pretrained(
             model_id,
             device=device,
             model_version=model_version,
-            config=_pop_config(EncoderConfig, options),
+            config=config,
             **options,
         )
     if client is None:

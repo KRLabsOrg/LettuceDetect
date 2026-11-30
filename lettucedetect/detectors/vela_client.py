@@ -9,6 +9,7 @@ a model. Every failure of the call is raised as a typed error from :mod:`.errors
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import httpx
@@ -24,11 +25,15 @@ _SERVICE = "vela"
 
 
 def _retry_after(response: httpx.Response) -> float | None:
-    """Return the ``Retry-After`` header in seconds, or ``None`` when it is absent or a date."""
+    """Return the ``Retry-After`` header in seconds.
+
+    ``None`` when it is absent, a date, negative or not finite.
+    """
     try:
-        return float(response.headers["retry-after"])
+        seconds = float(response.headers["retry-after"])
     except (KeyError, ValueError):
         return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def _rejected_field(response: httpx.Response) -> str | None:
@@ -97,7 +102,8 @@ class SystemOneClient:
     and certificate settings httpx would otherwise pick up. One client is safe to share between
     threads, so :class:`VelaDetector` does not serialize calls through it.
 
-    :param base_url: the server's base URL, for example ``http://127.0.0.1:8001``.
+    :param base_url: the server's base URL, for example ``http://127.0.0.1:8001``. It must start
+        with ``http://`` or ``https://``.
     :param model: the model name the server serves, sent with every request.
     :param api_key: sent as ``Authorization: Bearer <api_key>``; ``None`` sends no header.
     :param timeout: seconds to wait for the server, per request.
@@ -105,6 +111,7 @@ class SystemOneClient:
         custom transport. Its base URL, headers and timeout are the caller's to set, so
         ``base_url`` and ``timeout`` are not applied to it, and passing ``api_key`` with it raises
         :class:`ConfigurationError`: set the ``Authorization`` header on the client instead.
+        :meth:`close` leaves it open: the caller closes it.
     """
 
     # Read by VelaDetector: calls through this client need no scoring lock.
@@ -124,6 +131,18 @@ class SystemOneClient:
             raise ConfigurationError(
                 "base_url must not be blank.", code="invalid_config", param="base_url"
             )
+        try:
+            url = httpx.URL(base_url)
+        except httpx.InvalidURL as exc:
+            raise ConfigurationError(
+                "base_url is not a valid URL.", code="invalid_config", param="base_url"
+            ) from exc
+        if url.scheme not in ("http", "https") or not url.host:
+            raise ConfigurationError(
+                "base_url must start with http:// or https:// and name a host.",
+                code="invalid_config",
+                param="base_url",
+            )
         if not model.strip():
             raise ConfigurationError(
                 "model must not be blank.", code="invalid_config", param="model"
@@ -142,6 +161,7 @@ class SystemOneClient:
                 param="api_key",
             )
         self.model = model
+        self._owns_http = http_client is None
         if http_client is None:
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
             http_client = httpx.Client(
@@ -160,7 +180,7 @@ class SystemOneClient:
         :raises InvalidInputError: (``input_too_long``) the input does not fit the model's window.
         :raises UpstreamError: (``timeout``, ``connection_failed``, ``rate_limited``,
             ``server_error``, ``request_rejected``) the call failed; (``invalid_model_output``)
-            the reply is not a JSON object.
+            the reply cannot be decoded or is not a JSON object.
         """
         body = {"state": state, "model": self.model, "questions": questions}
         try:
@@ -178,6 +198,19 @@ class SystemOneClient:
                 code="connection_failed",
                 service=_SERVICE,
                 retryable=True,
+            ) from exc
+        except httpx.DecodingError as exc:
+            raise UpstreamError(
+                "The SystemOne server returned a reply that could not be decoded.",
+                code="invalid_model_output",
+                service=_SERVICE,
+            ) from exc
+        except httpx.RequestError as exc:
+            # What is left is a redirect loop.
+            raise UpstreamError(
+                "The request to the SystemOne server did not complete; check base_url.",
+                code="request_rejected",
+                service=_SERVICE,
             ) from exc
         if not response.is_success:
             logger.debug("systemone request failed: status=%d", response.status_code)
@@ -199,13 +232,14 @@ class SystemOneClient:
         return reply
 
     def close(self) -> None:
-        """Close the HTTP connections."""
-        self._http.close()
+        """Close the HTTP connections, unless the caller passed the ``http_client``."""
+        if self._owns_http:
+            self._http.close()
 
     def __enter__(self) -> SystemOneClient:
         """Return the client, for use in a ``with`` block."""
         return self
 
     def __exit__(self, *exc_info: object) -> None:
-        """Close the HTTP connections at the end of a ``with`` block."""
+        """Call :meth:`close` at the end of a ``with`` block."""
         self.close()

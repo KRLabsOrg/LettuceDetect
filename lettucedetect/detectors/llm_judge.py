@@ -19,6 +19,7 @@ from lettucedetect.detectors._llm_shared import (
     locate_items,
     request_context,
     resolve_taxonomy,
+    strip_code_fence,
     to_detected_spans,
     unparseable_response,
     verify_spans,
@@ -149,7 +150,8 @@ def response_format_block(
 def parse_hallucination_list(reply: str) -> list[Any]:
     """Parse a judge reply into its list of items.
 
-    A ``hallucination_list`` that is a JSON-encoded string is decoded.
+    A code fence around the JSON object is tolerated, and a ``hallucination_list`` that is a
+    JSON-encoded string is decoded.
 
     :param reply: the raw reply of the client.
     :returns: the items of ``hallucination_list``.
@@ -157,7 +159,7 @@ def parse_hallucination_list(reply: str) -> list[Any]:
         ``hallucination_list`` or has one that is not a list.
     """
     try:
-        items = json.loads(reply)["hallucination_list"]
+        items = json.loads(strip_code_fence(reply))["hallucination_list"]
         if isinstance(items, str):
             items = json.loads(items)
     except (json.JSONDecodeError, KeyError, TypeError) as exc:

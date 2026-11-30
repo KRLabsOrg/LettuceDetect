@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 
 from lettucedetect.detectors.errors import ConfigurationError, UpstreamError
 
@@ -226,12 +228,52 @@ class LLMClient(ABC):
         ...
 
 
-def _openai_unavailable(reason: str) -> UpstreamError:
+def _openai_unavailable(reason: str, retry_after: float | None = None) -> UpstreamError:
     """Build the error for an OpenAI call that may succeed when retried."""
     return UpstreamError(
         f"The OpenAI API did not answer: {reason}. Retry later.",
         code="upstream_unavailable",
         service="openai",
+        retryable=True,
+        retry_after=retry_after,
+    )
+
+
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    """Return the ``retry-after`` header in seconds, or ``None`` when it is not a usable number."""
+    try:
+        seconds = float(headers["retry-after"])
+    except (KeyError, ValueError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+# Error codes AWS returns when it does not accept the credentials of the request.
+_BEDROCK_CREDENTIAL_CODES = frozenset(
+    {
+        "ExpiredTokenException",
+        "InvalidClientTokenId",
+        "InvalidSignatureException",
+        "MissingAuthenticationTokenException",
+        "UnrecognizedClientException",
+    }
+)
+
+
+def _bedrock_credentials_rejected() -> ConfigurationError:
+    """Build the error for a Bedrock call made without credentials AWS accepts."""
+    return ConfigurationError(
+        "AWS has no valid credentials for the Bedrock call; check the AWS credentials.",
+        code="authentication_failed",
+    )
+
+
+def _bedrock_unavailable(reason: str) -> UpstreamError:
+    """Build the error for a Bedrock call that may succeed when retried."""
+    return UpstreamError(
+        f"Bedrock did not answer: {reason}. Retry later.",
+        code="upstream_unavailable",
+        service="bedrock",
         retryable=True,
     )
 
@@ -264,8 +306,12 @@ class OpenAIClient(LLMClient):
 
         :raises ConfigurationError: (``authentication_failed``) the API key was rejected;
             (``quota_exceeded``) the account has no quota left.
-        :raises UpstreamError: (``upstream_unavailable``) the request timed out, the connection
-            failed, the rate limit was hit or the server failed.
+        :raises UpstreamError: (``upstream_unavailable``, retryable) the request timed out, the
+            connection failed, the rate limit was hit or the server failed, with ``retry_after``
+            from the ``retry-after`` header of a rate-limit reply; (``request_rejected``) the API
+            answered with another status, for example 400 for a prompt over the context window;
+            (``upstream_error``) the SDK failed in another way; (``empty_response``) the reply
+            has no content.
         """
         import openai
 
@@ -298,14 +344,36 @@ class OpenAIClient(LLMClient):
                     "The OpenAI account has no quota left; check its plan and billing.",
                     code="quota_exceeded",
                 ) from exc
-            raise _openai_unavailable("the rate limit was hit") from exc
+            raise _openai_unavailable(
+                "the rate limit was hit", _retry_after(exc.response.headers)
+            ) from exc
         except openai.APITimeoutError as exc:
             raise _openai_unavailable("the request timed out") from exc
         except openai.APIConnectionError as exc:
             raise _openai_unavailable("the connection failed") from exc
-        except openai.InternalServerError as exc:
-            raise _openai_unavailable("the server failed") from exc
-        return resp.choices[0].message.content
+        except openai.APIStatusError as exc:
+            if exc.status_code >= 500:
+                raise _openai_unavailable("the server failed") from exc
+            if exc.status_code == 408:
+                raise _openai_unavailable("the request timed out") from exc
+            raise UpstreamError(
+                f"The OpenAI API rejected the request (HTTP {exc.status_code}); "
+                "check the model name and the size of the input.",
+                code="request_rejected",
+                service="openai",
+            ) from exc
+        except openai.APIError as exc:
+            raise UpstreamError(
+                f"The OpenAI call failed ({type(exc).__name__}).", service="openai"
+            ) from exc
+        content = resp.choices[0].message.content
+        if content is None:
+            raise UpstreamError(
+                "The OpenAI reply has no content; retry, or use another model.",
+                code="empty_response",
+                service="openai",
+            )
+        return content
 
 
 class BedrockClient(LLMClient):
@@ -342,26 +410,60 @@ class BedrockClient(LLMClient):
     ) -> str:
         """Run a completion via ``converse`` with a forced tool call for structured output.
 
-        :raises UpstreamError: (``empty_response``) the reply has no tool call.
+        :raises ConfigurationError: (``authentication_failed``) AWS has no credentials, or does
+            not accept them.
+        :raises UpstreamError: (``upstream_unavailable``, retryable) the request was throttled or
+            timed out, the connection failed or the service failed; (``request_rejected``) AWS
+            answered with another error, for example a validation error; (``upstream_error``)
+            botocore failed in another way; (``empty_response``) the reply has no tool call.
         """
-        resp = self._client.converse(
-            modelId=model,
-            system=[{"text": system}],
-            messages=[{"role": "user", "content": [{"text": user}]}],
-            inferenceConfig={"temperature": temperature, "maxTokens": self._MAX_TOKENS},
-            toolConfig={
-                "tools": [
-                    {
-                        "toolSpec": {
-                            "name": self._TOOL_NAME,
-                            "description": "Record the hallucinated spans found in the answer.",
-                            "inputSchema": {"json": schema},
+        from botocore import exceptions as aws
+
+        try:
+            resp = self._client.converse(
+                modelId=model,
+                system=[{"text": system}],
+                messages=[{"role": "user", "content": [{"text": user}]}],
+                inferenceConfig={"temperature": temperature, "maxTokens": self._MAX_TOKENS},
+                toolConfig={
+                    "tools": [
+                        {
+                            "toolSpec": {
+                                "name": self._TOOL_NAME,
+                                "description": "Record the hallucinated spans found in the answer.",
+                                "inputSchema": {"json": schema},
+                            }
                         }
-                    }
-                ],
-                "toolChoice": {"tool": {"name": self._TOOL_NAME}},
-            },
-        )
+                    ],
+                    "toolChoice": {"tool": {"name": self._TOOL_NAME}},
+                },
+            )
+        except aws.ClientError as exc:
+            aws_code = exc.response.get("Error", {}).get("Code")
+            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            if aws_code in _BEDROCK_CREDENTIAL_CODES:
+                raise _bedrock_credentials_rejected() from exc
+            # 408 is a model timeout and 429 is throttling or a model that is not ready.
+            if status in (408, 429) or status >= 500:
+                raise _bedrock_unavailable(f"the service answered HTTP {status}") from exc
+            raise UpstreamError(
+                f"Bedrock rejected the request (HTTP {status}); "
+                "check the model id, its access and the size of the input.",
+                code="request_rejected",
+                service="bedrock",
+            ) from exc
+        except (
+            aws.NoCredentialsError,
+            aws.PartialCredentialsError,
+            aws.CredentialRetrievalError,
+        ) as exc:
+            raise _bedrock_credentials_rejected() from exc
+        except (aws.HTTPClientError, aws.ConnectionError) as exc:
+            raise _bedrock_unavailable("the request timed out or the connection failed") from exc
+        except aws.BotoCoreError as exc:
+            raise UpstreamError(
+                f"The Bedrock call failed ({type(exc).__name__}).", service="bedrock"
+            ) from exc
         if resp.get("stopReason") == "max_tokens":
             logger.warning("Bedrock response truncated at maxTokens=%s", self._MAX_TOKENS)
         for block in resp["output"]["message"]["content"]:
