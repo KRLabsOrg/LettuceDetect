@@ -25,8 +25,10 @@ All notable changes to LettuceDetect are documented here.
 - `BaseDetector` bridges both interfaces: a subclass that implements `_detect` gets the `predict*` methods, and a subclass that implements only `predict` gets `detect`, which also goes through a `predict` overridden below the class that implements `_detect`. A subclass that implements neither raises `TypeError` when it is defined
 - `LettuceDetectDeprecationWarning`, the warning class of every deprecation in the library
 - `--method vela` and `--revision` in `scripts/evaluate_span_model.py`
+- LFM2.5-Encoder span tagger scripts: `scripts/train_lfm_span_detector.py` loads weights saved with a wrapper prefix, and `scripts/evaluate_lfm_span_model.py` reports results per source (#97)
 
 ### Changed
+- `TransformerDetector.predict_prompt_batch` used to score one sample at a time; it now pads and scores `batch_size` pairs (default 16) in one forward pass, in input order (#23, thanks @c71qu3)
 - `LLMDetector` spans that had no `confidence` key (the judge without `include_reasoning`, the generative models) now carry `confidence: 1.0`
 - `LLMDetector` used to cache every reply in `cache_<model>_<lang>.json` inside the installed package; it now caches, and writes a file, only when `cache_file` is passed
 - A reply that can't be parsed (not JSON, or without `hallucination_list` for the judge or `hallucinated_spans` for the generative models) used to return no spans; it now raises `UpstreamError` (`unparseable_response`)
@@ -51,6 +53,11 @@ All notable changes to LettuceDetect are documented here.
 - Concurrent `predict*` calls on one `TransformerDetector` used to run unsynchronised on the shared tokenizer; they now run one at a time
 - `pydantic`, `httpx`, `packaging` and `typing_extensions` are now required dependencies
 
+### Fixed
+- Claude Code Stop hook: `--min-confidence` above `0.0` no longer drops every span in `--llm-model` mode. Unscored spans are kept, matching `BaseDetector._filter_spans_by_confidence` (#117, thanks @Clannad47)
+- A batch call with different numbers of prompts and answers used to drop the extra items silently in some detectors; every detector now raises (#113, #122, thanks @c71qu3 and @YassinNouh21)
+- The generic LLM judge is now asked to list spans in answer order, with one item per occurrence of a repeated text, so repeated span texts map to the right occurrences (#85, thanks @kocaemre)
+
 ### Deprecated
 Each name below is deprecated since 0.3.0 and carries a `.. deprecated::` note in its docstring. Using one from outside the `lettucedetect` package warns with `LettuceDetectDeprecationWarning`; calls made inside the package are silent, so `HallucinationDetector`, which is not deprecated, does not warn. The `predict*` methods warn on every detector, once per call, and that warning covers their `min_confidence` and `output_format` arguments, which have no warning of their own. A `BaseDetector` subclass that implements only the `predict*` methods keeps working through `detect` and warns once per class; implement `_detect` instead.
 - `TransformerDetector`: use `EncoderDetector.from_pretrained`. Removed in 0.5.0.
@@ -67,11 +74,6 @@ Each name below is deprecated since 0.3.0 and carries a `.. deprecated::` note i
 ### Documentation
 - Errors and logging convention in `CONTRIBUTING.md`
 - "Vela 2.0" section in the detection methods guide, with the reproduced Vela 2.0 0.3B results
-
-## [Unreleased]
-
-### Fixed
-- Claude Code Stop hook: `--min-confidence` above `0.0` no longer drops every span in `--llm-model` mode. Unscored spans are kept, matching `BaseDetector._filter_spans_by_confidence` (#117)
 
 ## [0.2.3] - 2026-08-14
 

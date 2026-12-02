@@ -50,7 +50,7 @@ from lettucedetect.models.inference import HallucinationDetector
 # Load tiny but powerful model
 detector = HallucinationDetector(
     method="transformer", 
-    model_path="KRLabsOrg/tinylettuce-ettin-17m-en-v1"
+    model_path="KRLabsOrg/tinylettuce-ettin-17m-en"
 )
 
 # Detect hallucinations in medical context
