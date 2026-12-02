@@ -2,31 +2,28 @@
 
 LettuceDetect is maintained and evidence-driven. This roadmap separates near-term release work from research directions, and it intentionally has no delivery dates. Every item links to a GitHub issue where the discussion happens; milestones group them.
 
-## Now: [v0.2.4 — Faster, lighter, consistent inference](https://github.com/KRLabsOrg/LettuceDetect/milestone/1)
-
-The next PyPI release is about making the existing detectors more reliable, cheaper to install, and faster to run—not about adding new detection methods.
-
-Open:
-
-- [Real batched inference](https://github.com/KRLabsOrg/LettuceDetect/issues/23): `predict_prompt_batch` currently loops one sample at a time; the plan is padded-batch tokenization with a single forward pass.
-- [Lighter installs](https://github.com/KRLabsOrg/LettuceDetect/issues/69): lazy top-level imports so the LLM detector never touches torch. How to slim the default install without breaking existing users is an open design question; input welcome on the issue.
-- [Define evidence aggregation for chunked inference](https://github.com/KRLabsOrg/LettuceDetect/issues/74): benchmark whether evidence in any chunk or every chunk is required before changing the current conservative behavior.
-- [Dataset-level hallucination-rate evaluation and reporting](https://github.com/KRLabsOrg/LettuceDetect/issues/56): ships with 0.2.4.
-
-Shipped in this milestone so far: the network-free unit suite as a merge gate ([#73](https://github.com/KRLabsOrg/LettuceDetect/issues/73)), the `lettucedetect` CLI ([#47](https://github.com/KRLabsOrg/LettuceDetect/issues/47)), the detector latency/throughput benchmark ([#58](https://github.com/KRLabsOrg/LettuceDetect/issues/58)), token output from the LLM detector ([#65](https://github.com/KRLabsOrg/LettuceDetect/issues/65)), the `min_confidence` documentation ([#64](https://github.com/KRLabsOrg/LettuceDetect/issues/64)), and deterministic localization of repeated LLM spans ([#85](https://github.com/KRLabsOrg/LettuceDetect/issues/85)).
-
-## Next: [0.3.0 — One typed detect interface for the detectors](https://github.com/KRLabsOrg/LettuceDetect/issues/126)
+## Now: [0.3.0 — One typed detect interface for the detectors](https://github.com/KRLabsOrg/LettuceDetect/milestone/5)
 
 Release 0.3.0 gives the detectors package one typed interface: `detect`, `adetect`, `detect_batch` and `adetect_batch` take a typed request and return a typed result with spans, scores, usage and warnings. The existing API keeps working through adapters that are deprecated in 0.3.0 and removed in 0.5.0. The [changelog](CHANGELOG.md) lists every deprecated name and every behavior that changes through the existing API.
 
-Follow-ups, outside this release:
+The release also carries what was merged since 0.2.3: [real batched inference](https://github.com/KRLabsOrg/LettuceDetect/issues/23) for the encoder models, one length check for batch calls on every detector, and a [fix to the Claude Code Stop hook](https://github.com/KRLabsOrg/LettuceDetect/issues/117). The work is merged; [the release issue](https://github.com/KRLabsOrg/LettuceDetect/issues/100) tracks what is left.
 
-- Facade migration: move the `HallucinationDetector` facade, the CLI, the integrations, the evaluator and `lettucedetect_api/` off the deprecated names, then remove the rule that keeps calls from inside the package silent.
-- The HTTP contract: a typed detect route in `lettucedetect_api/` and deprecation of the old routes, related to [the stable HTTP contract](https://github.com/KRLabsOrg/LettuceDetect/issues/75).
-- Shared types: where `Chunk`, `Span`, `Usage` and the error classes live, and whether source ids must be unique. In 0.3.0 they are defined in `lettucedetect.detectors`, and source ids are not checked.
-- The LLM-call layer that replaces `LLMClient`, so that `usage` can report provider model names and token counts.
-- Native async LLM calls, the first follow-up after the LLM-call layer decision. The change adds to the signatures and results and removes nothing. The thread path stays as the default, because Bedrock, the fact checker and the encoder have no native async path. The caller owns the async client, as it owns the sync one. Two behaviors change and go in that release's changelog: cancelling `adetect` really cancels the call, and the OpenAI path stops using worker threads.
-- Documentation site: a migration page and pages for the new API. Re-exporting the new names from the `lettucedetect` root is also open.
+## Next: [Lighter installs, consistent inference, API follow-ups](https://github.com/KRLabsOrg/LettuceDetect/milestone/1)
+
+Making the detectors cheaper to install and more consistent to run:
+
+- [Lighter installs](https://github.com/KRLabsOrg/LettuceDetect/issues/69): lazy top-level imports so the LLM detector never touches torch. How to slim the default install without breaking existing users is an open design question; input welcome on the issue.
+- [Define evidence aggregation for chunked inference](https://github.com/KRLabsOrg/LettuceDetect/issues/74): benchmark whether evidence in any chunk or every chunk is required before changing the current conservative behavior.
+- [Dataset-level hallucination-rate evaluation and reporting](https://github.com/KRLabsOrg/LettuceDetect/issues/56)
+
+Follow-ups of the typed interface:
+
+- [Facade migration](https://github.com/KRLabsOrg/LettuceDetect/issues/206): move the `HallucinationDetector` facade, the CLI, the integrations, the evaluator and `lettucedetect_api/` off the deprecated names, then remove the rule that keeps calls from inside the package silent.
+- The HTTP contract: a typed detect route in `lettucedetect_api/` and deprecation of the old routes, part of [the stable HTTP contract](https://github.com/KRLabsOrg/LettuceDetect/issues/75).
+- [Shared types](https://github.com/KRLabsOrg/LettuceDetect/issues/207): where `Chunk`, `Span`, `Usage` and the error classes live, and whether source ids must be unique. In 0.3.0 they are defined in `lettucedetect.detectors`, and source ids are not checked.
+- [The LLM-call layer](https://github.com/KRLabsOrg/LettuceDetect/issues/208) that replaces `LLMClient`, so that `usage` can report provider model names and token counts.
+- [Native async LLM calls](https://github.com/KRLabsOrg/LettuceDetect/issues/209), the first follow-up after the LLM-call layer decision. The change adds to the signatures and results and removes nothing. The thread path stays as the default, because Bedrock, the fact checker and the encoder have no native async path. The caller owns the async client, as it owns the sync one. Two behaviors change and go in that release's changelog: cancelling `adetect` really cancels the call, and the OpenAI path stops using worker threads.
+- [Documentation site](https://github.com/KRLabsOrg/LettuceDetect/issues/210): a migration page and pages for the new API. Re-exporting the new names from the `lettucedetect` root is also open.
 
 ## Next: [Validation — Typed-span workflows](https://github.com/KRLabsOrg/LettuceDetect/milestone/3)
 
