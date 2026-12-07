@@ -150,6 +150,42 @@ detector = HallucinationDetector(method="llm", lang="de")
 predictions = detector.predict(context=contexts, question=question, answer=answer, output_format="spans")
 ```
 
+### Typed interface
+
+Every detector also has one typed interface: `detect`, `adetect`, `detect_batch` and `adetect_batch` take a request object and return a `Detection` with spans, scores, `usage` and `warnings`.
+
+```python
+from lettucedetect.detectors import Chunk, SourcesInput, load_detector
+
+detector = load_detector("KRLabsOrg/tinylettuce-ettin-17m-en")
+
+request = SourcesInput(
+    sources=[Chunk(id="doc-1", text="The capital of France is Paris. The population of France is 67 million.")],
+    question="What is the population of France?",
+    answer="The capital of France is Paris. The population of France is 69 million.",
+)
+
+detection = detector.detect(request)
+for span in detection.spans:
+    print(span.start, span.end, span.text, span.score)
+
+# One result per request, in input order. A failed request does not discard the others.
+for result in detector.detect_batch([request, request]):
+    print(result.ok, result.detection.spans if result.ok else result.error.code)
+```
+
+The LLM judge takes a client that you build. `OpenAIClient()` reads `OPENAI_API_KEY` unless you pass `api_key`:
+
+```python
+from lettucedetect.detectors import LLMJudgeDetector
+from lettucedetect.detectors.llm_client import OpenAIClient
+
+judge = LLMJudgeDetector(OpenAIClient(), "gpt-4.1-mini")
+detection = judge.detect(request)
+```
+
+`HallucinationDetector` and the `predict*` methods shown above keep working. The detector classes `TransformerDetector` and `LLMDetector`, `make_detector` and `CacheManager` are deprecated since 0.3.0; the [changelog](CHANGELOG.md) lists each deprecated name with its replacement.
+
 ### Typed spans (v2)
 
 The v2 models go beyond "hallucinated / not" and assign each span a **category** and **subcategory** from the hallucination taxonomy. With the encoder cascade, add a typing head on top of the fast binary detector:
