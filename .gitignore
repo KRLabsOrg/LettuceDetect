@@ -201,3 +201,4 @@ source_cache.zip
 stuff/
 AGENTS.md
 .claude/
+scripts/safety_pilot/data/pilot.jsonl
