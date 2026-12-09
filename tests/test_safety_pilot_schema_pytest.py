@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.safety_pilot.generate import collect, prompt_for
+from scripts.safety_pilot.generate import collect, prompt_for, split_counts
 from scripts.safety_pilot.schema import (
     PII_TYPES,
     SCENARIO_COUNTS,
@@ -214,3 +214,23 @@ def test_pilot_file_if_present_is_valid_and_has_the_planned_composition():
     records = load_pilot(PILOT_PATH)
     assert Counter(r.scenario for r in records) == SCENARIO_COUNTS
     assert len({r.id for r in records}) == len(records)
+
+
+class TestSplitCounts:
+    """Splitting a requested total over the scenarios."""
+
+    def test_full_pilot_matches_the_table(self):
+        """200 samples give exactly the composition table."""
+        assert split_counts(200) == SCENARIO_COUNTS
+
+    def test_default_twenty_adds_up(self):
+        """20 samples are spread over all six scenarios."""
+        counts = split_counts(20)
+        assert sum(counts.values()) == 20
+        assert set(counts) == set(SCENARIO_COUNTS)
+
+    def test_any_total_adds_up_and_small_totals_skip_scenarios(self):
+        """The counts always sum to the total; a total of 1 uses one scenario."""
+        for total in (1, 2, 7, 33, 199, 500):
+            assert sum(split_counts(total).values()) == total
+        assert len(split_counts(1)) == 1

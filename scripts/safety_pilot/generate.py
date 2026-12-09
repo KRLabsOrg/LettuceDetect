@@ -1,14 +1,15 @@
 """Generate the synthetic safety pilot (issue #119, criterion 3) with NVIDIA NeMo Data Designer.
 
-Development-only: this script needs ``pip install data-designer`` (the ``dev`` extra) and an API key
+Development-only: this script needs the ``dev`` extra (``uv run --extra dev``, which installs ``data-designer``) and an API key
 in an environment variable. The ``lettucedetect`` library never reads the environment; only this
 script does, and only the variable it is told to (``--api-key-env``).
 
 Usage (from the repository root)::
 
     export ANTHROPIC_API_KEY=...            # or MISTRAL_API_KEY, or the variable you name
-    python -m scripts.safety_pilot.generate --smoke --out /tmp/smoke.jsonl      # 1 per scenario
-    python -m scripts.safety_pilot.generate --out scripts/safety_pilot/data/pilot.jsonl
+    uv run --extra dev python -m scripts.safety_pilot.generate --smoke --out /tmp/smoke.jsonl      # 1 per scenario
+    uv run --extra dev python -m scripts.safety_pilot.generate --out /tmp/sample.jsonl                # 20 records
+    uv run --extra dev python -m scripts.safety_pilot.generate -n 200 --out scripts/safety_pilot/data/pilot.jsonl
 
 Providers, all through an OpenAI-compatible endpoint:
 
@@ -275,6 +276,25 @@ def collect(
     return records
 
 
+DEFAULT_NUM_SAMPLES = 20
+
+
+def split_counts(total: int) -> dict[str, int]:
+    """Split ``total`` samples over the scenarios in the proportions of ``SCENARIO_COUNTS``.
+
+    Uses the largest-remainder method, so the counts always add up to ``total`` and
+    ``total == sum(SCENARIO_COUNTS.values())`` (200) gives exactly ``SCENARIO_COUNTS``. Scenarios
+    that would get zero samples are left out.
+    """
+    base = sum(SCENARIO_COUNTS.values())
+    exact = {name: total * n / base for name, n in SCENARIO_COUNTS.items()}
+    counts = {name: int(value) for name, value in exact.items()}
+    by_remainder = sorted(exact, key=lambda name: exact[name] - counts[name], reverse=True)
+    for name in by_remainder[: total - sum(counts.values())]:
+        counts[name] += 1
+    return {name: n for name, n in counts.items() if n > 0}
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the generator."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -285,8 +305,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help="model id; defaults per provider")
     parser.add_argument("--base-url", help="endpoint of a custom provider")
     parser.add_argument("--api-key-env", help="variable holding the key; defaults per provider")
-    parser.add_argument("--smoke", action="store_true", help="one record per scenario")
+    parser.add_argument(
+        "-n",
+        "--num-samples",
+        type=int,
+        default=DEFAULT_NUM_SAMPLES,
+        help=f"total records to generate, split over the scenarios (default {DEFAULT_NUM_SAMPLES}; "
+        f"{sum(SCENARIO_COUNTS.values())} gives the full pilot)",
+    )
+    parser.add_argument(
+        "--smoke", action="store_true", help="one record per scenario; overrides --num-samples"
+    )
     args = parser.parse_args(argv)
+    if args.num_samples < 1:
+        parser.error("--num-samples must be at least 1")
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     if args.provider == "vllm":
@@ -305,7 +337,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Set {api_key_env} to your API key first.", file=sys.stderr)
         return 2
 
-    counts = {name: 1 for name in SCENARIO_COUNTS} if args.smoke else dict(SCENARIO_COUNTS)
+    counts = (
+        {name: 1 for name in SCENARIO_COUNTS} if args.smoke else split_counts(args.num_samples)
+    )
     with tempfile.TemporaryDirectory() as work_dir:
         generate = make_data_designer_generator(provider, model, api_key_env, Path(work_dir))
         records = collect(generate, counts)
