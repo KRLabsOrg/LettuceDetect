@@ -30,14 +30,18 @@ from lettucedetect.detectors.errors import (
     UpstreamError,
 )
 from lettucedetect.detectors.types import (
+    DetectedSpan,
     Detection,
     DetectRequest,
     ResultWarning,
+    SafetyScore,
+    SafetySpan,
     SourcesInput,
     Usage,
 )
 from lettucedetect.detectors.vela_client import SystemOneClient
 from lettucedetect.detectors.vela_dialects import DIALECTS, DialectName, invalid_output, is_int
+from lettucedetect.detectors.vela_safety import Parts, SafetyConfig, plan_calls, read_call
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +113,10 @@ class VelaConfig(BaseModel):
         the default ``instructions`` and ``criteria``. With ``"vela3"`` only the default
         ``unsupported`` label is trained and calibrated. ``threshold=None`` keeps the model's own
         threshold (audit-small 0.5, vela3-fast 0.45).
+    :param safety: switches the safety mode on: PII, toxic, hazard and injection spans and
+        prompt-attack, harm and refusal scores for the request, the context and the answer, next
+        to the hallucination spans. ``None`` (the default) leaves it off; see
+        :class:`SafetyConfig`.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
@@ -118,6 +126,7 @@ class VelaConfig(BaseModel):
     threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     max_length: int = Field(default=8192, gt=0)
     dialect: DialectName = "vela2"
+    safety: SafetyConfig | None = None
 
     @model_validator(mode="wrap")
     @classmethod
@@ -155,6 +164,8 @@ class VelaConfig(BaseModel):
                 if config.instructions != _DEFAULT_INSTRUCTIONS
                 else "criteria",
             )
+        if config.safety is not None:
+            config.safety.check_dialect(config.dialect)
         return config
 
 
@@ -388,13 +399,19 @@ class VelaDetector(BaseDetector):
         else:
             units["source_chars"] = len(request.prompt)
         context = self._context(request)
-        state = self._dialect.state(context, answer)
-        if not answer.strip():
+        safety = self.config.safety
+        if not answer.strip() and safety is None:
             # Vela rejects an empty answer part, and there is nothing to flag in it.
             logger.debug("detect skipped: the answer is blank")
             return Detection(usage=[self._usage(units)])
+        parts = self._parts(request)
+        calls = plan_calls(self.config.dialect, parts, safety) if safety is not None else []
+        asks_halu = bool(answer.strip())
+        if not asks_halu:
+            logger.debug("hallucination question skipped: the answer is blank")
 
         requested = time.perf_counter()
+        replies: list[dict[str, Any]] = []
         with self._scoring_lock if self._lock_calls else contextlib.nullcontext():
             started = time.perf_counter()
             logger.debug(
@@ -403,38 +420,35 @@ class VelaDetector(BaseDetector):
                 self.model_id,
                 (started - requested) * 1000,
             )
-            try:
-                reply = self.model.system_one(state=state, questions=self._questions())
-            except LettuceDetectError:
-                # A model that already raises typed errors (InvalidInputError is a ValueError)
-                # passes them through as they are.
-                raise
-            except ValueError as exc:
-                # Vela raises its SystemOneError (a ValueError) for a request it rejects. Its
-                # message may quote the input, so it is chained but never repeated.
-                if getattr(exc, "type", None) == "too_long":
-                    # With one source part Vela can cut the input, so this is left for questions
-                    # that alone do not fit the window.
-                    raise InvalidInputError(
-                        "The input does not fit the model's token window; pass a shorter input.",
-                        code="input_too_long",
-                        param="request",
-                    ) from exc
-                raise UpstreamError(
-                    "Vela rejected the request. Check that the model speaks SystemOne.",
-                    code="invalid_model_output",
-                    service="vela",
-                ) from exc
+            halu_reply = None
+            if asks_halu:
+                state = self._dialect.state(context, answer)
+                halu_reply = self._call(state, self._questions())
+            # The lock is held across the calls, so one detect stays atomic.
+            replies = [self._call(call.state, call.questions) for call in calls]
             scoring_ms = (time.perf_counter() - started) * 1000
 
-        if not isinstance(reply, dict):
-            raise invalid_output("the reply is not an object")
-        self._dialect.check_errors(reply, _QUESTION_ID)
-        spans = self._dialect.parse_spans(reply, _QUESTION_ID, answer, self.config.criteria)
-        input_tokens = self._input_tokens(reply)
+        spans: list[DetectedSpan | SafetySpan] = []
+        safety_scores: list[SafetyScore] = []
+        input_tokens = None
+        if halu_reply is not None:
+            self._dialect.check_errors(halu_reply, _QUESTION_ID)
+            spans.extend(
+                self._dialect.parse_spans(halu_reply, _QUESTION_ID, answer, self.config.criteria)
+            )
+            input_tokens = self._input_tokens(halu_reply)
+        total_tokens = input_tokens or 0
+        for call, reply in zip(calls, replies, strict=True):
+            call_spans, call_scores = read_call(self._dialect, call, reply, parts)
+            spans.extend(call_spans)
+            safety_scores.extend(call_scores)
+            total_tokens += self._input_tokens(reply) or 0
         warnings: list[ResultWarning] = []
+        if calls:
+            units["safety_calls"] = len(calls)
+        if input_tokens is not None or calls:
+            units["input_tokens"] = total_tokens
         if input_tokens is not None:
-            units["input_tokens"] = input_tokens
             # Vela cuts one part of the input until the sequence is exactly max_length tokens, and
             # scores a long answer in windows whose tokens add up past it. An input that fits
             # exactly is reported too: the reply has no way to tell the two apart.
@@ -458,13 +472,61 @@ class VelaDetector(BaseDetector):
                     )
                 )
         logger.debug(
-            "detect finished: spans=%d input_tokens=%s truncated=%s scoring_ms=%.1f",
+            "detect finished: spans=%d scores=%d calls=%d input_tokens=%s truncated=%s "
+            "scoring_ms=%.1f",
             len(spans),
-            input_tokens,
+            len(safety_scores),
+            len(calls),
+            total_tokens,
             bool(warnings),
             scoring_ms,
         )
-        return Detection(spans=spans, usage=[self._usage(units)], warnings=warnings)
+        return Detection(
+            spans=spans, safety_scores=safety_scores, usage=[self._usage(units)], warnings=warnings
+        )
+
+    def _call(self, state: dict[str, str], questions: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """Send one SystemOne call and return the reply, with the model's errors made typed."""
+        try:
+            reply = self.model.system_one(state=state, questions=questions)
+        except LettuceDetectError:
+            # A model that already raises typed errors (InvalidInputError is a ValueError)
+            # passes them through as they are.
+            raise
+        except ValueError as exc:
+            # Vela raises its SystemOneError (a ValueError) for a request it rejects. Its
+            # message may quote the input, so it is chained but never repeated.
+            if getattr(exc, "type", None) == "too_long":
+                # With one source part Vela can cut the input, so this is left for questions
+                # that alone do not fit the window.
+                raise InvalidInputError(
+                    "The input does not fit the model's token window; pass a shorter input.",
+                    code="input_too_long",
+                    param="request",
+                ) from exc
+            raise UpstreamError(
+                "Vela rejected the request. Check that the model speaks SystemOne.",
+                code="invalid_model_output",
+                service="vela",
+            ) from exc
+        if not isinstance(reply, dict):
+            raise invalid_output("the reply is not an object")
+        return reply
+
+    @staticmethod
+    def _parts(request: DetectRequest) -> Parts:
+        """Return the texts safety scans: the request, the non-blank chunks and the answer.
+
+        A ``PromptInput`` holds the request and the context together, so the whole prompt is the
+        request part and there is no context part.
+        """
+        answer = request.answer if request.answer.strip() else None
+        if isinstance(request, SourcesInput):
+            question = request.question if request.question and request.question.strip() else None
+            chunks = tuple(chunk for chunk in request.sources if chunk.text.strip())
+            return Parts(question, chunks, answer)
+        prompt = request.prompt if request.prompt.strip() else None
+        return Parts(prompt, (), answer)
 
     def _usage(self, units: dict[str, int]) -> Usage:
         """Return the usage entry of the Vela model."""

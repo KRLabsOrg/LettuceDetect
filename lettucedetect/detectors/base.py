@@ -519,6 +519,8 @@ class BaseDetector(ABC):
             ]
         result = []
         for span in detection.spans:
+            if span.kind != "hallucination":
+                continue
             item = {
                 "start": span.start,
                 "end": span.end,

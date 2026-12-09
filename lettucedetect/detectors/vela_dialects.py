@@ -71,6 +71,16 @@ class Dialect:
         The message of the model is never repeated: it can quote the input.
         """
 
+    def decision_score(self, reply: dict[str, Any], question_id: str, label: str) -> float:
+        """Return the probability of ``label`` for a decision question.
+
+        :raises UpstreamError: (``invalid_model_output``) the reply has no such score.
+        """
+        item = self.question_reply(reply, question_id)
+        probabilities = item.get("probabilities") if item is not None else None
+        value = probabilities.get(label) if isinstance(probabilities, dict) else None
+        return _unit_interval(value, f"the probability of {label!r}")
+
     def span_items(self, reply: dict[str, Any], question_id: str) -> list[Any]:
         """Return the raw span list of one question.
 
@@ -125,6 +135,16 @@ class Dialect:
         return spans
 
 
+def _unit_interval(value: object, where: str) -> float:
+    """Return ``value`` as a float in [0, 1].
+
+    :raises UpstreamError: (``invalid_model_output``) it is not a number in [0, 1].
+    """
+    if not (is_number(value) and 0.0 <= value <= 1.0):  # type: ignore[operator]
+        raise invalid_output(f"{where} is not a score in [0, 1]")
+    return float(value)  # type: ignore[arg-type]
+
+
 class Vela2Dialect(Dialect):
     """Vela 2.0: ``source`` and ``answer``, spans at ``reply["spans"][id]`` with ``probability``.
 
@@ -133,6 +153,11 @@ class Vela2Dialect(Dialect):
     """
 
     name: DialectName = "vela2"
+
+    def decision_score(self, reply: dict[str, Any], question_id: str, label: str) -> float:
+        """Return ``answers[question_id]["noul"]``, the probability of the yes answer."""
+        item = self.question_reply(reply, question_id)
+        return _unit_interval(item.get("noul") if item is not None else None, "noul")
 
     def span_items(self, reply: dict[str, Any], question_id: str) -> list[Any]:
         """Return ``reply["spans"][question_id]``."""

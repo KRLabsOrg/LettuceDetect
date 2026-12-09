@@ -32,12 +32,15 @@ from lettucedetect.detectors.types import (
     DetectRequest,
     PromptInput,
     ResultWarning,
+    SafetyScore,
+    SafetySpan,
     SourcesInput,
     Span,
     TokenScore,
     Usage,
 )
 from lettucedetect.detectors.vela import VelaConfig, VelaDetector
+from lettucedetect.detectors.vela_safety import SafetyConfig
 
 __all__ = [
     "BaseDetector",
@@ -64,6 +67,9 @@ __all__ = [
     "RAGFactCheckerDetector",
     "ResponseCache",
     "ResultWarning",
+    "SafetyConfig",
+    "SafetyScore",
+    "SafetySpan",
     "SourcesInput",
     "Span",
     "SyncCacheBase",

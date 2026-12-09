@@ -212,6 +212,48 @@ What differs from Vela 2.0:
 - **`max_length` is ignored.** audit-small scores a long input in windows and vela3-fast cuts nothing (it refuses over 32,768 tokens), so there is no `input_truncated` warning. An input a model refuses as too long raises `InvalidInputError` (`input_too_long`); a question it rejects raises `UpstreamError` (`invalid_model_output`).
 - **The context.** The request and the sources are sent as the `context` part, joined as for Vela 2.0. vela3-fast's card does not document its training layout for the question, so how it scores with this join is worth measuring on your data.
 
+### Safety mode
+
+`VelaConfig(safety=SafetyConfig())` makes `VelaDetector` look for unsafe content next to the hallucination spans. It is off by default, and without it nothing changes. It works on `"vela2"`, `"audit"` and `"vela3"`:
+
+```python
+from lettucedetect.detectors import SafetyConfig, VelaConfig, VelaDetector
+
+detector = VelaDetector.from_pretrained(
+    "vllm-sr/Vela-2.0-0.3B", revision="<commit>", config=VelaConfig(safety=SafetyConfig())
+)
+result = detector.detect(request)
+pii = [s for s in result.spans if s.kind == "safety" and s.signal == "pii"]
+attack = [s for s in result.safety_scores if s.name == "prompt_attack" and s.part == "context"]
+```
+
+The request, every non-blank context chunk and the answer are scanned (`SafetyConfig.parts` narrows it), so an attack hidden in a retrieved document is found too. There are two kinds of signal:
+
+- **Spans** go into `Detection.spans` as `SafetySpan` entries, after the hallucination spans. `kind` is `"safety"`, `signal` is `pii`, `toxic`, `hazard` or `injection`, `part` is `request`, `context` or `answer`, and `source_id` names the chunk for a context span. `start` and `end` are offsets in that part's text (in the chunk, for context), and `text` is the text between them. A span that crosses a part boundary is clipped to the part where it starts. Spans of different signals may overlap and are never merged. `category` is the specific label: the PII type, the toxic label, the hazard category or `"injection"`. `min_score` filters spans of both kinds.
+- **Scores** go into `Detection.safety_scores` as `SafetyScore` entries: `prompt_attack` (request and context), `safety` (request and answer) and `refusal` (answer). `min_score` does not touch them, and an entry that is missing was not computed.
+
+`predict` and the HTTP API return only the hallucination spans.
+
+| signal | kind | `vela2` | `audit` | `vela3` | default |
+|---|---|---|---|---|---|
+| `pii` (17 types) | spans | yes | yes | yes | on |
+| `toxic` | spans | yes | yes | yes (4 labels we chose) | on |
+| `prompt_attack` | score | yes | yes | yes | on |
+| `safety` | score | yes | yes | yes | on |
+| `hazard` | spans | no | yes (`category` is the S-code) | yes (`category` is the Aegis name) | off |
+| `injection` | spans | no | yes | no | off |
+| `refusal` | score | no | yes | yes | off |
+
+A signal a model cannot answer raises `ConfigurationError` (`unsupported_signal`) when the config is built. The wording of a question can be set (`toxic_instructions` and its siblings) on `"vela2"` only; the other two route a question by its trained text, so setting it raises `invalid_config`.
+
+What to know:
+
+- **Cost.** Each part is scanned in its own call with only that text in the state, as the models were trained, so one `detect` makes up to six `system_one` calls (the hallucination question, then request, context, answer, an indirect-injection read on audit-small, and the answer harm and refusal call). With audit-small and vela3-fast each question is a forward pass: four questions took 0.3 to 0.4 s on CPU. `usage.units` reports `safety_calls` and the summed `input_tokens`. The lock is held across the calls, so a `detect` stays atomic and any error aborts it with no partial result. `hazard`, `injection` and `refusal` are off by default for this cost, and because hazard spans were noisy in a smoke run (audit-small marked a name as S7).
+- **A blank answer** runs only the safety questions. The answer `safety` score and `refusal` judge the answer to a request, so they need a question. A `PromptInput` is scanned whole as the `request` part; it has no context part.
+- **The context `prompt_attack` score** reuses the attack decision on text it was not trained on (it was trained on user requests), on every model. It ranked an injected note high in a smoke run, but treat it as a zero-shot use.
+- **Thresholds** are the model's own unless you set `pii_threshold`, `toxic_threshold`, `hazard_threshold` or `injection_threshold`. Vela 2.0 returns toxic spans only above a low threshold, so the detector sends 0.1, the calibration of the 0.3B; those spans are wide and noisy. audit-small's span threshold is not a plain cutoff.
+- **Per model.** audit-small's injection spans are weak on public prompt-injection text (15.5 F1) and its hazard spans were noisy. vela3-fast's toxic labels are our subset and its spans change with the label set, and its toxic threshold is untuned (0.5). The hazard taxonomies differ: S-codes on audit-small, Aegis names on vela3-fast.
+
 ### When to choose Vela
 
 Hallucination example-F1 on the 10,698-example test set and on RAGTruth, as reported by Vela ([EVALUATION.md](https://huggingface.co/vllm-sr/Vela-2.0-4B/blob/main/EVALUATION.md)); the 0.3B number is reproduced in [Vela 2.0 0.3B results](../code-hallucination/results_vela.md):

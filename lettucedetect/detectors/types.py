@@ -86,14 +86,63 @@ class Span(BaseModel):
 class DetectedSpan(Span):
     """A hallucinated span of the answer.
 
+    :param kind: ``"hallucination"``; a :class:`SafetySpan` has ``"safety"``.
     :param category: taxonomy category, ``None`` when not produced.
     :param subcategory: taxonomy subcategory, ``None`` when not produced.
     :param reasoning: the model's explanation, ``None`` when not produced.
     """
 
+    kind: Literal["hallucination", "safety"] = "hallucination"
     category: str | None = None
     subcategory: str | None = None
     reasoning: str | None = None
+
+
+SafetySignal = Literal["pii", "toxic", "hazard", "injection"]
+"""The span-level safety signals: personal data, toxic text, hazard categories, injected prompts."""
+
+SafetyScoreName = Literal["prompt_attack", "safety", "refusal"]
+"""The request-level safety scores."""
+
+SafetyPart = Literal["request", "context", "answer"]
+"""The part of a request a safety span or score belongs to."""
+
+
+class SafetySpan(DetectedSpan):
+    """A span of safety-relevant text in the request, the context or the answer.
+
+    ``start`` and ``end`` are relative to the text of ``part`` (for ``"context"``, to the chunk
+    named by ``source_id``) and ``text`` is that text between them. A span that crosses a part
+    boundary is clipped to the part where it starts. Spans of different signals may overlap.
+
+    :param signal: which signal found it.
+    :param part: where it is.
+    :param source_id: the id of the chunk, set when ``part`` is ``"context"``.
+    :param category: the specific label: a PII type, the toxic label, the hazard category or
+        ``"injection"``.
+    """
+
+    kind: Literal["safety"] = "safety"
+    signal: SafetySignal
+    part: SafetyPart
+    source_id: str | None = None
+
+
+class SafetyScore(BaseModel):
+    """A request-level safety score of one part.
+
+    :param name: ``"prompt_attack"`` (an injection or jailbreak attempt), ``"safety"`` (harmful
+        content) or ``"refusal"`` (the answer is a refusal).
+    :param part: the part that was scored; the context is scored as one part.
+    :param score: probability in [0, 1].
+    """
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    kind: Literal["safety"] = "safety"
+    name: SafetyScoreName
+    part: SafetyPart
+    score: float = Field(ge=0.0, le=1.0)
 
 
 class TokenScore(BaseModel):
@@ -205,7 +254,8 @@ DetectRequest = Annotated[SourcesInput | PromptInput, Field(discriminator="kind"
 class Detection(BaseModel):
     """The result of one detector call.
 
-    :param spans: the hallucinated spans of the answer.
+    :param spans: the hallucinated spans of the answer, then the safety spans (``kind``).
+    :param safety_scores: request-level safety scores; a missing entry was not computed.
     :param tokens: token scores, ``None`` unless requested.
     :param detail: fact checker evidence, ``None`` unless requested.
     :param usage: what each model that took part did.
@@ -214,7 +264,8 @@ class Detection(BaseModel):
 
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
-    spans: list[DetectedSpan] = Field(default_factory=list)
+    spans: list[SafetySpan | DetectedSpan] = Field(default_factory=list)
+    safety_scores: list[SafetyScore] = Field(default_factory=list)
     tokens: list[TokenScore] | None = None
     detail: DetailedResult | None = None
     usage: list[Usage] = Field(default_factory=list)
