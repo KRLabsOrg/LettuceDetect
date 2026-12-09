@@ -1,0 +1,21 @@
+{
+  "_source": "SYNTHETIC, not captured: the in-band error vela3-fast documents for an input over 32,768 tokens; replace with a capture when one is made",
+  "state": {
+    "context": "User request: When does it ship?\n\nShips Friday.",
+    "answer": "Ships Monday."
+  },
+  "reply": {
+    "model": "vllm-sr/vela3-fast",
+    "answers": {
+      "halu": {
+        "type": "span",
+        "error": "unsupported",
+        "message": "ZEBRA-INPUT-TEXT is longer than the maximum model length"
+      }
+    },
+    "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0
+    }
+  }
+}

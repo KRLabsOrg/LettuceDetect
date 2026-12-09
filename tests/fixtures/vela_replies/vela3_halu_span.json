@@ -1,0 +1,33 @@
+{
+  "_source": "captured by running vllm-sr/vela3-fast on CPU, 2026-12",
+  "state": {
+    "context": "User request: When does it ship?\n\nShips Friday.",
+    "answer": "Ships Monday."
+  },
+  "reply": {
+    "model": "vllm-sr/vela3-fast",
+    "answers": {
+      "halu": {
+        "type": "span",
+        "target": "answer",
+        "spans": [
+          {
+            "start": 6,
+            "end": 12,
+            "label": "unsupported",
+            "probability": 0.9996000528335571,
+            "text": "Monday",
+            "score": 0.9996000449694643
+          }
+        ],
+        "head": "span_set",
+        "head_reason": "span_set adapter; halu label set",
+        "threshold": 0.45
+      }
+    },
+    "usage": {
+      "input_tokens": 34,
+      "output_tokens": 0
+    }
+  }
+}

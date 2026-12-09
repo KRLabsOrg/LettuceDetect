@@ -44,6 +44,17 @@ def _rejected_field(response: httpx.Response) -> str | None:
         return None
 
 
+def _too_long(response: httpx.Response) -> bool:
+    """Whether a 422 reply says the input is longer than the model accepts (the vela3 server)."""
+    try:
+        detail = response.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    if isinstance(detail, dict) and "invalid_questions" in detail:
+        return False
+    return "longer than the maximum model length" in str(detail)
+
+
 def _status_error(
     response: httpx.Response,
 ) -> ConfigurationError | InvalidInputError | UpstreamError:
@@ -61,6 +72,13 @@ def _status_error(
         )
     if status == 413:
         # The server's "too_long": the same error as a local model that cannot fit the input.
+        return InvalidInputError(
+            "The input does not fit the model's token window; pass shorter sources.",
+            code="input_too_long",
+            param="request",
+        )
+    if status == 422 and _too_long(response):
+        # vela3_server.py answers 422 for every refusal, so the over-length one is told by text.
         return InvalidInputError(
             "The input does not fit the model's token window; pass shorter sources.",
             code="input_too_long",

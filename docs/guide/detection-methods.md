@@ -147,6 +147,71 @@ Call `detector.close()`, or use the detector in a `with` block, to close its HTT
 
 A rejected key raises `ConfigurationError`. A timeout, a connection error, a rate limit, a server error or an unreadable reply raises `UpstreamError`, with `retryable` set when a retry can help. Install the in-process runtime with `pip install 'lettucedetect[vela]'`; the server mode needs no extra.
 
+### audit-small and vela3-fast
+
+`VelaDetector` also runs the hallucination question on [KRLabsOrg/audit-small](https://huggingface.co/KRLabsOrg/audit-small) and [vllm-sr/vela3-fast](https://huggingface.co/vllm-sr/vela3-fast). They answer SystemOne a little differently, so say which one you hold with `VelaConfig(dialect=...)`: `"vela2"` (the default), `"audit"` or `"vela3"`. The dialect is never guessed from a reply.
+
+The library never imports a model's own runtime files, so for these two you load the model and pass it in. `VelaDetector.from_pretrained` loads through `AutoModel`, which only works for a model that has a `system_one` method behind it; for audit-small and vela3-fast it raises `ConfigurationError` (`invalid_config`) after loading. Both cards pin `transformers==5.17.0`; the `vela` extra allows newer versions, which worked in a smoke run but is not a guarantee. Fill in `<commit>` with a revision you have reviewed:
+
+```python
+# audit-small
+import sys
+from huggingface_hub import snapshot_download
+from lettucedetect.detectors import VelaConfig, VelaDetector
+
+path = snapshot_download("KRLabsOrg/audit-small", local_dir="audit-small", revision="<commit>")
+sys.path.insert(0, path)
+from inference import AuditModel
+
+detector = VelaDetector(
+    AuditModel.from_pretrained(path),
+    config=VelaConfig(dialect="audit"),
+    model_id="KRLabsOrg/audit-small",
+    model_version="<commit>",
+)
+```
+
+```python
+# vela3-fast: only the weights the detector needs, not the whole 6.6 GB
+path = snapshot_download(
+    "vllm-sr/vela3-fast",
+    local_dir="vela3-fast",
+    revision="<commit>",
+    allow_patterns=[
+        "*.json", "*.py", "model.safetensors", "router_adapter.safetensors",
+        "span_adapter.safetensors", "span_sets_adapter.safetensors",
+    ],
+)
+sys.path.insert(0, path)
+from vela3_encoder import Vela3Encoder
+
+detector = VelaDetector(
+    Vela3Encoder.load(path),
+    config=VelaConfig(dialect="vela3"),
+    model_id="vllm-sr/vela3-fast",
+    model_version="<commit>",
+)
+```
+
+`vela3-fast` also runs behind its `vela3_server.py` with `VelaDetector.from_server(..., config=VelaConfig(dialect="vela3"))`; audit-small has no server.
+
+Other models of the [Vela 3.0 collection](https://huggingface.co/collections/vllm-sr/vela-30) speak the `"vela3"` dialect too. Checked on CPU with the "Ships Friday." example (each one flagged "Monday"):
+
+| Model | Load with |
+|---|---|
+| `vela3.1-fast`, `vela3.1-pico-150m` | `Vela3Encoder.load(path)` as for vela3-fast; the span threshold is 0.65 |
+| `vela3-lite` | `VelaDetector.from_pretrained("vllm-sr/vela3-lite", config=VelaConfig(dialect="vela3"), revision="<commit>")` (needs `accelerate`; the reply reports 0 `input_tokens`) |
+
+`vela3.1-pico-380m` ships the same runtime files as the 150m, and `vela3-mini`, `vela3-flash` and `vela3-turbo` the same as `vela3-lite`; they were not run. `vela3-fast-vision` is an image model and is not covered.
+
+What differs from Vela 2.0:
+
+- **One process per model.** Both ship modules with the same names (`vela3_encoder`, `vela3_schema`, `ub_d3_common`), so audit-small and vela3-fast cannot be loaded in one Python process.
+- **Thresholds.** With `threshold=None` each model uses its own: 0.5 for audit-small, 0.45 for vela3-fast. `VelaConfig.threshold` still overrides it.
+- **The question.** audit-small routes a question by its label set and ignores its wording, so `dialect="audit"` accepts only the default `instructions` and `criteria`. On `"vela3"` they are used, but only the `unsupported` label is trained and calibrated.
+- **`max_length` is ignored.** audit-small scores a long input in windows and vela3-fast cuts nothing (it refuses over 32,768 tokens), so there is no `input_truncated` warning. An input a model refuses as too long raises `InvalidInputError` (`input_too_long`); a question it rejects raises `UpstreamError` (`invalid_model_output`).
+- **The context.** The request and the sources are sent as the `context` part, joined as for Vela 2.0. vela3-fast's card does not document its training layout for the question, so how it scores with this join is worth measuring on your data.
+
 ### When to choose Vela
 
 Hallucination example-F1 on the 10,698-example test set and on RAGTruth, as reported by Vela ([EVALUATION.md](https://huggingface.co/vllm-sr/Vela-2.0-4B/blob/main/EVALUATION.md)); the 0.3B number is reproduced in [Vela 2.0 0.3B results](../code-hallucination/results_vela.md):

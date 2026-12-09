@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import logging
-import numbers
 import threading
 import time
 from pathlib import Path
@@ -31,7 +30,6 @@ from lettucedetect.detectors.errors import (
     UpstreamError,
 )
 from lettucedetect.detectors.types import (
-    DetectedSpan,
     Detection,
     DetectRequest,
     ResultWarning,
@@ -39,6 +37,7 @@ from lettucedetect.detectors.types import (
     Usage,
 )
 from lettucedetect.detectors.vela_client import SystemOneClient
+from lettucedetect.detectors.vela_dialects import DIALECTS, DialectName, invalid_output, is_int
 
 logger = logging.getLogger(__name__)
 
@@ -87,25 +86,6 @@ def _check_runtime() -> None:
             raise _missing_dependency(f"the {package} package")
 
 
-def _invalid_output(message: str) -> UpstreamError:
-    """Build the error for a reply that does not have the SystemOne span shape."""
-    return UpstreamError(
-        f"Vela returned an unreadable reply: {message}. Check that the model speaks SystemOne.",
-        code="invalid_model_output",
-        service="vela",
-    )
-
-
-def _is_int(value: object) -> bool:
-    """Whether ``value`` is an integer (NumPy integers included) and not a bool."""
-    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
-
-
-def _is_number(value: object) -> bool:
-    """Whether ``value`` is a real number (NumPy floats included) and not a bool."""
-    return isinstance(value, numbers.Real) and not isinstance(value, bool)
-
-
 class VelaConfig(BaseModel):
     """Options of a :class:`VelaDetector`.
 
@@ -121,7 +101,14 @@ class VelaConfig(BaseModel):
     :param max_length: the model's input budget in tokens. It does not change the model; a reply
         that used the whole budget is reported with the ``input_truncated`` warning. The reply
         cannot tell a cut input from one that fits exactly or a long answer scored in windows,
-        so those are reported too.
+        so those are reported too. Only ``dialect="vela2"`` cuts inputs; for the other dialects
+        it is ignored.
+    :param dialect: how the model speaks SystemOne: ``"vela2"`` (Vela 2.0, the default),
+        ``"audit"`` (audit-small) or ``"vela3"`` (vela3-fast). It is never guessed from a reply.
+        ``"audit"`` routes a question by its label set and ignores its wording, so it accepts only
+        the default ``instructions`` and ``criteria``. With ``"vela3"`` only the default
+        ``unsupported`` label is trained and calibrated. ``threshold=None`` keeps the model's own
+        threshold (audit-small 0.5, vela3-fast 0.45).
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
@@ -130,6 +117,7 @@ class VelaConfig(BaseModel):
     criteria: dict[str, str] = Field(default_factory=lambda: dict(_DEFAULT_CRITERIA), min_length=1)
     threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     max_length: int = Field(default=8192, gt=0)
+    dialect: DialectName = "vela2"
 
     @model_validator(mode="wrap")
     @classmethod
@@ -156,6 +144,17 @@ class VelaConfig(BaseModel):
                 code="invalid_config",
                 param="criteria",
             )
+        if DIALECTS[config.dialect].fixed_question and (
+            config.instructions != _DEFAULT_INSTRUCTIONS or config.criteria != _DEFAULT_CRITERIA
+        ):
+            raise ConfigurationError(
+                f"The {config.dialect!r} dialect routes a question by its label set and ignores "
+                "its wording; leave VelaConfig.instructions and criteria at their defaults.",
+                code="invalid_config",
+                param="instructions"
+                if config.instructions != _DEFAULT_INSTRUCTIONS
+                else "criteria",
+            )
         return config
 
 
@@ -165,9 +164,13 @@ class VelaDetector(BaseDetector):
     Vela answers typed SystemOne questions about a request, a context and an answer. This detector
     asks one span question, "which spans of the answer are not supported by the context?", and
     returns Vela's spans with their probability as score. Any model with a
-    ``system_one(state=..., questions=...)`` method that speaks SystemOne works.
+    ``system_one(state=..., questions=...)`` method that speaks SystemOne works. Vela 2.0 is the
+    default; audit-small and vela3-fast need ``VelaConfig(dialect="audit")`` or ``"vela3"`` and a
+    model the caller has loaded (see the detection methods guide). They cannot be loaded in one
+    Python process: both ship runtime modules with the same names.
 
-    The state sent to the model has two SystemOne keys, ``source`` and ``answer``:
+    The state sent to a Vela 2.0 model has two SystemOne keys, ``source`` and ``answer``
+    (``context`` and ``answer`` for the other dialects):
 
     * ``SourcesInput``: ``"User request: <question>\n\n<sources>"``, the non-blank sources joined
       with blank lines. Either the question or the sources may be left out, but not both.
@@ -231,6 +234,7 @@ class VelaDetector(BaseDetector):
     ) -> None:
         """Build the detector from a loaded model."""
         self.config = config if config is not None else VelaConfig()
+        self._dialect = DIALECTS[self.config.dialect]
         self.model = model
         self.model_id = model_id
         self.model_version = model_version
@@ -275,6 +279,8 @@ class VelaDetector(BaseDetector):
         :raises ConfigurationError: (``missing_dependency``) the ``vela`` extra is not installed;
             (``model_load_failed``) a local model could not be loaded.
         :raises UpstreamError: (``model_load_failed``) a hub model could not be loaded.
+        :raises ConfigurationError: (``invalid_config``) the loaded model has no ``system_one``
+            method, as with audit-small and vela3-fast, which are loaded by their own runtime.
         """
         _check_runtime()
         is_local = Path(model_id).is_dir()
@@ -286,6 +292,16 @@ class VelaDetector(BaseDetector):
             raise _missing_dependency("a package its model code imports") from exc
         except OSError as exc:
             raise _model_load_error(model_id, is_local) from exc
+        if not callable(getattr(model, "system_one", None)):
+            # The config.json of audit-small and vela3-fast maps AutoModel to a bare encoder.
+            raise ConfigurationError(
+                f"{model_id!r} loaded without a system_one method, so AutoModel cannot serve it. "
+                "Load the model with its own runtime and pass it to "
+                "VelaDetector(model, config=VelaConfig(dialect=...)); see the detection methods "
+                "guide.",
+                code="invalid_config",
+                param="dialect",
+            )
         device, _ = _finish_load(model, device, None, None, None)
         # Vela builds its inference engine on first use; build it now so a call does not.
         getattr(model, "vela2_engine", None)
@@ -371,7 +387,8 @@ class VelaDetector(BaseDetector):
             units["source_chars"] = sum(len(chunk.text) for chunk in request.sources)
         else:
             units["source_chars"] = len(request.prompt)
-        state = self._state(request)
+        context = self._context(request)
+        state = self._dialect.state(context, answer)
         if not answer.strip():
             # Vela rejects an empty answer part, and there is nothing to flag in it.
             logger.debug("detect skipped: the answer is blank")
@@ -411,8 +428,9 @@ class VelaDetector(BaseDetector):
             scoring_ms = (time.perf_counter() - started) * 1000
 
         if not isinstance(reply, dict):
-            raise _invalid_output("the reply is not an object")
-        spans = self._parse_spans(reply, answer)
+            raise invalid_output("the reply is not an object")
+        self._dialect.check_errors(reply, _QUESTION_ID)
+        spans = self._dialect.parse_spans(reply, _QUESTION_ID, answer, self.config.criteria)
         input_tokens = self._input_tokens(reply)
         warnings: list[ResultWarning] = []
         if input_tokens is not None:
@@ -420,7 +438,7 @@ class VelaDetector(BaseDetector):
             # Vela cuts one part of the input until the sequence is exactly max_length tokens, and
             # scores a long answer in windows whose tokens add up past it. An input that fits
             # exactly is reported too: the reply has no way to tell the two apart.
-            if input_tokens >= self.config.max_length:
+            if self._dialect.max_length_applies and input_tokens >= self.config.max_length:
                 # The reply counts tokens after the cut, so the input's size is logged in chars.
                 logger.warning(
                     "input_truncated: the input was cut to max_length=%d tokens "
@@ -453,8 +471,8 @@ class VelaDetector(BaseDetector):
         return Usage(model_id=self.model_id, model_version=self.model_version, units=units)
 
     @staticmethod
-    def _state(request: DetectRequest) -> dict[str, str]:
-        r"""Return the SystemOne state for a request: ``source`` and ``answer``.
+    def _context(request: DetectRequest) -> str:
+        r"""Return the text the answer is checked against, which goes into the state.
 
         For ``SourcesInput`` the source is ``"User request: <question>\n\n<sources>"``. A blank
         question or blank sources are left out, since Vela rejects an empty part.
@@ -476,7 +494,7 @@ class VelaDetector(BaseDetector):
                 code="empty_context",
                 param="request",
             )
-        return {"source": source, "answer": request.answer}
+        return source
 
     def _questions(self) -> dict[str, dict[str, Any]]:
         """Return the SystemOne questions: the one span question, which targets the answer."""
@@ -489,45 +507,6 @@ class VelaDetector(BaseDetector):
             question["threshold"] = self.config.threshold
         return {_QUESTION_ID: question}
 
-    def _parse_spans(self, reply: dict[str, Any], answer: str) -> list[DetectedSpan]:
-        """Map Vela's ``{label, start, end, text, probability}`` spans to detected spans.
-
-        The span text is taken from the answer, so it always matches the offsets. With more than
-        one criterion the label goes into ``category``; with one it says nothing and is dropped.
-
-        :raises UpstreamError: (``invalid_model_output``) a span is missing or malformed.
-        """
-        labelled = len(self.config.criteria) > 1
-        spans_by_question = reply.get("spans")
-        items = spans_by_question.get(_QUESTION_ID) if isinstance(spans_by_question, dict) else None
-        if not isinstance(items, list):
-            raise _invalid_output("it has no span list for the hallucination question")
-        spans = []
-        for index, item in enumerate(items):
-            if not isinstance(item, dict):
-                raise _invalid_output(f"spans[{index}] is not an object")
-            start, end, probability = item.get("start"), item.get("end"), item.get("probability")
-            if not (_is_int(start) and _is_int(end) and 0 <= start < end <= len(answer)):
-                raise _invalid_output(f"spans[{index}] has offsets outside the answer")
-            if not (_is_number(probability) and 0.0 <= probability <= 1.0):
-                raise _invalid_output(f"spans[{index}] has a probability outside [0, 1]")
-            category = None
-            if labelled:
-                category = item.get("label")
-                if not isinstance(category, str) or category not in self.config.criteria:
-                    raise _invalid_output(f"spans[{index}] has a label that is not a criterion")
-            start, end = int(start), int(end)
-            spans.append(
-                DetectedSpan(
-                    start=start,
-                    end=end,
-                    text=answer[start:end],
-                    score=float(probability),
-                    category=category,
-                )
-            )
-        return spans
-
     @staticmethod
     def _input_tokens(reply: dict[str, Any]) -> int | None:
         """Return ``usage.input_tokens`` of the reply, ``None`` when the model does not report it.
@@ -538,6 +517,6 @@ class VelaDetector(BaseDetector):
         value = usage.get("input_tokens") if isinstance(usage, dict) else None
         if value is None:
             return None
-        if not _is_int(value) or value < 0:
-            raise _invalid_output("usage.input_tokens is not a non-negative integer")
+        if not is_int(value) or value < 0:
+            raise invalid_output("usage.input_tokens is not a non-negative integer")
         return int(value)

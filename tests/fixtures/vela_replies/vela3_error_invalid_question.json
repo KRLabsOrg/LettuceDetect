@@ -1,0 +1,21 @@
+{
+  "_source": "captured by running vllm-sr/vela3-fast on CPU, 2026-12; the state of a Vela 2.0 caller",
+  "state": {
+    "source": "User request: When does it ship?\n\nShips Friday.",
+    "answer": "Ships Monday."
+  },
+  "reply": {
+    "model": "vllm-sr/vela3-fast",
+    "answers": {
+      "halu": {
+        "type": "span",
+        "error": "invalid_question",
+        "message": "span / router state parts must be named ('user', 'context', 'answer'), got ['source']"
+      }
+    },
+    "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0
+    }
+  }
+}

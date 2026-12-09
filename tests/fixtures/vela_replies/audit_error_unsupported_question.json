@@ -1,0 +1,20 @@
+{
+  "_source": "captured by running KRLabsOrg/audit-small (main) on CPU, 2026-12; a question wording the model does not route",
+  "state": {
+    "prompt": "Hi"
+  },
+  "reply": {
+    "model": "audit-small-v2-r3a",
+    "answers": {
+      "halu": {
+        "type": "choice",
+        "error": "unsupported_question",
+        "message": "this model answers span questions and the four audit decisions (questions.json \"decision\") only"
+      }
+    },
+    "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0
+    }
+  }
+}

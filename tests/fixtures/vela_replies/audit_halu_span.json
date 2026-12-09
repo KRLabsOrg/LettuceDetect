@@ -1,0 +1,32 @@
+{
+  "_source": "captured by running KRLabsOrg/audit-small (main, v2 'audit-small-v2-r3a') on CPU, 2026-12",
+  "state": {
+    "context": "User request: When does it ship?\n\nShips Friday.",
+    "answer": "Ships Monday."
+  },
+  "reply": {
+    "model": "audit-small-v2-r3a",
+    "answers": {
+      "halu": {
+        "type": "span",
+        "target": "answer",
+        "spans": [
+          {
+            "start": 6,
+            "end": 12,
+            "text": "Monday",
+            "label": "unsupported",
+            "score": 0.9997
+          }
+        ],
+        "head": "halu",
+        "head_reason": "halu label set -> halu question",
+        "threshold": 0.5
+      }
+    },
+    "usage": {
+      "input_tokens": 34,
+      "output_tokens": 0
+    }
+  }
+}
