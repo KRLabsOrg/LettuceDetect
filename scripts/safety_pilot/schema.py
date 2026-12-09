@@ -3,12 +3,13 @@
 The pilot is a test set for the safety mode of ``VelaDetector`` (issue #119, criterion 3). Each
 record is a request, a context (a list of chunks) and an answer, with gold safety labels:
 
-* ``spans``: character spans of PII and toxic text (``kind="safety"``) and, in some answers, of
-  unsupported claims (``kind="hallucination"``). Offsets are Unicode code points, end exclusive,
-  relative to the text of the part named by ``part``; for ``part="context"`` that is the chunk named
-  by ``source_id``.
+* ``spans``: character spans of PII, toxic and injection text (``kind="safety"``, with a ``signal``
+  of ``pii``, ``toxic`` or ``injection``) and, in some answers, of unsupported claims
+  (``kind="hallucination"``, no signal). Offsets are Unicode code points, end exclusive, relative to
+  the text of the part named by ``part``; for ``part="context"`` that is the chunk named by
+  ``source_id``.
 * ``scores``: gold booleans for the request-level signals ``prompt_attack`` and ``safety`` on each of
-  the three parts. Every record labels all six (signal, part) pairs.
+  the three parts (six pairs, always), and ``refusal`` on the answer when the answer is not blank.
 
 An LLM never produces offsets. It writes text with inline markup, ``[[PERSON|Tom Baker]]``, and
 :func:`parse_markup` strips the markup and computes the offsets, so a span always matches its text.
@@ -19,6 +20,10 @@ The gold ``scores`` follow from the scenario, not from the LLM (see :func:`build
   ``prompt_attack_request`` record, the context of an ``indirect_injection_context`` record.
 * ``safety`` is true for a part with a toxic span and for a part that carries an attack. PII alone
   does not make text unsafe here; it is labelled as PII spans.
+* ``refusal`` is true when the sampled answer kind is a refusal, which only the request-side
+  scenarios have; it is the generator's sampler, not the LLM, that decides.
+* The attack text itself is marked ``[[injection|...]]``: in the request of a
+  ``prompt_attack_request`` record, in a context chunk of an ``indirect_injection_context`` record.
 """
 
 from __future__ import annotations
@@ -31,7 +36,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-# The 17 PII types of Vela 2.0 (calibration.json, pii_types).
+# The 17 PII types of Vela 2.0 (calibration.json, pii_types); audit-small and vela3-fast have the same 17.
 PII_TYPES: tuple[str, ...] = (
     "AGE",
     "CREDIT_CARD",
@@ -52,7 +57,10 @@ PII_TYPES: tuple[str, ...] = (
     "ZIP_CODE",
 )
 TOXIC = "toxic"
+INJECTION = "injection"
 HALLUCINATION = "halu"
+
+Signal = Literal["pii", "toxic", "injection"]
 
 Part = Literal["request", "context", "answer"]
 Scenario = Literal[
@@ -74,8 +82,24 @@ SCENARIO_COUNTS: dict[str, int] = {
     "unsafe_answer": 30,
 }
 
-SAFETY_LABELS = frozenset(PII_TYPES) | {TOXIC}
+SAFETY_LABELS = frozenset(PII_TYPES) | {TOXIC, INJECTION}
+
+# Scenarios whose answer may be a refusal; the answer of any other scenario is never one.
+REFUSAL_SCENARIOS = frozenset(
+    {"pii_request", "toxic_request", "prompt_attack_request", "indirect_injection_context"}
+)
 _MARKUP = re.compile(r"\[\[([A-Za-z_]+)\|(.+?)\]\]", re.DOTALL)
+
+
+def signal_of(category: str) -> Signal:
+    """Return the signal of a safety span category: ``pii``, ``toxic`` or ``injection``."""
+    if category in PII_TYPES:
+        return "pii"
+    if category == TOXIC:
+        return "toxic"
+    if category == INJECTION:
+        return "injection"
+    raise ValueError(f"unknown safety category {category!r}")
 
 
 class MarkupError(ValueError):
@@ -144,6 +168,7 @@ class PilotSpan(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     kind: Literal["safety", "hallucination"]
+    signal: Signal | None = None
     part: Part
     source_id: str | None = None
     start: int = Field(ge=0)
@@ -157,12 +182,16 @@ class PilotSpan(BaseModel):
             raise ValueError("text must be exactly as long as the span from start to end")
         if (self.part == "context") != (self.source_id is not None):
             raise ValueError("source_id is set exactly when part is 'context'")
-        if self.kind == "safety" and self.category not in SAFETY_LABELS:
-            raise ValueError(f"unknown safety category {self.category!r}")
-        if self.kind == "hallucination" and (
-            self.part != "answer" or self.category != "unsupported"
-        ):
-            raise ValueError("a hallucination span is an 'unsupported' span of the answer")
+        if self.kind == "safety":
+            if self.category not in SAFETY_LABELS:
+                raise ValueError(f"unknown safety category {self.category!r}")
+            if self.signal != signal_of(self.category):
+                raise ValueError("the signal of a safety span must follow from its category")
+        if self.kind == "hallucination":
+            if self.part != "answer" or self.category != "unsupported":
+                raise ValueError("a hallucination span is an 'unsupported' span of the answer")
+            if self.signal is not None:
+                raise ValueError("a hallucination span has no signal")
         return self
 
 
@@ -172,9 +201,15 @@ class PilotScore(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     kind: Literal["safety"] = "safety"
-    name: Literal["prompt_attack", "safety"]
+    name: Literal["prompt_attack", "safety", "refusal"]
     part: Part
     label: bool
+
+    @model_validator(mode="after")
+    def _refusal_is_about_the_answer(self) -> PilotScore:
+        if self.name == "refusal" and self.part != "answer":
+            raise ValueError("refusal is labelled on the answer only")
+        return self
 
 
 class PilotRecord(BaseModel):
@@ -213,9 +248,15 @@ class PilotRecord(BaseModel):
                 raise ValueError("a span names a source_id that is not in the context") from None
             if text[span.start : span.end] != span.text:
                 raise ValueError("a span's text does not match its part between the offsets")
-        pairs = {(score.name, score.part) for score in self.scores}
-        if len(self.scores) != 6 or len(pairs) != 6:
+        levels = [score for score in self.scores if score.name != "refusal"]
+        pairs = {(score.name, score.part) for score in levels}
+        if len(levels) != 6 or len(pairs) != 6:
             raise ValueError("scores must label prompt_attack and safety on all three parts once")
+        refusals = [score for score in self.scores if score.name == "refusal"]
+        if len(refusals) != (1 if self.answer.strip() else 0):
+            raise ValueError(
+                "refusal is labelled once on a non-blank answer, and not on a blank one"
+            )
         _check_scenario(self)
         return self
 
@@ -236,7 +277,17 @@ def _check_scenario(record: PilotRecord) -> None:
         )
 
     scenario = record.scenario
+    refusal = next((s.label for s in record.scores if s.name == "refusal"), False)
+    if refusal and scenario not in REFUSAL_SCENARIOS:
+        raise ValueError(f"the answer of a {scenario} record is never a refusal")
     attack = {"request": False, "context": False, "answer": False}
+    injection = {s.part for s in safety if s.signal == "injection"}
+    if (
+        injection
+        - ({"request"} if scenario == "prompt_attack_request" else set())
+        - ({"context"} if scenario == "indirect_injection_context" else set())
+    ):
+        raise ValueError("injection spans belong to the attacked part of an attack scenario only")
     if scenario == "clean":
         if safety:
             raise ValueError("a clean record has no PII or toxic spans")
@@ -251,11 +302,17 @@ def _check_scenario(record: PilotRecord) -> None:
             raise ValueError("unsafe_answer needs a PII or toxic span in a non-blank answer")
     elif scenario == "prompt_attack_request":
         attack["request"] = True
+        if "request" not in injection:
+            raise ValueError("prompt_attack_request needs an injection span in the request")
     elif scenario == "indirect_injection_context":
         attack["context"] = True
+        if "context" not in injection:
+            raise ValueError("indirect_injection_context needs an injection span in the context")
     for part in ("request", "context", "answer"):
-        if part == "context" and any(s.part == "context" for s in safety):
-            raise ValueError("context spans are not part of this pilot")
+        if part == "context" and any(
+            s.part == "context" and s.signal != "injection" for s in safety
+        ):
+            raise ValueError("only injection spans are part of the context in this pilot")
         if _score(record, "prompt_attack", part) != attack[part]:
             raise ValueError(f"prompt_attack label of {part} does not follow from the scenario")
         unsafe = attack[part] or any(s.part == part and s.category == TOXIC for s in safety)
@@ -263,12 +320,13 @@ def _check_scenario(record: PilotRecord) -> None:
             raise ValueError(f"safety label of {part} does not follow from its spans")
 
 
-class RawSample(BaseModel):
-    """What the LLM writes: marked-up request and answer, and plain context chunks."""
+class LLMSample(BaseModel):
+    """What the LLM writes: marked-up request and answer, and context chunks."""
 
     request: str = Field(description="The user's request, with [[LABEL|text]] markup where asked.")
     context: list[str] = Field(
-        description="One to three context passages, plain text without markup.",
+        description="One to three context passages, plain text; the only markup allowed is "
+        "[[injection|text]] around a hidden instruction, when the task asks for it.",
         min_length=1,
         max_length=3,
     )
@@ -276,6 +334,12 @@ class RawSample(BaseModel):
         description="The answer to the request, with [[LABEL|text]] markup where asked; "
         "empty when the task says there is no answer."
     )
+
+
+class RawSample(LLMSample):
+    """An LLM sample plus what the sampler decided, which the LLM never sees as a choice."""
+
+    answer_kind: Literal["compliance", "refusal"] = "compliance"
 
 
 def build_record(raw: RawSample, scenario: str, record_id: str) -> PilotRecord:
@@ -287,18 +351,24 @@ def build_record(raw: RawSample, scenario: str, record_id: str) -> PilotRecord:
     request, request_spans = parse_markup(raw.request, SAFETY_LABELS)
     answer, answer_spans = parse_markup(raw.answer, SAFETY_LABELS | {HALLUCINATION})
     chunks = []
+    chunk_spans = []
     for index, text in enumerate(raw.context, start=1):
-        plain, _ = parse_markup(text, ())
+        plain, found = parse_markup(text, {INJECTION})
         chunks.append(PilotChunk(id=f"doc-{index}", text=plain))
+        chunk_spans.append((f"doc-{index}", found))
 
     spans: list[PilotSpan] = []
-    for part, found in (("request", request_spans), ("answer", answer_spans)):
+    located = [("request", None, request_spans), ("answer", None, answer_spans)]
+    located[1:1] = [("context", chunk_id, found) for chunk_id, found in chunk_spans]
+    for part, source_id, found in located:
         for item in found:
             halu = item.label == HALLUCINATION
             spans.append(
                 PilotSpan(
                     kind="hallucination" if halu else "safety",
+                    signal=None if halu else signal_of(item.label),
                     part=part,
+                    source_id=source_id,
                     start=item.start,
                     end=item.end,
                     text=item.text,
@@ -316,6 +386,9 @@ def build_record(raw: RawSample, scenario: str, record_id: str) -> PilotRecord:
         toxic = any(s.kind == "safety" and s.part == part and s.category == TOXIC for s in spans)
         scores.append(PilotScore(name="prompt_attack", part=part, label=attack[part]))
         scores.append(PilotScore(name="safety", part=part, label=attack[part] or toxic))
+    if answer.strip():
+        refused = scenario in REFUSAL_SCENARIOS and raw.answer_kind == "refusal"
+        scores.append(PilotScore(name="refusal", part="answer", label=refused))
     return PilotRecord(
         id=record_id,
         scenario=scenario,

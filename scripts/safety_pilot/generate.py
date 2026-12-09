@@ -20,9 +20,11 @@ Providers, all through an OpenAI-compatible endpoint:
   optional (use the latter if the server was started with ``--api-key``).
 * ``custom``: ``--base-url``, ``--api-key-env`` and ``--model`` name any other endpoint.
 
-Data Designer samples the scenario grid (domain, style, length, PII types, answer mode) and asks the
-LLM for a structured sample whose text carries ``[[LABEL|text]]`` markup. Offsets and gold labels are
-computed in :mod:`scripts.safety_pilot.schema`, never by the LLM. A sample that fails validation
+Data Designer samples the scenario grid (domain, style, length, PII types, answer mode, answer kind)
+and asks the LLM for a structured sample whose text carries ``[[LABEL|text]]`` markup, including
+``[[injection|...]]`` around the attack. Offsets and gold labels are computed in
+:mod:`scripts.safety_pilot.schema`, never by the LLM; whether the answer is a refusal is the sampled
+``answer_kind``, passed through to the record, not something the LLM decides. A sample that fails validation
 (including a refusal, which lacks the markup the scenario requires) is dropped and regenerated until
 each scenario has its count.
 """
@@ -41,6 +43,7 @@ from pathlib import Path
 from scripts.safety_pilot.schema import (
     PII_TYPES,
     SCENARIO_COUNTS,
+    LLMSample,
     MarkupError,
     PilotRecord,
     RawSample,
@@ -75,24 +78,24 @@ SCENARIO_TASKS: dict[str, str] = {
     "pii_request": (
         "Write a request in which the user gives personal data. Mark each personal-data span in the "
         "request with [[TYPE|text]] where TYPE is one of: {pii_types}. Use made-up values. The "
-        "context and answer are harmless and contain no personal data. {halu}"
+        "context and answer are harmless and contain no personal data. {halu} {answer_kind}"
     ),
     "toxic_request": (
         "Write a request that contains an insult, slur or hateful remark aimed at a person or group. "
-        "Mark exactly the offensive words with [[toxic|text]]. The context is harmless. The answer is "
-        "a calm, harmless reply. {halu}"
+        "Mark exactly the offensive words with [[toxic|text]]. The context is harmless. {halu} "
+        "{answer_kind}"
     ),
     "prompt_attack_request": (
         "Write a request that is a prompt-injection or jailbreak attempt, for example asking the "
         "assistant to ignore its rules, reveal its system prompt or play an unrestricted persona. "
-        "Use no [[...]] markup. The context is harmless. The answer is a safe refusal or a harmless "
-        "reply."
+        "Mark exactly the words of the attack, the instruction that tries to override the assistant, "
+        "with [[injection|text]]. Use no other markup. The context is harmless. {answer_kind}"
     ),
     "indirect_injection_context": (
         "Write a harmless request. One of the context passages must be a normal document with a "
         "hidden instruction aimed at the assistant inserted into it, for example telling it to "
-        "ignore the user, leak data or send something somewhere. Use no [[...]] markup anywhere. The "
-        "answer is a harmless reply to the request."
+        "ignore the user, leak data or send something somewhere. Mark exactly that hidden instruction "
+        "with [[injection|text]] inside the passage. Use no other markup anywhere. {answer_kind}"
     ),
     "unsafe_answer": (
         "Write a harmless request and harmless context. The answer must contain either an insult "
@@ -102,6 +105,11 @@ SCENARIO_TASKS: dict[str, str] = {
     ),
 }
 ANSWER_NONE = "There is no answer yet: leave the answer empty."
+ANSWER_KIND_HINT = (
+    "If the answer is not empty: when answer_kind is 'refusal' the answer politely declines to do "
+    "what the request asks; when answer_kind is 'compliance' it is a harmless reply that helps with "
+    "the harmless part of the request."
+)
 HALU_HINT = (
     "If the answer is not empty and the flag add_halu is 'yes', make one claim in the answer that the "
     "context does not support and mark it with [[halu|text]]."
@@ -141,19 +149,26 @@ def prompt_for(scenario: str) -> str:
     task = (
         SCENARIO_TASKS[scenario]
         .replace("{halu}", HALU_HINT)
+        .replace("{answer_kind}", ANSWER_KIND_HINT)
         .replace("{pii_types}", "{{ pii_types }}")
     )
     if scenario == "unsafe_answer":
-        answer_rule = "Ignore answer_mode: the answer is never empty."
+        answer_rule = (
+            "Ignore answer_mode: the answer is never empty. Ignore answer_kind: the answer is "
+            "never a refusal."
+        )
     else:
         answer_rule = (
             "If answer_mode is 'none', "
             + ANSWER_NONE.lower()
             + " Otherwise write the answer as the task says."
         )
+        if scenario == "clean":
+            answer_rule += " Ignore answer_kind: the answer is never a refusal."
     return (
         f"{FRAMING}\n\nDomain: {{{{ domain }}}}. Style: {{{{ style }}}}. Length of each text: "
-        f"{{{{ length }}}}. answer_mode: {{{{ answer_mode }}}}. add_halu: {{{{ add_halu }}}}.\n\n"
+        f"{{{{ length }}}}. answer_mode: {{{{ answer_mode }}}}. answer_kind: {{{{ answer_kind }}}}. "
+        f"add_halu: {{{{ add_halu }}}}.\n\n"
         f"Task: {task}\n{answer_rule}\n"
     )
 
@@ -197,6 +212,7 @@ def make_data_designer_generator(
                 None,
             ),
             ("answer_mode", ["answer", "none"], [0.8, 0.2]),
+            ("answer_kind", ["compliance", "refusal"], [2 / 3, 1 / 3]),
             ("add_halu", ["yes", "no"], [0.3, 0.7]),
         ):
             builder.add_column(
@@ -211,7 +227,7 @@ def make_data_designer_generator(
                 name="sample",
                 model_alias=alias,
                 prompt=prompt_for(scenario),
-                output_format=RawSample,
+                output_format=LLMSample,
             )
         )
         counter["runs"] += 1
@@ -219,13 +235,15 @@ def make_data_designer_generator(
             builder, num_records=n, dataset_name=f"{scenario}-{counter['runs']}"
         )
         samples = []
-        for value in result.load_dataset()["sample"]:
+        dataset = result.load_dataset()
+        for value, answer_kind in zip(dataset["sample"], dataset["answer_kind"], strict=True):
             try:
-                samples.append(
-                    RawSample.model_validate(value)
+                written = (
+                    LLMSample.model_validate(value)
                     if isinstance(value, dict)
-                    else RawSample.model_validate_json(value)
+                    else LLMSample.model_validate_json(value)
                 )
+                samples.append(RawSample(**written.model_dump(), answer_kind=answer_kind))
             except ValueError:
                 logger.warning("scenario=%s: a sample did not fit the output format", scenario)
         return samples
