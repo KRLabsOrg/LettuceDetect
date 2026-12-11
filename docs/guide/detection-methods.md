@@ -223,13 +223,13 @@ detector = VelaDetector.from_pretrained(
     "vllm-sr/Vela-2.0-0.3B", revision="<commit>", config=VelaConfig(safety=SafetyConfig())
 )
 result = detector.detect(request)
-pii = [s for s in result.spans if s.kind == "safety" and s.signal == "pii"]
+pii = [s for s in result.safety_spans if s.signal == "pii"]   # result.hallucination_spans is the other kind
 attack = [s for s in result.safety_scores if s.name == "prompt_attack" and s.part == "context"]
 ```
 
 The request, every non-blank context chunk and the answer are scanned (`SafetyConfig.parts` narrows it), so an attack hidden in a retrieved document is found too. There are two kinds of signal:
 
-- **Spans** go into `Detection.spans` as `SafetySpan` entries, after the hallucination spans. `kind` is `"safety"`, `signal` is `pii`, `toxic`, `hazard` or `injection`, `part` is `request`, `context` or `answer`, and `source_id` names the chunk for a context span. `start` and `end` are offsets in that part's text (in the chunk, for context), and `text` is the text between them. A span that crosses a part boundary is clipped to the part where it starts. Spans of different signals may overlap and are never merged. `category` is the specific label: the PII type, the toxic label, the hazard category or `"injection"`. `min_score` filters spans of both kinds.
+- **Spans** go into `Detection.spans` as `SafetySpan` entries, after the hallucination spans. `kind` is `"safety"` (a hallucination span has `"hallucination"`, and `Detection.spans` is read by `kind`; a `SafetySpan` is not a `DetectedSpan`, so branch on `kind`, not on `isinstance`), `signal` is `pii`, `toxic`, `hazard` or `injection`, `part` is `request`, `context` or `answer`, and `source_id` names the chunk for a context span. `start` and `end` are offsets in that part's text (in the chunk, for context), and `text` is the text between them. A span that crosses a part boundary is clipped to the part where it starts. Spans of different signals may overlap and are never merged. `category` is the specific label: the PII type, the toxic label, the hazard category or `"injection"`. `min_score` filters spans of both kinds.
 - **Scores** go into `Detection.safety_scores` as `SafetyScore` entries: `prompt_attack` (request and context), `safety` (request and answer) and `refusal` (answer). `min_score` does not touch them, and an entry that is missing was not computed.
 
 `predict` and the HTTP API return only the hallucination spans.

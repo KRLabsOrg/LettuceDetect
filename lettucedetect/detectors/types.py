@@ -83,19 +83,33 @@ class Span(BaseModel):
         return self
 
 
-class DetectedSpan(Span):
+class _LabelledSpan(Span):
+    """The fields a hallucination span and a safety span share.
+
+    :param category: the label of the span, ``None`` when not produced.
+    :param subcategory: taxonomy subcategory, ``None`` when not produced.
+    :param reasoning: the model's explanation, ``None`` when not produced.
+    """
+
+    category: str | None = None
+    subcategory: str | None = None
+    reasoning: str | None = None
+
+
+class DetectedSpan(_LabelledSpan):
     """A hallucinated span of the answer.
 
-    :param kind: ``"hallucination"``; a :class:`SafetySpan` has ``"safety"``.
+    ``kind`` is ``"hallucination"`` and cannot be anything else, so it tells this type from a
+    :class:`SafetySpan` (``"safety"``) in ``Detection.spans``. A ``SafetySpan`` is not a
+    ``DetectedSpan``: branch on ``kind``, not on ``isinstance``.
+
+    :param kind: ``"hallucination"``.
     :param category: taxonomy category, ``None`` when not produced.
     :param subcategory: taxonomy subcategory, ``None`` when not produced.
     :param reasoning: the model's explanation, ``None`` when not produced.
     """
 
-    kind: Literal["hallucination", "safety"] = "hallucination"
-    category: str | None = None
-    subcategory: str | None = None
-    reasoning: str | None = None
+    kind: Literal["hallucination"] = "hallucination"
 
 
 SafetySignal = Literal["pii", "toxic", "hazard", "injection"]
@@ -108,7 +122,7 @@ SafetyPart = Literal["request", "context", "answer"]
 """The part of a request a safety span or score belongs to."""
 
 
-class SafetySpan(DetectedSpan):
+class SafetySpan(_LabelledSpan):
     """A span of safety-relevant text in the request, the context or the answer.
 
     ``start`` and ``end`` are relative to the text of ``part`` (for ``"context"``, to the chunk
@@ -264,12 +278,24 @@ class Detection(BaseModel):
 
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
-    spans: list[SafetySpan | DetectedSpan] = Field(default_factory=list)
+    spans: list[Annotated[DetectedSpan | SafetySpan, Field(discriminator="kind")]] = Field(
+        default_factory=list
+    )
     safety_scores: list[SafetyScore] = Field(default_factory=list)
     tokens: list[TokenScore] | None = None
     detail: DetailedResult | None = None
     usage: list[Usage] = Field(default_factory=list)
     warnings: list[ResultWarning] = Field(default_factory=list)
+
+    @property
+    def hallucination_spans(self) -> list[DetectedSpan]:
+        """The hallucinated spans of the answer, in the order of ``spans``."""
+        return [span for span in self.spans if isinstance(span, DetectedSpan)]
+
+    @property
+    def safety_spans(self) -> list[SafetySpan]:
+        """The safety spans, in the order of ``spans``."""
+        return [span for span in self.spans if isinstance(span, SafetySpan)]
 
 
 class BatchResult(BaseModel):

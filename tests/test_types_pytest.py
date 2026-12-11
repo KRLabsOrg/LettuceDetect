@@ -11,6 +11,7 @@ from lettucedetect.detectors import (
     DetectRequest,
     PromptInput,
     ResultWarning,
+    SafetySpan,
     SourcesInput,
     Span,
     TokenScore,
@@ -146,3 +147,49 @@ def test_token_score_rejects_offsets_that_are_empty_or_reversed(start, end):
     # A token is a part of the answer, so its end lies after its start, as for a Span.
     with pytest.raises(ValidationError):
         TokenScore(token="x", start=start, end=end, score=0.5, flagged=False)  # noqa: S106
+
+
+def test_a_hallucination_span_cannot_claim_to_be_a_safety_span():
+    with pytest.raises(ValidationError):
+        DetectedSpan(start=0, end=3, text="The", score=0.5, kind="safety")
+
+
+def test_detection_spans_are_read_by_kind():
+    """A safety span that comes back from JSON stays a SafetySpan, and a malformed one is refused."""
+    safety = SafetySpan(
+        start=0, end=3, text="The", score=0.5, signal="pii", part="request", category="PERSON"
+    )
+    halu = DetectedSpan(start=0, end=3, text="The", score=0.5)
+    restored = Detection.model_validate_json(Detection(spans=[halu, safety]).model_dump_json())
+    assert [type(s) for s in restored.spans] == [DetectedSpan, SafetySpan]
+
+    # without signal and part it is not a safety span, and it must not turn into a hallucination span
+    with pytest.raises(ValidationError):
+        Detection.model_validate(
+            {"spans": [{"kind": "safety", "start": 0, "end": 3, "text": "The", "score": 0.5}]}
+        )
+
+
+def test_a_safety_span_is_not_a_detected_span():
+    safety = SafetySpan(start=0, end=3, text="The", score=0.5, signal="pii", part="request")
+    assert not isinstance(safety, DetectedSpan)
+    assert safety.kind == "safety"
+
+
+def test_detection_splits_spans_by_kind_and_keeps_order():
+    h1 = DetectedSpan(start=0, end=3, text="The", score=0.5)
+    s1 = SafetySpan(start=4, end=11, text="capital", score=0.9, signal="pii", part="answer")
+    h2 = DetectedSpan(start=15, end=22, text="Atlanti", score=0.7)
+    s2 = SafetySpan(start=0, end=3, text="The", score=0.4, signal="toxic", part="request")
+    detection = Detection(spans=[h1, s1, h2, s2])
+    assert detection.hallucination_spans == [h1, h2]
+    assert detection.safety_spans == [s1, s2]
+    assert Detection().hallucination_spans == [] and Detection().safety_spans == []
+
+
+def test_span_accessors_are_not_part_of_the_serialised_detection():
+    detection = Detection(spans=[DetectedSpan(start=0, end=3, text="The", score=0.5)])
+    assert set(detection.model_dump()) == set(Detection.model_fields)
+    assert (
+        detection.hallucination_spans is not detection.hallucination_spans
+    )  # a new list each time
