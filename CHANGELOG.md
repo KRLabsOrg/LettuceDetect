@@ -27,6 +27,7 @@ All notable changes to LettuceDetect are documented here.
 - `BaseDetector` bridges both interfaces: a subclass that implements `_detect` gets the `predict*` methods, and a subclass that implements only `predict` gets `detect`, which also goes through a `predict` overridden below the class that implements `_detect`. A subclass that implements neither raises `TypeError` when it is defined
 - `LettuceDetectDeprecationWarning`, the warning class of every deprecation in the library
 - `--method vela` and `--revision` in `scripts/evaluate_span_model.py`
+- `scripts/evaluate_safety_pilot.py`: scores the safety mode of `VelaDetector` on the safety pilot, one model per `run` and a side-by-side `report`, with record-level Aegis 2.0 numbers labelled as not zero-shot, and a self-contained HTML report (`report --html`) with metric bars and every sample against its gold labels (#119)
 - LFM2.5-Encoder span tagger scripts: `scripts/train_lfm_span_detector.py` loads weights saved with a wrapper prefix, and `scripts/evaluate_lfm_span_model.py` reports results per source (#97)
 
 ### Changed

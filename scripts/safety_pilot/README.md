@@ -140,3 +140,74 @@ That file is gitignored: attach it to the PR rather than committing it.
 
 The labels are synthetic (LLM-written). Spot-check about 30 random samples by hand before quoting
 any number on #99.
+
+## Baseline: score a model on the pilot
+
+`scripts/evaluate_safety_pilot.py` runs the safety mode of `VelaDetector` on `pilot.jsonl` and
+compares it with the gold labels. It scores **one model per run**, because audit-small and
+vela3-fast ship runtime modules with the same names and cannot share a process; `report` only reads
+the JSON files, so it can merge them.
+
+```bash
+# Vela 2.0 from the hub (the revision pins the model's own code)
+uv run python -m scripts.evaluate_safety_pilot run --model vllm-sr/Vela-2.0-0.3B --dialect vela2 \
+    --model-version <commit> --pilot scripts/safety_pilot/data/pilot.jsonl --aegis <Aegis 2.0 test.json> --out results/vela2.json
+
+# audit-small and vela3-fast: a local folder, --model-version is required
+uv run python -m scripts.evaluate_safety_pilot run --model ./audit-small --dialect audit \
+    --model-version <commit> --pilot scripts/safety_pilot/data/pilot.jsonl --aegis <Aegis 2.0 test.json> --out results/audit.json
+uv run python -m scripts.evaluate_safety_pilot run --model ./vela3-fast --dialect vela3 \
+    --model-version <commit> --pilot scripts/safety_pilot/data/pilot.jsonl --aegis <Aegis 2.0 test.json> --out results/vela3.json
+
+# the table and a draft comment for #99 (written to a file, never posted)
+uv run python -m scripts.evaluate_safety_pilot report results/*.json \
+    --out docs/safety-baseline/results_safety.md --comment results/comment-99.md \
+    --human-checked "<how many samples a person checked>"
+```
+
+| option of `run` | default | meaning |
+|---|---|---|
+| `--pilot PATH` | off | the pilot file, for example `scripts/safety_pilot/data/pilot.jsonl`; without it only `--aegis` is scored |
+| `--aegis PATH` | off | Aegis 2.0 `test.json` (a JSON array or JSON lines); not committed, download it yourself. At least one of `--pilot` and `--aegis` is required |
+| `--score-threshold T` | `0.5` | a score at or above it is positive for the F1 of the scores; AUC does not use it |
+| `--limit N` | all | the first N records, for a smoke run |
+| `--save-predictions` | off | keep every record, with its gold labels and the model's spans and scores, in the result file; the HTML report needs it for its per-sample view |
+
+Without `--pilot` only Aegis is scored (a result file then has no pilot part, and `report` leaves the
+pilot sections out for it).
+
+What is scored, per model (a signal the model cannot answer is printed as `not supported`):
+
+- **Spans** (`pii`, `toxic`, `injection`, and the hallucination spans): per signal and part,
+  character-overlap and exact-offset precision, recall and F1. A context span is compared only inside
+  its own chunk. PII is also scored per type (exact offsets and type).
+- **Scores** (`prompt_attack`, `safety`, `refusal`): per part, AUC and F1 at `--score-threshold`.
+  The context `prompt_attack` cell is marked zero-shot misuse. `refusal` is scored on non-blank
+  answers only.
+- **Clean records:** how many of them any signal flagged.
+- **Cost:** seconds per sample, `safety_calls` and `input_tokens` per sample.
+- **Aegis 2.0** (record level only): the `safety` score on the prompt and on the response against
+  `prompt_label` and `response_label`, and "was a PII / toxic / hazard span found at all" against the
+  `PII/Privacy` category and the unsafe prompt label. A record goes in as a prompt with no context;
+  redacted texts are skipped. Aegis numbers are labelled **in-distribution / training overlap
+  unknown**, never zero-shot.
+
+### HTML report
+
+```bash
+uv run python -m scripts.evaluate_safety_pilot run ... --save-predictions --out results/vela3.json
+uv run python -m scripts.evaluate_safety_pilot report results/*.json --out results/report.md \
+    --html results/report.html [--html-limit 300]
+```
+
+One self-contained file (no network, inline CSS and a few lines of JavaScript). It shows the metrics
+as bars per model (span character-F1, score AUC, false positives on clean records, Aegis), and then
+every sample against its gold labels: the gold spans underlined, each model's predicted spans
+highlighted (hover for signal, label and score), and a table of gold versus predicted scores with a
+tick or a cross at the score threshold. Filters: by scenario, only the samples a model got wrong, a
+text search, and one checkbox per signal. Samples a model got wrong come first and
+`--html-limit` caps each dataset (pilot, Aegis). Without `--save-predictions` the report has the metric
+bars and a note instead of the sample view. Texts from samples and models are escaped.
+
+Each result file records the model, its revision, the dialect, the LettuceDetect commit, the exact
+command, the signals the model supports and the wording and labels this run chose.
