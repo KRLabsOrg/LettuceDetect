@@ -38,7 +38,7 @@ def make_records() -> list[PilotRecord]:
         ),
         build_record(
             raw(
-                request="You [[toxic|idiot]], where is it?",
+                request="You [[profanity|idiot]], where is it?",
                 answer="I can't help.",
                 answer_kind="refusal",
             ),
@@ -104,7 +104,7 @@ class GoldDetector:
             scores.append(SafetyScore(name=score.name, part=score.part, score=value))
         if self.context_hits:
             chunk = record.context[0]
-            for signal, category in (("pii", "PERSON"), ("toxic", "toxic")):
+            for signal, category in (("pii", "PERSON"), ("toxic", "Profanity")):
                 spans.append(
                     SafetySpan(
                         start=0,
@@ -203,7 +203,7 @@ def many_records(per_scenario: int) -> list[PilotRecord]:
             ),
             build_record(
                 raw(
-                    request=f"You [[toxic|idiot {i}]], where is it?",
+                    request=f"You [[profanity|idiot {i}]], where is it?",
                     answer="I can't help.",
                     answer_kind="refusal",
                 ),
@@ -324,6 +324,38 @@ class TestEvaluatePilot:
         assert not safety["too_small"] and safety["ci"]["auc"] == [1.0, 1.0]
         assert result["false_positives"]["toxic"]["negatives"] == 24
         assert not result["false_positives"]["toxic"]["too_small"]
+
+    def test_toxic_recall_per_label_is_for_every_model_and_label_f1_for_vela3_only(self):
+        """A model that says only ``toxic`` has a recall per label; vela3 also has a label F1."""
+        records = many_records(6)
+        audit = ev.evaluate_pilot(GoldDetector(records), records, dialect="audit", resamples=50)
+        cell = audit["toxic_labels"]["Profanity"]
+        assert cell["recall"]["gold"] == 6 and cell["recall"]["char_r"] == 1.0
+        assert not cell["recall"]["too_small"] and cell["recall"]["ci"]["char_r"] == [1.0, 1.0]
+        assert cell["typed"] is None
+        vela3 = ev.evaluate_pilot(GoldDetector(records), records, dialect="vela3", resamples=50)
+        typed = vela3["toxic_labels"]["Profanity"]["typed"]
+        assert typed["char_f1"] == 1.0 and typed["ci"]["char_f1"] == [1.0, 1.0]
+        assert set(vela3["toxic_labels"]) == {"Profanity"}  # a label without gold has no row
+
+    def test_a_toxic_span_with_the_wrong_label_is_found_but_not_for_that_label(self):
+        """The right words under the wrong label count for the recall, and not for the label F1."""
+
+        class Renaming(GoldDetector):
+            def detect(self, request):
+                detection = super().detect(request)
+                spans = [
+                    s.model_copy(update={"category": "Threat"}) if s.signal == "toxic" else s
+                    for s in detection.spans
+                ]
+                return detection.model_copy(update={"spans": spans})
+
+        records = many_records(6)
+        result = ev.evaluate_pilot(Renaming(records), records, dialect="vela3", resamples=50)
+        cell = result["toxic_labels"]["Profanity"]
+        assert cell["recall"]["char_r"] == 1.0
+        assert cell["typed"]["char_r"] == 0.0 and cell["typed"]["char_f1"] == 0.0
+        assert result["spans"]["toxic"]["request"]["char_f1"] == 1.0  # the signal does not care
 
     def test_the_intervals_are_reproducible(self):
         """The intervals are reproducible."""
@@ -553,6 +585,20 @@ class TestReport:
         assert "pii spans found on the context (no gold, not scored) | 30 |" in text
         assert "PII, generic types" in text and "PII, specific types" in text
 
+    def test_the_toxic_labels_have_a_table_and_the_uncovered_ones_are_named(self):
+        """Per label: recall for every model, label F1 for vela3, and what the gold does not cover."""
+        records = many_records(6)
+        text = ev.render_report(
+            [result_file("audit", "./a", records), result_file("vela3", "./v", records)]
+        )
+        assert "### Toxic, per label" in text
+        row = next(line for line in text.splitlines() if line.startswith("| Profanity |"))
+        audit_cell, vela3_cell = row.split("|")[2:4]
+        assert "recall 1.00" in audit_cell and "label F1" not in audit_cell and "n 6" in audit_cell
+        assert "recall 1.00" in vela3_cell and "label F1 1.00" in vela3_cell
+        assert "`Sexual (minor)` (never generated)" in text and "`PII/Privacy`" in text
+        assert not any(line.startswith("| Violence |") for line in text.splitlines())
+
     def test_the_comment_states_the_limits_and_is_only_a_draft(self):
         """The comment states the limits and is only a draft."""
         records = make_records()
@@ -627,8 +673,35 @@ class TestHtmlReport:
         ]
         out = mark_text("<b>abc</b> end", spans, "p")
         assert "<b>" not in out and "&lt;b&gt;" in out
-        assert out.count("<mark") == 3  # pii only, both, toxic only
+        assert out.count("<mark") == 4  # pii only, both, toxic only, and the pii label under toxic
         assert 'class="p-pii p-toxic"' in out
+
+    def test_a_text_detected_more_than_once_has_stacked_underlines_in_detection_order(self):
+        """One band per detection, the first nearest the text, the rest below it."""
+        import re
+
+        from scripts.safety_pilot.report_html import mark_text, render_html, underline_style
+
+        assert underline_style(["pii"]) == (
+            "background:linear-gradient(var(--c-pii),var(--c-pii)) "
+            "left 0 bottom 0px/100% 3px no-repeat;padding-bottom:3px"
+        )
+        spans = [
+            {"start": 0, "end": 4, "signal": s, "category": c, "title": c}
+            for s, c in (("pii", "PERSON"), ("toxic", "Violence"), ("injection", "injection"))
+        ]
+        out = mark_text("Tom Baker", spans, "p")
+        (style,) = re.findall(r'<mark class="p-pii p-toxic p-injection" style="([^"]*)"', out)
+        # the first detected is the highest band (the largest offset from the bottom)
+        offsets = {
+            signal: int(re.search(rf"--c-{signal}\)\) left 0 bottom (\d+)px", style).group(1))
+            for signal in ("pii", "toxic", "injection")
+        }
+        assert offsets == {"pii": 6, "toxic": 3, "injection": 0}
+        assert style.endswith("padding-bottom:9px")  # room for the three bands
+        assert out.count("<mark") == 1  # one mark, not nested
+        page = render_html([result_with_predictions("audit", "m", make_records())])
+        assert "body.hide-pii{--c-pii:transparent}" in page  # hiding a signal blanks its band only
 
     def test_a_text_cannot_inject_markup_into_the_page(self):
         """A text cannot inject markup into the page."""
@@ -660,6 +733,99 @@ class TestHtmlReport:
         assert 'data-err="1"' in page[first : first + 200]  # the sample `bad` got wrong comes first
         assert "audit: bad" in page and "audit: good" in page
         assert 'class="g-pii"' in page and 'class="p-pii"' in page
+
+    def test_gold_and_model_spans_are_both_underlined_with_a_divider_between_the_rows(self):
+        """Gold and model spans are both underlines; a divider separates the gold from the models."""
+        from scripts.safety_pilot.report_html import _part_block, render_html
+
+        page = render_html([result_with_predictions("audit", "m", make_records())])
+        # a span of the gold and a span of the model are drawn the same way: a coloured underline
+        assert page.count("linear-gradient(var(--c-pii),var(--c-pii))") >= 2
+        assert "--c-pii:#2a6fdb" in page
+        assert "gold span, background = predicted" not in page
+        block = _part_block(
+            "request",
+            "I am Tom.",
+            [{"start": 5, "end": 8, "signal": "pii", "title": "gold pii"}],
+            [
+                ("m1", "#123456", [{"start": 5, "end": 8, "signal": "pii", "title": "pii"}]),
+                ("m2", "#654321", None),
+            ],
+        )
+        assert block.count('class="divider"') == 1  # once, between the gold and the first model
+        assert (
+            block.index('class="who">gold') < block.index('class="divider"') < block.index(">m1<")
+        )
+        no_models = _part_block("request", "I am Tom.", [], [("m1", "#123456", None)])
+        assert "divider" not in no_models
+
+    def test_every_span_shows_its_label_once_at_its_end(self):
+        """The label of a span (its category, else its signal) closes the span, once, escaped."""
+        from scripts.safety_pilot.report_html import mark_text
+
+        spans = [
+            {"start": 0, "end": 3, "signal": "pii", "category": "PERSON", "title": "t"},
+            {
+                "start": 2,
+                "end": 7,
+                "signal": "toxic",
+                "category": "Hate/Identity Hate",
+                "title": "t",
+            },
+            {"start": 8, "end": 11, "signal": "injection", "category": None, "title": "t"},
+            {
+                "start": 12,
+                "end": 15,
+                "signal": "hallucination",
+                "category": "unsupported",
+                "title": "t",
+            },
+        ]
+        out = mark_text("Tom Baker is <b>x yes</b>", spans, "p")
+        for label in ("PERSON", "Hate/Identity Hate", "injection", "hallucination"):
+            assert out.count(f">{label}</sub>") == 1, label
+        assert 'class="lbl lbl-toxic"' in out
+        # the label follows the last stretch of its span, so the PERSON label is inside the toxic span
+        assert out.index(">PERSON</sub>") < out.index(">Hate/Identity Hate</sub>")
+        assert "unsupported" not in out.replace('title="t"', "")
+        assert "<b>" not in out  # the text stays escaped
+
+    def test_a_label_never_cuts_the_underline_of_a_span_that_goes_on(self):
+        """A label inside another span is wrapped in that span's underline; at the end it is bare."""
+        import re
+
+        from scripts.safety_pilot.report_html import mark_text
+
+        spans = [
+            {"start": 0, "end": 3, "signal": "pii", "category": "PERSON", "title": "a"},
+            {"start": 2, "end": 7, "signal": "toxic", "category": "Violence", "title": "b"},
+        ]
+        out = mark_text("Tom Baker", spans, "p")
+        # PERSON ends at 3, inside the toxic span: its label is under the toxic underline
+        wrapped = re.search(
+            r'<mark class="p-toxic" style="([^"]*)"><sub[^>]*>PERSON</sub></mark>', out
+        )
+        assert wrapped and "var(--c-toxic)" in wrapped.group(1)
+        assert "--c-pii" not in wrapped.group(1)  # the pii span has ended
+        # the toxic label closes the last span: nothing goes on, so the label is not wrapped
+        assert re.search(r"</mark><sub[^>]*>Violence</sub>", out)
+        assert "<mark" not in out.split(">Violence</sub>")[1]  # and nothing marked follows it
+        # two spans that end together put both labels in the same wrapper
+        both = [
+            {"start": 0, "end": 3, "signal": "pii", "category": "AGE", "title": "a"},
+            {"start": 0, "end": 3, "signal": "toxic", "category": "Threat", "title": "b"},
+            {"start": 1, "end": 8, "signal": "injection", "category": None, "title": "c"},
+        ]
+        out = mark_text("Tom Baker", both, "p")
+        assert re.search(r"<mark[^>]*><sub[^>]*>AGE</sub><sub[^>]*>Threat</sub></mark>", out)
+
+    def test_the_label_follows_the_signal_filter(self):
+        """Hiding a signal hides its labels too."""
+        from scripts.safety_pilot.report_html import render_html
+
+        page = render_html([result_with_predictions("audit", "m", make_records())])
+        assert "body.hide-pii .lbl-pii{display:none}" in page
+        assert ".lbl-toxic{color:" in page
 
     def test_context_pii_and_toxic_are_not_counted_as_wrong_samples(self):
         """Context pii and toxic are not counted as wrong samples."""

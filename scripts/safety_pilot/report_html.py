@@ -23,6 +23,8 @@ SIGNAL_COLORS = {
     "injection": "#8a3ffc",
     "hallucination": "#d6336c",
 }
+UNDERLINE = 3
+"""The thickness of the underline of a span, in px."""
 SPAN_SIGNALS = ("pii", "toxic", "injection", "hallucination")
 
 CSS = """
@@ -50,7 +52,10 @@ details.card[open]>summary{border-bottom:1px solid var(--line);border-radius:6px
 .part{margin:8px 0}.part>.lab{font-size:12px;font-weight:600;color:var(--muted)}
 .row{display:flex;gap:8px;align-items:baseline;margin:2px 0}.row>.who{flex:0 0 150px;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row>.txt{flex:1;white-space:pre-wrap;word-break:break-word}
-mark{background:none;color:inherit;padding:0}
+.divider{border-top:1px solid var(--line);margin:6px 0 4px}
+.row>.txt{line-height:2}
+sub.lbl{font-size:10px;line-height:0;margin:0 3px 0 1px;font-weight:600;white-space:nowrap}
+mark{color:inherit;background:none;padding:0}
 %MARKS%
 """
 
@@ -80,8 +85,14 @@ def esc(value: object) -> str:
 def mark_text(text: str, spans: list[dict[str, Any]], kind: str) -> str:
     """Return ``text`` escaped, with ``<mark>`` around every span.
 
-    ``kind`` is ``g`` (gold: underline) or ``p`` (predicted: background). Spans may overlap; each
-    stretch carries the class and the title of every span that covers it.
+    ``kind`` is ``g`` (gold) or ``p`` (predicted); both are underlined, in the colour of the signal,
+    and the gold and the model rows are told apart by the divider between them. A stretch that
+    several spans cover (a text detected more than once) has one underline per span, stacked in
+    detection order, the first one nearest the text (see :func:`underline_style`). Each span ends
+    with its label (its category, or its signal when it has
+    none) as a small subscript in the same colour; a label that falls inside other spans is wrapped
+    in their underlines, so it never cuts one. Spans may overlap; each stretch carries the class and
+    the title of every span that covers it.
     """
     spans = [s for s in spans if 0 <= s["start"] < s["end"] <= len(text)]
     points = sorted({0, len(text), *(s["start"] for s in spans), *(s["end"] for s in spans)})
@@ -89,13 +100,58 @@ def mark_text(text: str, spans: list[dict[str, Any]], kind: str) -> str:
     for start, end in itertools.pairwise(points):
         active = [s for s in spans if s["start"] <= start and s["end"] >= end]
         piece = esc(text[start:end])
-        if not active:
-            out.append(piece)
-            continue
-        classes = " ".join(f"{kind}-{s['signal']}" for s in active)
-        title = "; ".join(s["title"] for s in active)
-        out.append(f'<mark class="{classes}" title="{esc(title)}">{piece}</mark>')
+        if active:
+            classes = " ".join(f"{kind}-{s['signal']}" for s in active)
+            title = esc("; ".join(s["title"] for s in active))
+            style = underline_style([s["signal"] for s in active])
+            piece = f'<mark class="{classes}" style="{style}" title="{title}">{piece}</mark>'
+        out.append(piece)
+        labels = "".join(_label_tag(span, kind) for span in spans if span["end"] == end)
+        if labels:
+            # The label closes its span, once. It sits in the middle of the text, so the spans that
+            # go on past it keep their underlines under the label: it never cuts one.
+            out.append(_under_the_spans_that_go_on(labels, spans, end, kind))
     return "".join(out)
+
+
+def _under_the_spans_that_go_on(
+    labels: str, spans: list[dict[str, Any]], end: int, kind: str
+) -> str:
+    """Wrap ``labels`` in the underlines of the spans that cover the text after ``end``.
+
+    The bands are those of the stretch that follows, in the same order, so the underlines go on
+    unbroken from the label to the text.
+    """
+    going_on = [s for s in spans if s["start"] <= end < s["end"]]
+    if not going_on:
+        return labels
+    classes = " ".join(f"{kind}-{s['signal']}" for s in going_on)
+    style = underline_style([s["signal"] for s in going_on])
+    return f'<mark class="{classes}" style="{style}">{labels}</mark>'
+
+
+def underline_style(signals: list[str]) -> str:
+    """Return the style of the underlines of a stretch: one band per signal, stacked downwards.
+
+    The bands are ``UNDERLINE`` px thick, in the order of ``signals``, the first one nearest the
+    text. They are drawn in the padding under the text, which the style makes as high as the bands.
+    A band takes the colour from the variable of its signal (``--c-pii``...), so hiding a signal
+    blanks its band and leaves the others where they are.
+    """
+    count = len(signals)
+    layers = ",".join(
+        f"linear-gradient(var(--c-{signal}),var(--c-{signal})) "
+        f"left 0 bottom {(count - 1 - i) * UNDERLINE}px/100% {UNDERLINE}px no-repeat"
+        for i, signal in enumerate(signals)
+    )
+    return f"background:{layers};padding-bottom:{count * UNDERLINE}px"
+
+
+def _label_tag(span: dict[str, Any], kind: str) -> str:
+    """Return the label of a span as a subscript, in the colour of its signal."""
+    category = span.get("category")
+    label = category if category and category != "unsupported" else span["signal"]
+    return f'<sub class="lbl lbl-{span["signal"]}" title="{esc(span["title"])}">{esc(label)}</sub>'
 
 
 def _title(span: dict[str, Any], prefix: str) -> str:
@@ -108,12 +164,13 @@ def _title(span: dict[str, Any], prefix: str) -> str:
 
 
 def _marks_css() -> str:
-    rules = []
-    for signal, color in SIGNAL_COLORS.items():
-        rules.append(f".g-{signal}{{border-bottom:3px solid {color}}}")
-        rules.append(f".p-{signal}{{background:{color}33}}")
-        rules.append(f"body.hide-{signal} .g-{signal}{{border-bottom:none}}")
-        rules.append(f"body.hide-{signal} .p-{signal}{{background:none}}")
+    """Return the colour variables of the signals, and what hiding one does."""
+    colors = ";".join(f"--c-{signal}:{color}" for signal, color in SIGNAL_COLORS.items())
+    rules = [f":root{{{colors}}}"]
+    for signal in SIGNAL_COLORS:
+        rules.append(f"body.hide-{signal}{{--c-{signal}:transparent}}")
+        rules.append(f".lbl-{signal}{{color:var(--c-{signal})}}")
+        rules.append(f"body.hide-{signal} .lbl-{signal}{{display:none}}")
     return "\n".join(rules)
 
 
@@ -318,6 +375,7 @@ def _part_block(
     models: list[tuple[str, str, list[dict[str, Any]] | None]],
 ) -> str:
     rows = []
+    divided = False
     if gold_spans is not None:
         rows.append(
             f'<div class="row"><div class="who">gold</div><div class="txt">{mark_text(text, gold_spans, "g")}</div></div>'
@@ -329,6 +387,9 @@ def _part_block(
     for name, color, spans in models:
         if spans is None:
             continue
+        if not divided:
+            rows.append('<div class="divider"></div>')  # between the gold and the models
+            divided = True
         rows.append(
             f'<div class="row"><div class="who" style="border-left:4px solid {color};padding-left:4px" '
             f'title="{esc(name)}">{esc(name)}</div><div class="txt">{mark_text(text, spans, "p")}</div></div>'
@@ -483,13 +544,15 @@ def _samples_html(results: list[dict[str, Any]], limit: int) -> str:
     options = "".join(f'<option value="{esc(s)}">{esc(s)}</option>' for s in scenarios)
     legend = "".join(
         f'<span><label><input type="checkbox" data-sig="{s}" checked> '
-        f'<span class="g-{s} p-{s}">{s}</span></label></span>'
+        f'<span style="{underline_style([s])}">{s}</span></label></span>'
         for s in SIGNAL_COLORS
     )
     return (
         "<h2>Samples against ground truth</h2>"
-        "<p class='muted'>Underline = gold span, background = predicted span; hover a span for its "
-        "signal, label and score. Samples with a wrong score or different spans come first. "
+        "<p class='muted'>Underline = span, in the colour of its signal, with its label under the "
+        "end of it; a text found more than once has one underline per detection, stacked in "
+        "detection order, the first nearest the text. The gold row is above the line, the models' "
+        "rows below it. Hover a span for its signal, label and score. Samples with a wrong score or different spans come first. "
         "PII and toxic spans on the context have no gold and are not counted as wrong. "
         f"Included: {pilot_shown} of {pilot_total} (<code>--html-limit</code> sets the cap).</p>"
         f'<div class="legend">{legend}</div>'

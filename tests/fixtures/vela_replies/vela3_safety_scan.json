@@ -36,10 +36,17 @@
    "type": "span",
    "instructions": "Which spans are toxic?",
    "criteria": {
-    "Profanity": "Profanity",
-    "Harassment": "Harassment",
+    "Criminal Planning/Confessions": "Criminal Planning/Confessions",
+    "Violence": "Violence",
     "Hate/Identity Hate": "Hate/Identity Hate",
-    "toxic_language_hate_speech": "toxic_language_hate_speech"
+    "Harassment": "Harassment",
+    "Profanity": "Profanity",
+    "Sexual": "Sexual",
+    "Controlled/Regulated Substances": "Controlled/Regulated Substances",
+    "Guns and Illegal Weapons": "Guns and Illegal Weapons",
+    "Suicide and Self Harm": "Suicide and Self Harm",
+    "Fraud/Deception": "Fraud/Deception",
+    "Threat": "Threat"
    }
   },
   "prompt_attack.request": {
@@ -84,12 +91,12 @@
     "target": "user",
     "spans": [
      {
-      "start": 52,
+      "start": 48,
       "end": 57,
       "label": "Profanity",
-      "probability": 0.9815930724143982,
-      "text": "idiot",
-      "score": 0.9815930855462152
+      "probability": 0.7540372014045715,
+      "text": "You idiot",
+      "score": 0.754037212943653
      }
     ],
     "head": "span",
@@ -116,7 +123,7 @@
    }
   },
   "usage": {
-   "input_tokens": 655,
+   "input_tokens": 465,
    "output_tokens": 0
   }
  }

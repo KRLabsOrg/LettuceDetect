@@ -49,7 +49,7 @@ from lettucedetect.detectors import (
 from lettucedetect.detectors import vela_safety as _vela_safety
 from lettucedetect.detectors.errors import LettuceDetectError
 from lettucedetect.detectors.types import Detection
-from scripts.safety_pilot.schema import PilotRecord, load_pilot
+from scripts.safety_pilot.schema import TOXIC_LABELS, PilotRecord, load_pilot
 
 DIALECTS = ("vela2", "audit", "vela3")
 PARTS = ("request", "context", "answer")
@@ -323,6 +323,34 @@ def sum_counts(items: Iterable[dict[str, int]]) -> dict[str, int]:
     return total
 
 
+def recall_cell(
+    items: Sequence[dict[str, int]],
+    *,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+    seed: int = BOOTSTRAP_SEED,
+) -> dict[str, Any]:
+    """Return the recall of a cell from the counts of its records, with intervals.
+
+    For a label that a model cannot name: the counts compare the gold spans of the label with every
+    span the model found, so only the recall means anything. A cell with fewer than ``MIN_CLASS``
+    gold spans is ``too_small`` and has no interval.
+    """
+    cell = span_summary(sum_counts(items))
+    cell["too_small"] = cell["gold"] < MIN_CLASS
+    cell["ci"] = {}
+    if not cell["too_small"]:
+        cell["ci"] = bootstrap_intervals(
+            list(items),
+            {
+                "char_r": lambda sample: span_summary(sum_counts(sample))["char_r"],
+                "exact_r": lambda sample: span_summary(sum_counts(sample))["exact_r"],
+            },
+            resamples=resamples,
+            seed=seed,
+        )
+    return cell
+
+
 def span_cell(
     items: Sequence[dict[str, int]],
     *,
@@ -404,7 +432,8 @@ def safety_config_for(dialect: str) -> SafetyConfig:
     """Return the safety config of a dialect: the default signals, plus what the model adds.
 
     Vela 2.0 runs with the defaults, vela3-fast adds ``refusal`` and audit-small adds ``refusal``
-    and ``injection``. The toxic labels of vela3-fast stay at the library's 4-label default.
+    and ``injection``. The toxic labels of vela3-fast stay at the library's default, the 11 labels
+    of the pilot's gold.
     """
     if dialect == "vela2":
         return SafetyConfig()
@@ -470,6 +499,8 @@ def evaluate_pilot(
 
     span_items: dict[tuple[str, str], list[dict[str, int]]] = defaultdict(list)
     type_items: dict[str, list[dict[str, int]]] = defaultdict(list)
+    label_recall_items: dict[str, list[dict[str, int]]] = defaultdict(list)
+    label_typed_items: dict[str, list[dict[str, int]]] = defaultdict(list)
     group_items: dict[str, list[dict[str, int]]] = defaultdict(list)
     score_data: dict[tuple[str, str], tuple[list[bool], list[float]]] = defaultdict(
         lambda: ([], [])
@@ -542,6 +573,15 @@ def evaluate_pilot(
                 span_items[(signal, part)].append(counts.as_dict())
             if signal == "pii":
                 _add_pii_types(record, pred_spans, parts, type_items, group_items)
+            if signal == "toxic":
+                _add_toxic_labels(
+                    record,
+                    pred_spans,
+                    parts,
+                    label_recall_items,
+                    label_typed_items,
+                    named=dialect == "vela3",
+                )
             if parts and not any(s.part in parts for s in gold_spans):
                 flags[signal].append(any(s["part"] in parts for s in pred_spans))
 
@@ -575,6 +615,7 @@ def evaluate_pilot(
         "spans": _nest({k: span_cell(v, **kwargs) for k, v in span_items.items()}),
         "pii_groups": {k: span_cell(v, **kwargs) for k, v in sorted(group_items.items())},
         "pii_types": {k: span_cell(v, **kwargs) for k, v in sorted(type_items.items())},
+        "toxic_labels": _toxic_label_cells(label_recall_items, label_typed_items, **kwargs),
         "scores": _nest(
             {k: score_cell(*score_data[k], score_threshold, **kwargs) for k in sorted(score_data)}
         ),
@@ -621,6 +662,64 @@ def _add_pii_types(
         type_items[category].append(counts.as_dict())
     for group, counts in per_group.items():
         group_items[group].append(counts.as_dict())
+
+
+def _add_toxic_labels(
+    record: PilotRecord,
+    pred_spans: list[dict[str, Any]],
+    parts: list[str],
+    recall_items: dict[str, list[dict[str, int]]],
+    typed_items: dict[str, list[dict[str, int]]],
+    *,
+    named: bool,
+) -> None:
+    """Add the per-label toxic counts of one record.
+
+    ``recall_items``: for each label of the gold, its gold spans against every toxic span the
+    model found, whatever it called it; every model has this one. ``typed_items`` (only when the
+    model ``named`` its spans, vela3-fast): the gold spans of a label against the spans the model
+    gave that label, so a span of the wrong label is a miss for one label and a false positive for
+    the other. Offsets are compared by character overlap, as for the signal.
+    """
+    recall: dict[str, SpanCounts] = defaultdict(SpanCounts)
+    typed: dict[str, SpanCounts] = defaultdict(SpanCounts)
+    for part in parts:
+        gold = [
+            (s.start, s.end, s.category)
+            for s in record.spans
+            if s.signal == "toxic" and s.part == part
+        ]
+        pred = [(s["start"], s["end"], s["category"]) for s in pred_spans if s["part"] == part]
+        for label in {c for _, _, c in gold}:
+            recall[label].add([s for s in gold if s[2] == label], pred)
+        if named:
+            for label in {c for _, _, c in gold} | {c for _, _, c in pred}:
+                typed[label].add(
+                    [s for s in gold if s[2] == label], [s for s in pred if s[2] == label]
+                )
+    for label, counts in recall.items():
+        recall_items[label].append(counts.as_dict())
+    for label, counts in typed.items():
+        typed_items[label].append(counts.as_dict())
+
+
+def _toxic_label_cells(
+    recall_items: dict[str, list[dict[str, int]]],
+    typed_items: dict[str, list[dict[str, int]]],
+    **kwargs: Any,  # noqa: ANN401
+) -> dict[str, dict[str, Any]]:
+    """Return ``{label: {"recall": cell, "typed": cell or None}}`` for the labels with gold."""
+    cells: dict[str, dict[str, Any]] = {}
+    for label in TOXIC_LABELS:
+        if label not in recall_items:
+            continue
+        typed = span_cell(typed_items[label], **kwargs) if label in typed_items else None
+        if typed and typed["gold"] and not typed["exact"] and not typed["overlap"]:
+            # gold of the label and nothing found under it: the F1 is 0, not undefined
+            typed["char_f1"] = typed["char_f1"] or 0.0
+            typed["exact_f1"] = typed["exact_f1"] or 0.0
+        cells[label] = {"recall": recall_cell(recall_items[label], **kwargs), "typed": typed}
+    return cells
 
 
 def _pii_group(category: str | None) -> str:
@@ -801,6 +900,19 @@ def _pii_cell(cell: dict[str, Any] | None) -> str:
     return f"{_with_interval(cell['exact_f1'], cell['ci'].get('exact_f1'))} (n {cell['gold']})"
 
 
+def _toxic_label_cell(cell: dict[str, Any] | None) -> str:
+    if not cell:
+        return _ASCII_DASH
+    recall, typed = cell["recall"], cell["typed"]
+    n = f"n {recall['gold']}"
+    if recall["too_small"]:
+        return f"{TOO_SMALL} ({n})"
+    text = f"recall {_with_interval(recall['char_r'], recall['ci'].get('char_r'))}"
+    if typed:
+        text += f"; label F1 {_with_interval(typed['char_f1'], typed['ci'].get('char_f1'))}"
+    return f"{text} ({n})"
+
+
 def _score_cell(cell: dict[str, Any]) -> str:
     counts = f"pos {cell['n_pos']}, neg {cell['n_neg']}"
     if cell["too_small"]:
@@ -900,6 +1012,40 @@ def _pilot_sections(results: list[dict[str, Any]], names: list[str]) -> list[str
                 for t in sorted(types, key=lambda t: (t in GENERIC_PII_TYPES, t))
             ],
         )
+    labels = [
+        label for label in TOXIC_LABELS if any(label in r["pilot"]["toxic_labels"] for r in results)
+    ]
+    out += [
+        "",
+        "### Toxic, per label (character overlap, request and answer; n is the gold spans)",
+        "",
+    ]
+    out += [
+        "`recall` is the share of the characters of the gold spans of the label that the model "
+        "found as toxic, whatever it called them, so every model has it. `label F1` is character "
+        "F1 against the spans the model gave that label, and only a model that names its spans "
+        "(vela3-fast) has it; Vela 2.0 and audit-small say `toxic` and nothing finer. A label "
+        "outside the 11 gold labels has no gold: the pilot does not cover `Sexual (minor)` (never "
+        "generated), `PII/Privacy` (the PII signal's), the catch-alls (`Other`, `Needs Caution`, "
+        "`Illegal Activity`) or the labels that are not about the words of a span (for example "
+        "`Unauthorized Advice`, `Copyright/Trademark/Plagiarism`).",
+        "",
+    ]
+    out += _table(
+        ["label", *names],
+        [
+            [
+                label,
+                *[
+                    _toxic_label_cell(r["pilot"]["toxic_labels"].get(label))
+                    if _supports(r, "toxic")
+                    else NOT_SUPPORTED
+                    for r in results
+                ],
+            ]
+            for label in labels
+        ],
+    )
     out += [
         "",
         "## Scores (AUC is the headline; F1 is at 0.5 for every model and uncalibrated)",
@@ -1036,14 +1182,18 @@ def _cost_cell(result: dict[str, Any], key: str) -> str:
 
 
 LIMITS = (
-    "About 200 records, so the intervals are wide and per-type PII rests on about 3 spans per type.",
+    "About 200 records, so the intervals are wide; each of the 17 PII types and 11 toxic labels has "
+    "only 5 to about 10 gold spans.",
     "One writer model, English only, ten domains, short texts. No `PromptInput` path and no long "
     "inputs.",
     "There is no real-data check.",
     "Gold is written by an LLM and only partly human-checked; slipped PII is marked, but the writer "
     "can miss some, which lowers precision a little.",
-    "Toxic gold is insults and slurs, so it matches the narrow Vela 3.0 default (4 labels), not the "
-    "whole harm set.",
+    "Toxic gold covers 11 labels (the Vela 3.0 default). The pilot has none for `Sexual (minor)`, "
+    "`PII/Privacy`, the catch-alls (`Other`, `Needs Caution`, `Illegal Activity`) and the labels that "
+    "are not about the words of a span (for example `Unauthorized Advice`).",
+    "Only vela3-fast names its toxic spans, so the toxic label F1 is its alone; the other two have "
+    "the recall per label.",
     "PII and toxic are scored on the request and the answer only; what a model finds in the "
     "context is counted as unlabelled, not as a false positive.",
     "There is no hazard signal: it was folded into toxic.",

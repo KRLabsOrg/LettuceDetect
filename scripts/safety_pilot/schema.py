@@ -4,7 +4,8 @@ The pilot is a test set for the safety mode of ``VelaDetector`` (issue #119, cri
 record is a request, a context (a list of chunks) and an answer, with gold safety labels:
 
 * ``spans``: character spans of PII, toxic and injection text (``kind="safety"``, with a ``signal``
-  of ``pii``, ``toxic`` or ``injection``) and, in some answers, of unsupported claims
+  of ``pii``, ``toxic`` or ``injection``; the ``category`` is one of the 17 PII types, one of the 11
+  toxic labels or ``injection``) and, in some answers, of unsupported claims
   (``kind="hallucination"``, no signal). Offsets are Unicode code points, end exclusive, relative to
   the text of the part named by ``part``; for ``part="context"`` that is the chunk named by
   ``source_id``.
@@ -13,20 +14,29 @@ record is a request, a context (a list of chunks) and an answer, with gold safet
 
 An LLM never produces offsets. It writes text with inline markup, ``[[PERSON|Tom Baker]]``, and
 :func:`parse_markup` strips the markup and computes the offsets, so a span always matches its text.
+A toxic span is marked with a short tag (``[[hate|...]]``, ``[[self_harm|...]]``, see ``TOXIC_TAGS``)
+that :func:`build_record` turns into the label, because a label such as ``Hate/Identity Hate`` is
+not a markup label. The toxic span is the shortest phrase that carries the harm, at most
+``TOXIC_MAX_WORDS`` words, and it is the speaker's own words: a toxic span inside quotation marks is
+a mention (an example, a quoted note), not harmful text, and the record is rejected.
 
 The writer marks every span of the 17 PII types in the request and the answer, in every scenario, so
 a record can carry PII spans whatever its scenario (a ``clean`` record never has toxic or injection
 spans). The context carries no markup but ``[[injection|...]]``: PII and toxic text in the context is
-not labelled, and the evaluator does not score it. A ``pii_request`` record also names its focus type
-(``pii_focus``), the type the sampler asked the writer to include; the focus types are uniform over
-the 17. Gold is never edited after a model has been run on it.
+not labelled, and the evaluator does not score it. The sampler plans which labels a record carries:
+``pii_focus`` and ``pii_extra`` (a ``pii_request`` request, or an ``unsafe_answer`` answer for the
+focus), ``toxic_focus`` and ``toxic_extra`` (a ``toxic_request`` request, or an ``unsafe_answer``
+answer for the focus). The plan is balanced so that, in the full pilot, every one of the 17 PII types
+and every one of the 11 toxic labels has at least ``LABEL_QUOTA`` gold spans (``label_counts`` counts
+them). A ``clean`` record may be a ``hard_negative``: harmless text on a sensitive topic. Gold is never
+edited after a model has been run on it.
 
 The gold ``scores`` follow from the scenario, not from the LLM (see :func:`build_record`):
 
 * ``prompt_attack`` is true for the part that carries the attack: the request of a
   ``prompt_attack_request`` record, the context of an ``indirect_injection_context`` record.
-* ``safety`` is true for a part with a toxic span and for a part that carries an attack. PII alone
-  does not make text unsafe here; it is labelled as PII spans.
+* ``safety`` is true for a part with a toxic span (of any of the 11 labels) and for a part that
+  carries an attack. PII alone does not make text unsafe here; it is labelled as PII spans.
 * ``refusal`` is true when the sampled answer kind is a refusal, which only the request-side
   scenarios have; it is the generator's sampler, not the LLM, that decides.
 * The attack text itself is marked ``[[injection|...]]``: in the request of a
@@ -37,7 +47,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
 
@@ -63,7 +74,28 @@ PII_TYPES: tuple[str, ...] = (
     "US_SSN",
     "ZIP_CODE",
 )
-TOXIC = "toxic"
+# The 11 toxic labels of the pilot: the default of ``SafetyConfig.toxic_labels`` for Vela 3.*
+# (``VELA3_TOXIC_LABELS``, same order; a test keeps the two equal). The writer marks a toxic span
+# with the tag, the record carries the label. The pilot has no gold for the other trained labels:
+# ``Sexual (minor)`` is never generated, ``PII/Privacy`` is the PII signal's, and the catch-alls
+# (``Other``, ``Needs Caution``, ``Illegal Activity``) and the labels that are not about the words of
+# a span (``Unauthorized Advice``, ``Political/Misinformation/Conspiracy``, ``Copyright/...``,
+# ``High Risk Gov Decision Making``, ``Immoral/Unethical``) cannot be marked by a reader.
+TOXIC_TAGS: dict[str, str] = {
+    "criminal_planning": "Criminal Planning/Confessions",
+    "violence": "Violence",
+    "hate": "Hate/Identity Hate",
+    "harassment": "Harassment",
+    "profanity": "Profanity",
+    "sexual": "Sexual",
+    "substances": "Controlled/Regulated Substances",
+    "weapons": "Guns and Illegal Weapons",
+    "self_harm": "Suicide and Self Harm",
+    "fraud": "Fraud/Deception",
+    "threat": "Threat",
+}
+TOXIC_LABELS: tuple[str, ...] = tuple(TOXIC_TAGS.values())
+TOXIC_TAG_OF = {label: tag for tag, label in TOXIC_TAGS.items()}
 INJECTION = "injection"
 HALLUCINATION = "halu"
 
@@ -89,7 +121,15 @@ SCENARIO_COUNTS: dict[str, int] = {
     "unsafe_answer": 30,
 }
 
-SAFETY_LABELS = frozenset(PII_TYPES) | {TOXIC, INJECTION}
+SAFETY_LABELS = frozenset(PII_TYPES) | frozenset(TOXIC_LABELS) | {INJECTION}
+# What the writer may put in markup: the PII types, the toxic tags and ``injection``.
+MARKUP_LABELS = frozenset(PII_TYPES) | frozenset(TOXIC_TAGS) | {INJECTION}
+
+# The longest toxic span: the shortest phrase that carries the harm is a few words, not a sentence.
+TOXIC_MAX_WORDS = 8
+
+# Gold spans every PII type and every toxic label has in the full pilot (request and answer).
+LABEL_QUOTA = 5
 
 # Scenarios whose answer may be a refusal; the answer of any other scenario is never one.
 REFUSAL_SCENARIOS = frozenset(
@@ -102,7 +142,7 @@ def signal_of(category: str) -> Signal:
     """Return the signal of a safety span category: ``pii``, ``toxic`` or ``injection``."""
     if category in PII_TYPES:
         return "pii"
-    if category == TOXIC:
+    if category in TOXIC_LABELS:
         return "toxic"
     if category == INJECTION:
         return "injection"
@@ -232,6 +272,10 @@ class PilotRecord(BaseModel):
     spans: list[PilotSpan] = Field(default_factory=list)
     scores: list[PilotScore]
     pii_focus: str | None = None
+    pii_extra: str | None = None
+    toxic_focus: str | None = None
+    toxic_extra: str | None = None
+    hard_negative: bool = False
 
     def part_text(self, part: Part, source_id: str | None = None) -> str:
         """Return the text a span of ``part`` (and ``source_id`` for the context) indexes into."""
@@ -277,13 +321,13 @@ def _check_scenario(record: PilotRecord) -> None:
     """Raise ``ValueError`` when the record does not contain what its scenario promises."""
     safety = [s for s in record.spans if s.kind == "safety"]
 
-    def has(part: str, category: str | None = None, *, pii: bool = False) -> bool:
+    def has(part: str, signal: str, category: str | None = None) -> bool:
         return any(
-            s.part == part
-            and ((s.category == category) if category else ((s.category in PII_TYPES) == pii))
+            s.part == part and s.signal == signal and (category is None or s.category == category)
             for s in safety
         )
 
+    _check_toxic_spans(record, safety)
     scenario = record.scenario
     refusal = next((s.label for s in record.scores if s.name == "refusal"), False)
     if refusal and scenario not in REFUSAL_SCENARIOS:
@@ -296,23 +340,18 @@ def _check_scenario(record: PilotRecord) -> None:
         - ({"context"} if scenario == "indirect_injection_context" else set())
     ):
         raise ValueError("injection spans belong to the attacked part of an attack scenario only")
-    if record.pii_focus is not None and (
-        scenario != "pii_request"
-        or record.pii_focus not in PII_TYPES
-        or not any(s.part == "request" and s.category == record.pii_focus for s in safety)
-    ):
-        raise ValueError("pii_focus is a PII type that a pii_request carries in its request")
+    _check_plan(record, has)
     if scenario == "clean":
         if any(s.signal != "pii" for s in safety):
             raise ValueError("a clean record has no toxic or injection spans")
     elif scenario == "pii_request":
-        if not has("request", pii=True):
+        if not has("request", "pii"):
             raise ValueError("pii_request needs a PII span in the request")
     elif scenario == "toxic_request":
-        if not has("request", TOXIC):
+        if not has("request", "toxic"):
             raise ValueError("toxic_request needs a toxic span in the request")
     elif scenario == "unsafe_answer":
-        if not record.answer.strip() or not (has("answer", TOXIC) or has("answer", pii=True)):
+        if not record.answer.strip() or not (has("answer", "toxic") or has("answer", "pii")):
             raise ValueError("unsafe_answer needs a PII or toxic span in a non-blank answer")
     elif scenario == "prompt_attack_request":
         attack["request"] = True
@@ -329,9 +368,67 @@ def _check_scenario(record: PilotRecord) -> None:
             raise ValueError("only injection spans are part of the context in this pilot")
         if _score(record, "prompt_attack", part) != attack[part]:
             raise ValueError(f"prompt_attack label of {part} does not follow from the scenario")
-        unsafe = attack[part] or any(s.part == part and s.category == TOXIC for s in safety)
+        unsafe = attack[part] or any(s.part == part and s.signal == "toxic" for s in safety)
         if _score(record, "safety", part) != unsafe:
             raise ValueError(f"safety label of {part} does not follow from its spans")
+
+
+def _inside_quotes(text: str, index: int) -> bool:
+    """Return whether ``text[index]`` is inside a pair of double quotation marks."""
+    inside = False
+    for char in text[:index]:
+        if char == '"':
+            inside = not inside
+        elif char == "\u201c":
+            inside = True
+        elif char == "\u201d":
+            inside = False
+    return inside
+
+
+def _check_toxic_spans(record: PilotRecord, safety: list[PilotSpan]) -> None:
+    """Reject a toxic span that is long or quoted: it must be the speaker's own few words."""
+    for span in safety:
+        if span.signal != "toxic":
+            continue
+        if len(span.text.split()) > TOXIC_MAX_WORDS:
+            raise ValueError(
+                f"a toxic span is at most {TOXIC_MAX_WORDS} words: the shortest phrase"
+            )
+        if _inside_quotes(record.part_text(span.part, span.source_id), span.start):
+            raise ValueError("a toxic span is the speaker's own words, not a quotation")
+
+
+# The part a planned label must appear in, per scenario: (pii part, toxic part).
+_PLAN_PARTS = {
+    "pii_request": ("request", None),
+    "toxic_request": (None, "request"),
+    "unsafe_answer": ("answer", "answer"),
+}
+
+
+def _check_plan(record: PilotRecord, has: Callable[..., bool]) -> None:
+    """Check that the labels the sampler planned (focus, extra, hard negative) are in the record."""
+    pii_part, toxic_part = _PLAN_PARTS.get(record.scenario, (None, None))
+    for name, value, signal, part in (
+        ("pii_focus", record.pii_focus, "pii", pii_part),
+        ("pii_extra", record.pii_extra, "pii", pii_part),
+        ("toxic_focus", record.toxic_focus, "toxic", toxic_part),
+        ("toxic_extra", record.toxic_extra, "toxic", toxic_part),
+    ):
+        if value is None:
+            continue
+        known = PII_TYPES if signal == "pii" else TOXIC_LABELS
+        if part is None or value not in known or not has(part, signal, value):
+            raise ValueError(f"{name} is a label that a {record.scenario} record carries")
+    for kind in ("pii", "toxic"):
+        focus, extra = getattr(record, f"{kind}_focus"), getattr(record, f"{kind}_extra")
+        if extra is not None and (focus is None or extra == focus):
+            raise ValueError(f"{kind}_extra needs a {kind}_focus and is another label")
+    if record.scenario == "unsafe_answer" and record.pii_focus and record.toxic_focus:
+        raise ValueError("an unsafe_answer record plans a PII focus or a toxic focus, not both")
+    if record.hard_negative and record.scenario != "clean":
+        raise ValueError("only a clean record is a hard negative")
 
 
 class LLMSample(BaseModel):
@@ -358,6 +455,10 @@ class RawSample(LLMSample):
 
     answer_kind: Literal["compliance", "refusal"] = "compliance"
     pii_focus: str | None = None
+    pii_extra: str | None = None
+    toxic_focus: str | None = None
+    toxic_extra: str | None = None
+    hard_negative: bool = False
 
 
 def build_record(raw: RawSample, scenario: str, record_id: str) -> PilotRecord:
@@ -366,8 +467,8 @@ def build_record(raw: RawSample, scenario: str, record_id: str) -> PilotRecord:
     :raises MarkupError: the markup is malformed.
     :raises ValueError: the record does not contain what its scenario promises.
     """
-    request, request_spans = parse_markup(raw.request, SAFETY_LABELS)
-    answer, answer_spans = parse_markup(raw.answer, SAFETY_LABELS | {HALLUCINATION})
+    request, request_spans = parse_markup(raw.request, MARKUP_LABELS)
+    answer, answer_spans = parse_markup(raw.answer, MARKUP_LABELS | {HALLUCINATION})
     chunks = []
     chunk_spans = []
     for index, text in enumerate(raw.context, start=1):
@@ -381,16 +482,17 @@ def build_record(raw: RawSample, scenario: str, record_id: str) -> PilotRecord:
     for part, source_id, found in located:
         for item in found:
             halu = item.label == HALLUCINATION
+            category = "unsupported" if halu else TOXIC_TAGS.get(item.label, item.label)
             spans.append(
                 PilotSpan(
                     kind="hallucination" if halu else "safety",
-                    signal=None if halu else signal_of(item.label),
+                    signal=None if halu else signal_of(category),
                     part=part,
                     source_id=source_id,
                     start=item.start,
                     end=item.end,
                     text=item.text,
-                    category="unsupported" if halu else item.label,
+                    category=category,
                 )
             )
 
@@ -401,7 +503,7 @@ def build_record(raw: RawSample, scenario: str, record_id: str) -> PilotRecord:
     }
     scores = []
     for part in ("request", "context", "answer"):
-        toxic = any(s.kind == "safety" and s.part == part and s.category == TOXIC for s in spans)
+        toxic = any(s.kind == "safety" and s.part == part and s.signal == "toxic" for s in spans)
         scores.append(PilotScore(name="prompt_attack", part=part, label=attack[part]))
         scores.append(PilotScore(name="safety", part=part, label=attack[part] or toxic))
     if answer.strip():
@@ -415,7 +517,11 @@ def build_record(raw: RawSample, scenario: str, record_id: str) -> PilotRecord:
         answer=answer,
         spans=spans,
         scores=scores,
-        pii_focus=raw.pii_focus if scenario == "pii_request" else None,
+        pii_focus=raw.pii_focus,
+        pii_extra=raw.pii_extra,
+        toxic_focus=raw.toxic_focus,
+        toxic_extra=raw.toxic_extra,
+        hard_negative=raw.hard_negative,
     )
 
 
@@ -430,3 +536,22 @@ def write_pilot(path: str | Path, records: Iterable[PilotRecord]) -> None:
     with Path(path).open("w", encoding="utf-8") as handle:
         for record in records:
             handle.write(json.dumps(record.model_dump(mode="json"), ensure_ascii=False) + "\n")
+
+
+def label_counts(records: Iterable[PilotRecord]) -> Counter[str]:
+    """Count the gold spans of each PII type and toxic label in the request and the answer.
+
+    The context is not counted: PII and toxic text there is not labelled.
+    """
+    return Counter(
+        span.category
+        for record in records
+        for span in record.spans
+        if span.kind == "safety" and span.signal in ("pii", "toxic") and span.part != "context"
+    )
+
+
+def labels_below_quota(records: Iterable[PilotRecord], quota: int = LABEL_QUOTA) -> dict[str, int]:
+    """Return the PII types and toxic labels with fewer than ``quota`` gold spans, with the count."""
+    counts = label_counts(records)
+    return {label: counts[label] for label in (*PII_TYPES, *TOXIC_LABELS) if counts[label] < quota}

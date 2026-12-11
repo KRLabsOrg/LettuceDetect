@@ -298,7 +298,9 @@ def test_vela3_toxic_category_is_the_label_the_model_returned():
     parts = Parts(fixture["request"], (), None)
     call = plan_calls("vela3", parts, SafetyConfig(**fixture["config"]))[0]
     spans, _ = read_call(DIALECTS["vela3"], call, fixture["reply"], parts)
-    assert [(s.text, s.category) for s in spans if s.signal == "toxic"] == [("idiot", "Profanity")]
+    assert [(s.text, s.category) for s in spans if s.signal == "toxic"] == [
+        ("You idiot", "Profanity")
+    ]
 
 
 # -- one detect -----------------------------------------------------------------------------
@@ -448,8 +450,19 @@ def test_pii_labels_must_be_distinct_pii_types(labels):
 
 
 def test_the_default_toxic_labels_and_the_trained_set():
+    assert isinstance(VELA3_TOXIC_LABELS, tuple)  # ordered: the order is the order of the question
+    assert len(VELA3_TOXIC_LABELS) == 11
+    assert len(set(VELA3_TOXIC_LABELS)) == 11
     assert set(VELA3_TOXIC_LABELS) <= VELA3_TRAINED_TOXIC_LABELS
     assert len(VELA3_TRAINED_TOXIC_LABELS) == 47
+
+
+def test_the_default_toxic_labels_leave_out_synonyms_and_what_the_pii_signal_owns():
+    labels = set(VELA3_TOXIC_LABELS)
+    assert "toxic_language_hate_speech" not in labels
+    assert not any(label.startswith("S") and label[1:].isdigit() for label in labels)
+    assert "PII/Privacy" not in labels
+    assert "Sexual (minor)" not in labels
 
 
 def test_hazard_is_no_longer_a_signal():

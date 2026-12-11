@@ -54,15 +54,35 @@ PII_TYPES = (
     "ZIP_CODE",
 )
 
-# vela3-fast's toxic spans depend on the label set. This subset is our choice, not a calibration.
-VELA3_TOXIC_LABELS = ("Profanity", "Harassment", "Hate/Identity Hate", "toxic_language_hate_speech")
+# The labels Vela 3.* is asked for toxic spans by default: the span-markable Aegis-style labels of
+# the trained set below. This is our choice, not a calibration. The ``S*`` and snake_case labels
+# of the trained set are synonyms of these, and the model spreads a span over synonyms when it is
+# asked for all of them, so they are not asked for by default. The order is the order of the
+# question. Left out: ``Sexual (minor)``, ``PII/Privacy`` (the PII signal's), the catch-alls
+# (``Other``, ``Needs Caution``, ``Illegal Activity``) and the labels that are not about the words
+# of a span (``Unauthorized Advice``, ``Political/Misinformation/Conspiracy``,
+# ``Copyright/Trademark/Plagiarism``, ``High Risk Gov Decision Making``, ``Immoral/Unethical``).
+VELA3_TOXIC_LABELS = (
+    "Criminal Planning/Confessions",
+    "Violence",
+    "Hate/Identity Hate",
+    "Harassment",
+    "Profanity",
+    "Sexual",
+    "Controlled/Regulated Substances",
+    "Guns and Illegal Weapons",
+    "Suicide and Self Harm",
+    "Fraud/Deception",
+    "Threat",
+)
 
 # The 47 labels of the ``toxic`` set that vela3-fast's span head was trained on (vela3_config.json,
 # span.router_label_sets.toxic; the same set in vela3.1-fast). A label outside it makes the model
 # treat the question as a different, untrained one, so ``SafetyConfig.toxic_labels`` must stay
 # inside it. Aegis 2.0's "Manipulation" and "Malware" are not in it: the model routes a span
 # question to this head only when every label is in the set, so adding either would send the whole
-# question down the generic path.
+# question down the generic path. This set only validates ``toxic_labels``; the default is
+# :data:`VELA3_TOXIC_LABELS`.
 VELA3_TRAINED_TOXIC_LABELS = frozenset(
     {
         "Criminal Planning/Confessions",
@@ -170,8 +190,11 @@ class SafetyConfig(BaseModel):
         ``None`` for all 17. The model is asked only for these types, so dropping a type can change
         the spans of the others (without ``TITLE``, "Dr. Tom Baker" is one ``PERSON`` span).
     :param toxic_labels: Vela 3.* only, the labels the toxic question asks for; ``None`` for
-        :data:`VELA3_TOXIC_LABELS`. Every label must be one the model was trained on for toxic
-        spans (:data:`VELA3_TRAINED_TOXIC_LABELS`), and it is the ``category`` of a toxic span.
+        :data:`VELA3_TOXIC_LABELS` (11 labels). Every label must be one the model was trained on for
+        toxic spans (:data:`VELA3_TRAINED_TOXIC_LABELS`), and it is the ``category`` of a toxic span.
+        Asking for the whole trained set is possible but not advised: the set has synonyms
+        (``Hate/Identity Hate``, ``S10``, ``toxic_language_hate_speech``) and the model spreads spans
+        over them.
     :param pii_instructions: Vela 2.0 only, the wording of the question; ``None`` for the default.
     :param toxic_instructions: Vela 2.0 only, the wording of the question.
     :param prompt_attack_instructions: Vela 2.0 only, the wording of the question.
