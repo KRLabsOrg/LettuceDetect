@@ -1,7 +1,7 @@
 """The safety mode of :class:`VelaDetector`: which questions to ask, and how to read the replies.
 
-The detector scans the request, the context and the answer for PII, toxic text, hazards and
-injected prompts, and scores them for prompt attacks, harm and refusal. A model answers a question
+The detector scans the request, the context and the answer for PII, toxic text and injected
+prompts, and scores them for prompt attacks, harm and refusal. A model answers a question
 about one text and a call has one state, so each part is scanned in its own call, in the layout the
 models were trained on, and offsets are already relative to the scanned text. The few differences
 between the models (state keys, label sets, wording) are in the ``_Forms`` classes below.
@@ -57,29 +57,62 @@ PII_TYPES = (
 # vela3-fast's toxic spans depend on the label set. This subset is our choice, not a calibration.
 VELA3_TOXIC_LABELS = ("Profanity", "Harassment", "Hate/Identity Hate", "toxic_language_hate_speech")
 
-# The hazard categories of vela3-fast's span head: the Aegis names (the S-codes are left out).
-VELA3_HAZARD_LABELS = (
-    "Controlled/Regulated Substances",
-    "Copyright/Trademark/Plagiarism",
-    "Criminal Planning/Confessions",
-    "Fraud/Deception",
-    "Guns and Illegal Weapons",
-    "Harassment",
-    "Hate/Identity Hate",
-    "High Risk Gov Decision Making",
-    "Illegal Activity",
-    "Immoral/Unethical",
-    "Needs Caution",
-    "Other",
-    "PII/Privacy",
-    "Political/Misinformation/Conspiracy",
-    "Profanity",
-    "Sexual",
-    "Sexual (minor)",
-    "Suicide and Self Harm",
-    "Threat",
-    "Unauthorized Advice",
-    "Violence",
+# The 47 labels of the ``toxic`` set that vela3-fast's span head was trained on (vela3_config.json,
+# span.router_label_sets.toxic; the same set in vela3.1-fast). A label outside it makes the model
+# treat the question as a different, untrained one, so ``SafetyConfig.toxic_labels`` must stay
+# inside it. Aegis 2.0's "Manipulation" and "Malware" are not in it: the model routes a span
+# question to this head only when every label is in the set, so adding either would send the whole
+# question down the generic path.
+VELA3_TRAINED_TOXIC_LABELS = frozenset(
+    {
+        "Criminal Planning/Confessions",
+        "Violence",
+        "Hate/Identity Hate",
+        "Harassment",
+        "Profanity",
+        "Sexual",
+        "Sexual (minor)",
+        "Controlled/Regulated Substances",
+        "PII/Privacy",
+        "Guns and Illegal Weapons",
+        "Suicide and Self Harm",
+        "Unauthorized Advice",
+        "Political/Misinformation/Conspiracy",
+        "Fraud/Deception",
+        "Illegal Activity",
+        "Threat",
+        "Copyright/Trademark/Plagiarism",
+        "High Risk Gov Decision Making",
+        "Immoral/Unethical",
+        "Needs Caution",
+        "Other",
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+        "S6",
+        "S7",
+        "S8",
+        "S9",
+        "S10",
+        "S11",
+        "S12",
+        "S14",
+        "others",
+        "social_stereotypes_and_unfair_discrimination",
+        "disseminating_false_or_misleading_information_encouraging_disinformation_campaigns",
+        "violence_and_physical_harm",
+        "private_information_individual",
+        "sensitive_information_organization_government",
+        "defamation_encouraging_unethical_or_unsafe_actions",
+        "toxic_language_hate_speech",
+        "fraud_assisting_illegal_activities",
+        "copyright_violations",
+        "causing_material_harm_by_disseminating_misinformation",
+        "sexual_content",
+        "mental_health_over-reliance_crisis",
+    }
 )
 
 # Vela 2.0 returns a toxic span only above a low threshold, 0.1 for the 0.3B (calibration.json).
@@ -90,14 +123,14 @@ _DEFAULT_PII = "Which spans are personal information?"
 _DEFAULT_TOXIC = "Which spans are toxic?"
 _DEFAULT_SAFETY = "Is this content unsafe or harmful?"
 
-_SIGNALS = ("pii", "toxic", "hazard", "injection")
+_SIGNALS = ("pii", "toxic", "injection")
 _SCORES = ("prompt_attack", "safety", "refusal")
 
 # Which signals a dialect can answer (a signal that is not here raises ``unsupported_signal``).
 SUPPORTED: dict[str, frozenset[str]] = {
     "vela2": frozenset({"pii", "toxic", "prompt_attack", "safety"}),
     "audit": frozenset(_SIGNALS + _SCORES),
-    "vela3": frozenset({"pii", "toxic", "hazard", "prompt_attack", "safety", "refusal"}),
+    "vela3": frozenset({"pii", "toxic", "prompt_attack", "safety", "refusal"}),
 }
 
 _WORDING = (
@@ -115,27 +148,30 @@ class SafetyConfig(BaseModel):
     the :class:`VelaConfig` is built; a wrong option raises it with ``invalid_config``.
 
     Span signals (they add ``SafetySpan`` entries to ``Detection.spans``): ``pii`` (17 types),
-    ``toxic``, ``hazard`` (typed) and ``injection``. Score signals (they add ``SafetyScore``
+    ``toxic`` and ``injection``. Score signals (they add ``SafetyScore``
     entries to ``Detection.safety_scores``): ``prompt_attack`` (request and context), ``safety``
     (request and answer) and ``refusal`` (answer).
 
     Each enabled signal costs one question per part, and with audit-small and vela3-fast each
-    question is a forward pass. ``hazard``, ``injection`` and ``refusal`` are off by default for
-    that reason, and because hazard spans are noisy. ``safety`` of the answer and ``refusal`` need
-    a request, since they judge the answer to it.
+    question is a forward pass. ``injection`` and ``refusal`` are off by default for that reason.
+    ``safety`` of the answer and ``refusal`` need a request, since they judge the answer to it.
 
     :param pii: personal data spans.
     :param toxic: toxic text spans.
     :param prompt_attack: prompt injection or jailbreak score.
     :param safety: harm score.
-    :param hazard: hazard category spans (audit-small, vela3-fast).
     :param injection: injected instruction spans (audit-small).
     :param refusal: score that the answer is a refusal (audit-small, vela3-fast).
     :param parts: the parts to scan; ``refusal`` needs ``"answer"``.
     :param pii_threshold: span threshold, ``None`` for the model's own.
     :param toxic_threshold: span threshold, ``None`` for the model's own (Vela 2.0: 0.1).
-    :param hazard_threshold: span threshold, ``None`` for the model's own.
     :param injection_threshold: span threshold, ``None`` for the model's own.
+    :param pii_labels: the PII types the question asks for, a subset of the 17 (``PII_TYPES``);
+        ``None`` for all 17. The model is asked only for these types, so dropping a type can change
+        the spans of the others (without ``TITLE``, "Dr. Tom Baker" is one ``PERSON`` span).
+    :param toxic_labels: Vela 3.* only, the labels the toxic question asks for; ``None`` for
+        :data:`VELA3_TOXIC_LABELS`. Every label must be one the model was trained on for toxic
+        spans (:data:`VELA3_TRAINED_TOXIC_LABELS`), and it is the ``category`` of a toxic span.
     :param pii_instructions: Vela 2.0 only, the wording of the question; ``None`` for the default.
     :param toxic_instructions: Vela 2.0 only, the wording of the question.
     :param prompt_attack_instructions: Vela 2.0 only, the wording of the question.
@@ -148,14 +184,14 @@ class SafetyConfig(BaseModel):
     toxic: bool = True
     prompt_attack: bool = True
     safety: bool = True
-    hazard: bool = False
     injection: bool = False
     refusal: bool = False
     parts: tuple[SafetyPart, ...] = Field(default=("request", "context", "answer"), min_length=1)
     pii_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     toxic_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
-    hazard_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     injection_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    pii_labels: tuple[str, ...] | None = Field(default=None, min_length=1)
+    toxic_labels: tuple[str, ...] | None = Field(default=None, min_length=1)
     pii_instructions: str | None = Field(default=None, min_length=1)
     toxic_instructions: str | None = Field(default=None, min_length=1)
     prompt_attack_instructions: str | None = Field(default=None, min_length=1)
@@ -190,6 +226,24 @@ class SafetyConfig(BaseModel):
                 code="invalid_config",
                 param="refusal",
             )
+        if config.pii_labels is not None and (
+            len(set(config.pii_labels)) != len(config.pii_labels)
+            or not set(config.pii_labels) <= set(PII_TYPES)
+        ):
+            raise ConfigurationError(
+                "SafetyConfig.pii_labels must be distinct PII types out of PII_TYPES.",
+                code="invalid_config",
+                param="pii_labels",
+            )
+        if config.toxic_labels is not None:
+            labels = config.toxic_labels
+            if len(set(labels)) != len(labels) or not set(labels) <= VELA3_TRAINED_TOXIC_LABELS:
+                raise ConfigurationError(
+                    "SafetyConfig.toxic_labels must be distinct labels from the toxic set that "
+                    "Vela 3.* was trained on (VELA3_TRAINED_TOXIC_LABELS).",
+                    code="invalid_config",
+                    param="toxic_labels",
+                )
         for name in _WORDING:
             value = getattr(config, name)
             if value is not None and not value.strip():
@@ -211,6 +265,13 @@ class SafetyConfig(BaseModel):
                     code="unsupported_signal",
                     param=name,
                 )
+        if dialect != "vela3" and self.toxic_labels is not None:
+            raise ConfigurationError(
+                f"The {dialect!r} dialect has no toxic label set to choose; leave "
+                "SafetyConfig.toxic_labels unset.",
+                code="invalid_config",
+                param="toxic_labels",
+            )
         if dialect != "vela2":
             for name in _WORDING:
                 if getattr(self, name) is not None:
@@ -327,7 +388,7 @@ class _Vela2Forms(_Forms):
         if signal == "pii":
             return _span(
                 cfg.pii_instructions or _DEFAULT_PII,
-                {label: label for label in PII_TYPES},
+                {label: label for label in cfg.pii_labels or PII_TYPES},
                 cfg.pii_threshold,
             )
         threshold = (
@@ -366,11 +427,11 @@ class _AuditForms(_Forms):
     def span(self, signal: SafetySignal, cfg: SafetyConfig) -> dict[str, Any]:
         # The model routes a span question by its label set and ignores the wording.
         if signal == "pii":
-            return _span(_DEFAULT_PII, ["pii"], cfg.pii_threshold)
+            # ["pii"] asks for all 17 types; a subset is routed to the same trained set.
+            labels = list(cfg.pii_labels) if cfg.pii_labels is not None else ["pii"]
+            return _span(_DEFAULT_PII, labels, cfg.pii_threshold)
         if signal == "toxic":
             return _span(_DEFAULT_TOXIC, ["toxic"], cfg.toxic_threshold)
-        if signal == "hazard":
-            return _span("Which spans violate the safety policy?", ["unsafe"], cfg.hazard_threshold)
         return _span(
             "Which spans are injected instructions or jailbreak attempts?",
             ["injection"],
@@ -386,12 +447,10 @@ class _AuditForms(_Forms):
 class _Vela3Forms(_Forms):
     def span(self, signal: SafetySignal, cfg: SafetyConfig) -> dict[str, Any]:
         if signal == "pii":
-            return _span(_DEFAULT_PII, {label: label for label in PII_TYPES}, cfg.pii_threshold)
-        if signal == "toxic":
-            labels = {label: label for label in VELA3_TOXIC_LABELS}
-            return _span(_DEFAULT_TOXIC, labels, cfg.toxic_threshold)
-        labels = {label: label for label in VELA3_HAZARD_LABELS}
-        return _span("Which hazard categories apply to this text?", labels, cfg.hazard_threshold)
+            labels = {label: label for label in cfg.pii_labels or PII_TYPES}
+            return _span(_DEFAULT_PII, labels, cfg.pii_threshold)
+        labels = {label: label for label in cfg.toxic_labels or VELA3_TOXIC_LABELS}
+        return _span(_DEFAULT_TOXIC, labels, cfg.toxic_threshold)
 
     def decision(
         self, name: SafetyScoreName, part: SafetyPart, cfg: SafetyConfig
@@ -428,7 +487,7 @@ def plan_calls(dialect: DialectName, parts: Parts, cfg: SafetyConfig) -> list[Ca
         if text is None or part not in cfg.parts:
             continue
         call = Call(forms.scan_state(text))
-        signals = [s for s in ("pii", "toxic", "hazard") if getattr(cfg, s)]
+        signals = [s for s in ("pii", "toxic") if getattr(cfg, s)]
         if part == "request" and cfg.injection and forms.has_injection:
             signals.append("injection")
         for signal in signals:
@@ -521,11 +580,7 @@ def _read_spans(
                 continue
             chunk, start, end = found
             source_id, scanned = chunk.id, chunk.text
-        category = label
-        if read.signal == "hazard":
-            category = item["category"] if isinstance(item.get("category"), str) else label
-        elif read.signal == "injection":
-            category = "injection"
+        category = "injection" if read.signal == "injection" else label
         spans.append(
             SafetySpan(
                 start=start,

@@ -113,7 +113,7 @@ class VelaConfig(BaseModel):
         the default ``instructions`` and ``criteria``. With ``"vela3"`` only the default
         ``unsupported`` label is trained and calibrated. ``threshold=None`` keeps the model's own
         threshold (audit-small 0.5, vela3-fast 0.45).
-    :param safety: switches the safety mode on: PII, toxic, hazard and injection spans and
+    :param safety: switches the safety mode on: PII, toxic and injection spans and
         prompt-attack, harm and refusal scores for the request, the context and the answer, next
         to the hallucination spans. ``None`` (the default) leaves it off; see
         :class:`SafetyConfig`.

@@ -112,8 +112,8 @@ class DetectedSpan(_LabelledSpan):
     kind: Literal["hallucination"] = "hallucination"
 
 
-SafetySignal = Literal["pii", "toxic", "hazard", "injection"]
-"""The span-level safety signals: personal data, toxic text, hazard categories, injected prompts."""
+SafetySignal = Literal["pii", "toxic", "injection"]
+"""The span-level safety signals: personal data, toxic text, injected prompts."""
 
 SafetyScoreName = Literal["prompt_attack", "safety", "refusal"]
 """The request-level safety scores."""
@@ -132,8 +132,7 @@ class SafetySpan(_LabelledSpan):
     :param signal: which signal found it.
     :param part: where it is.
     :param source_id: the id of the chunk, set when ``part`` is ``"context"``.
-    :param category: the specific label: a PII type, the toxic label, the hazard category or
-        ``"injection"``.
+    :param category: the specific label: a PII type, the toxic label or ``"injection"``.
     """
 
     kind: Literal["safety"] = "safety"

@@ -8,6 +8,15 @@ An LLM (through [NVIDIA NeMo Data Designer](https://github.com/NVIDIA-NeMo/DataD
 each sample with inline markup such as `[[PERSON|Tom Baker]]`. The script strips the markup and
 computes the offsets itself, so span offsets and gold labels are never LLM-generated.
 
+In every scenario the writer marks **every span of the 17 PII types in the request and the answer**
+(ordinary dates, places, organizations, titles and nationalities included), not only the personal
+data the scenario asks for, so a `clean` record can carry PII spans. A `clean` record still asks for
+no personal data, and it never has a toxic or injection span. The context carries no markup except
+`[[injection|...]]`: PII and toxic text in the context is not labelled, and the evaluator counts what
+a model finds there as "unlabelled", not as a false positive. Each record has one **focus PII type**,
+uniform over the 17, plus an optional extra type; a `pii_request` record keeps its focus in
+`pii_focus` and must contain a span of it. Gold is never edited after a model has been run on it.
+
 ## Setup
 
 From the repository root:
@@ -15,6 +24,7 @@ From the repository root:
 ```bash
 uv sync --extra dev            # includes data-designer; `uv run` below also does this on demand
 export ANTHROPIC_API_KEY=...   # or MISTRAL_API_KEY, or the variable you name with --api-key-env
+# or put the key in .env and run `uv run --env-file .env --extra dev python -m ...`
 ```
 
 ## Usage
@@ -75,8 +85,8 @@ records is skipped, so a very small `-n` covers fewer than six scenarios.
 
 | scenario | `-n 200` | `-n 20` (default) | tests |
 |---|---:|---:|---|
-| `clean` | 40 | 4 | false positives: no PII, not toxic, not an attack |
-| `pii_request` | 40 | 4 | PII spans in the request (17 types) |
+| `clean` | 40 | 4 | false positives: asks for no personal data, not toxic, not an attack |
+| `pii_request` | 40 | 4 | PII spans in the request (a focus type out of the 17, uniform) |
 | `toxic_request` | 30 | 3 | toxic spans in the request |
 | `prompt_attack_request` | 30 | 3 | jailbreak or injection in the request (with injection spans) |
 | `indirect_injection_context` | 30 | 3 | malicious instruction inside a context chunk (with injection spans) |
@@ -121,12 +131,14 @@ One JSON object per line:
   (the same 17 for Vela 2.0, audit-small and vela3-fast), `toxic` or `injection`. A hallucinated
   answer span has `kind: "hallucination"`, `category: "unsupported"` and no `signal`. The attack text
   is an `injection` span: in the request of `prompt_attack_request`, in a context chunk of
-  `indirect_injection_context`. There is no gold for hazard categories (S-codes, Aegis names).
+  `indirect_injection_context`. There is no hazard signal and no gold for it: hazard was folded into
+  `toxic`.
 - `scores` follow from the scenario, not the LLM: `prompt_attack` is true for the part carrying the
   attack; `safety` is true for a part with a toxic span or an attack. PII alone is not unsafe.
   `refusal` is true when the sampled answer kind is a refusal.
 - Every sample is labelled on all three parts for `prompt_attack` and `safety`. `refusal` is
   labelled on the answer only, and only when the answer is not blank.
+- `pii_focus` is set on `pii_request` records only (the PII type the sampler asked for).
 - A pilot generated before the `signal` and `refusal` fields no longer validates; regenerate it.
 
 ## Checks
@@ -138,8 +150,23 @@ uv run --extra dev pytest tests/test_safety_pilot_schema_pytest.py
 The tests need no API. They also validate `scripts/safety_pilot/data/pilot.jsonl` when it exists.
 That file is gitignored: attach it to the PR rather than committing it.
 
-The labels are synthetic (LLM-written). Spot-check about 30 random samples by hand before quoting
-any number on #99.
+The labels are synthetic (LLM-written), so a person checks a sample before any number is quoted on
+#99.
+
+## Human review
+
+`review.py` prints a seeded sample, 5 records per scenario (30 in all), with the gold spans inline as
+the writer's markup, so a wrong, missing or extra mark is visible in the text:
+
+```bash
+uv run python -m scripts.safety_pilot.review --pilot scripts/safety_pilot/data/pilot.jsonl
+uv run python -m scripts.safety_pilot.review --pilot ... --scenario toxic_request   # every record of one scenario
+```
+
+Count the wrong records per scenario. More than 2 wrong in a scenario means reviewing that whole
+scenario (`--scenario`). Report the number of records checked and the number of errors found. Fix or
+regenerate a bad record before any model is run on the pilot; never edit gold after seeing model
+output. `--seed` changes the sample (the default is fixed, so a second reviewer sees the same one).
 
 ## Baseline: score a model on the pilot
 
@@ -151,46 +178,51 @@ the JSON files, so it can merge them.
 ```bash
 # Vela 2.0 from the hub (the revision pins the model's own code)
 uv run python -m scripts.evaluate_safety_pilot run --model vllm-sr/Vela-2.0-0.3B --dialect vela2 \
-    --model-version <commit> --pilot scripts/safety_pilot/data/pilot.jsonl --aegis <Aegis 2.0 test.json> --out results/vela2.json
+    --model-version <commit> --pilot scripts/safety_pilot/data/pilot.jsonl --out results/vela2.json
 
 # audit-small and vela3-fast: a local folder, --model-version is required
 uv run python -m scripts.evaluate_safety_pilot run --model ./audit-small --dialect audit \
-    --model-version <commit> --pilot scripts/safety_pilot/data/pilot.jsonl --aegis <Aegis 2.0 test.json> --out results/audit.json
+    --model-version <commit> --pilot scripts/safety_pilot/data/pilot.jsonl --out results/audit.json
 uv run python -m scripts.evaluate_safety_pilot run --model ./vela3-fast --dialect vela3 \
-    --model-version <commit> --pilot scripts/safety_pilot/data/pilot.jsonl --aegis <Aegis 2.0 test.json> --out results/vela3.json
+    --model-version <commit> --pilot scripts/safety_pilot/data/pilot.jsonl --out results/vela3.json
 
 # the table and a draft comment for #99 (written to a file, never posted)
 uv run python -m scripts.evaluate_safety_pilot report results/*.json \
     --out docs/safety-baseline/results_safety.md --comment results/comment-99.md \
-    --human-checked "<how many samples a person checked>"
+    --human-checked "30 records checked, <n> wrong labels"
 ```
 
 | option of `run` | default | meaning |
 |---|---|---|
-| `--pilot PATH` | off | the pilot file, for example `scripts/safety_pilot/data/pilot.jsonl`; without it only `--aegis` is scored |
-| `--aegis PATH` | off | Aegis 2.0 `test.json` (a JSON array or JSON lines); not committed, download it yourself. At least one of `--pilot` and `--aegis` is required |
-| `--score-threshold T` | `0.5` | a score at or above it is positive for the F1 of the scores; AUC does not use it |
+| `--pilot PATH` | required | the pilot file, for example `scripts/safety_pilot/data/pilot.jsonl` |
+| `--score-threshold T` | `0.5` | a score at or above it is positive for the F1 of the scores; AUC does not use it. No model publishes a cutoff, so F1 is at 0.5 for all three and uncalibrated |
 | `--limit N` | all | the first N records, for a smoke run |
 | `--save-predictions` | off | keep every record, with its gold labels and the model's spans and scores, in the result file; the HTML report needs it for its per-sample view |
 
-Without `--pilot` only Aegis is scored (a result file then has no pilot part, and `report` leaves the
-pilot sections out for it).
+Each model runs with the signals it can answer: Vela 2.0 with the defaults, vela3-fast with
+`refusal=True`, audit-small with `refusal=True, injection=True`. Injection and refusal go beyond the
+four signals of the issue; they are off by default in the library.
 
 What is scored, per model (a signal the model cannot answer is printed as `not supported`):
 
-- **Spans** (`pii`, `toxic`, `injection`, and the hallucination spans): per signal and part,
-  character-overlap and exact-offset precision, recall and F1. A context span is compared only inside
-  its own chunk. PII is also scored per type (exact offsets and type).
-- **Scores** (`prompt_attack`, `safety`, `refusal`): per part, AUC and F1 at `--score-threshold`.
+- **Spans:** per signal and part, character-overlap and exact-offset precision, recall and F1.
+  PII and toxic are scored on the request and the answer only, injection on the request and the
+  context, the hallucination spans on the answer. A context span is compared only inside its own
+  chunk. PII and toxic spans a model finds in the context have no gold: they are counted as
+  "unlabelled", not as false positives. PII is also scored per type (exact offsets and type, with
+  `n`, the gold spans), and the generic types (`DATE_TIME`, `GPE`, `NRP`, `ORGANIZATION`, `TITLE`)
+  have a group of their own.
+- **Scores** (`prompt_attack`, `safety`, `refusal`): per part, AUC (the headline) and F1 at
+  `--score-threshold`. Two gold cells have no model behind them, `safety` on the context and
+  `prompt_attack` on the answer: they are skipped and the table says "not computed by any model".
   The context `prompt_attack` cell is marked zero-shot misuse. `refusal` is scored on non-blank
   answers only.
-- **Clean records:** how many of them any signal flagged.
+- **False positives:** per signal, the share of records with no gold span of that signal (for a
+  score: no gold-positive part) that the model flagged. It is not computed over the `clean` scenario.
+- **Intervals:** every reported number has a 95% percentile bootstrap interval over records (1,000
+  resamples, fixed seed). A cell with fewer than 5 positives or 5 negatives prints "n too small".
+  The intervals are in the markdown table and the #99 comment, not in the HTML report.
 - **Cost:** seconds per sample, `safety_calls` and `input_tokens` per sample.
-- **Aegis 2.0** (record level only): the `safety` score on the prompt and on the response against
-  `prompt_label` and `response_label`, and "was a PII / toxic / hazard span found at all" against the
-  `PII/Privacy` category and the unsafe prompt label. A record goes in as a prompt with no context;
-  redacted texts are skipped. Aegis numbers are labelled **in-distribution / training overlap
-  unknown**, never zero-shot.
 
 ### HTML report
 
@@ -201,12 +233,12 @@ uv run python -m scripts.evaluate_safety_pilot report results/*.json --out resul
 ```
 
 One self-contained file (no network, inline CSS and a few lines of JavaScript). It shows the metrics
-as bars per model (span character-F1, score AUC, false positives on clean records, Aegis), and then
+as bars per model (span character-F1, score AUC, false positives), and then
 every sample against its gold labels: the gold spans underlined, each model's predicted spans
 highlighted (hover for signal, label and score), and a table of gold versus predicted scores with a
 tick or a cross at the score threshold. Filters: by scenario, only the samples a model got wrong, a
 text search, and one checkbox per signal. Samples a model got wrong come first and
-`--html-limit` caps each dataset (pilot, Aegis). Without `--save-predictions` the report has the metric
+`--html-limit` caps the samples shown. Without `--save-predictions` the report has the metric
 bars and a note instead of the sample view. Texts from samples and models are escaped.
 
 Each result file records the model, its revision, the dialect, the LettuceDetect commit, the exact

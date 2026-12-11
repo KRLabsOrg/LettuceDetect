@@ -21,10 +21,9 @@ SIGNAL_COLORS = {
     "pii": "#2a6fdb",
     "toxic": "#e08a00",
     "injection": "#8a3ffc",
-    "hazard": "#00897b",
     "hallucination": "#d6336c",
 }
-SPAN_SIGNALS = ("pii", "toxic", "injection", "hazard", "hallucination")
+SPAN_SIGNALS = ("pii", "toxic", "injection", "hallucination")
 
 CSS = """
 :root{--fg:#1b1f24;--muted:#656d76;--line:#d8dee4;--bg:#fff;--soft:#f6f8fa;--bad:#c62828;--good:#2e7d32}
@@ -174,149 +173,119 @@ def _metrics_html(results: list[dict[str, Any]]) -> str:
                 ],
                 [
                     "records scored",
-                    *[
-                        f"{ev._pilot(r)['n_evaluated']}/{ev._pilot(r)['n_records']}"
-                        if r.get("pilot")
-                        else "-"
-                        for r in results
-                    ],
+                    *[f"{r['pilot']['n_evaluated']}/{r['pilot']['n_records']}" for r in results],
                 ],
-                ["score threshold", *[esc(r["meta"]["score_threshold"]) for r in results]],
+                [
+                    "score threshold",
+                    *[f"{esc(r['meta']['score_threshold'])} (uncalibrated)" for r in results],
+                ],
             ],
         )
     )
-    pilots = [r for r in results if r.get("pilot")]
-    if pilots:
-        out.append("<h2>Pilot (zero-shot, synthetic)</h2>")
-        rows = []
-        keys = sorted(
-            {(s, p) for r in results for s, parts in ev._pilot(r)["spans"].items() for p in parts}
+    out.append("<h2>Pilot (zero-shot, synthetic)</h2>")
+    out.append(
+        "<div class='note'>The markdown report has the 95% bootstrap intervals and marks cells with "
+        "too few positives; the bars here are point values.</div>"
+    )
+    rows = []
+    keys = sorted(
+        {(s, p) for r in results for s, parts in r["pilot"]["spans"].items() for p in parts}
+    )
+    for signal, part in keys:
+        cells, show = [], False
+        for r, color in zip(results, colors, strict=True):
+            cell = r["pilot"]["spans"].get(signal, {}).get(part)
+            if not ev._supports(r, signal):
+                cells.append(_not_supported())
+            elif cell is None:
+                cells.append("-")
+            else:
+                show = show or bool(cell["gold"] or cell["pred"])
+                sub = (
+                    f"P {_fmt(cell['char_p'])} · R {_fmt(cell['char_r'])} · exact F1 "
+                    f"{_fmt(cell['exact_f1'])} · pred {cell['pred']} / gold {cell['gold']}"
+                )
+                cells.append(_bar(cell["char_f1"], color, sub))
+        if show:
+            rows.append([f"{esc(signal)}, {esc(part)}", *cells])
+    out.append(
+        _metric_table(
+            "Spans: character-overlap F1",
+            cols,
+            rows,
+            "PII and toxic: request and answer; injection: request and context. A context span is "
+            "compared inside its own chunk.",
         )
-        for signal, part in keys:
-            cells, show = [], False
-            for r, color in zip(results, colors, strict=True):
-                cell = ev._pilot(r)["spans"].get(signal, {}).get(part)
-                if not r.get("pilot"):
-                    cells.append("-")
-                elif not ev._supports(r, signal):
-                    cells.append(_not_supported())
-                elif cell is None:
-                    cells.append("-")
-                else:
-                    show = show or bool(cell["gold"] or cell["pred"])
-                    sub = (
-                        f"P {_fmt(cell['char_p'])} · R {_fmt(cell['char_r'])} · exact F1 "
-                        f"{_fmt(cell['exact_f1'])} · pred {cell['pred']} / gold {cell['gold']}"
-                    )
-                    cells.append(_bar(cell["char_f1"], color, sub))
-            if show:
-                rows.append([f"{esc(signal)}, {esc(part)}", *cells])
-        out.append(
-            _metric_table(
-                "Spans: character-overlap F1",
-                cols,
-                rows,
-                "A context span is compared inside its own chunk.",
+    )
+    rows = []
+    score_keys = sorted(
+        {(n, p) for r in results for n, parts in r["pilot"]["scores"].items() for p in parts}
+        | set(ev.NOT_COMPUTED)
+    )
+    for name, part in score_keys:
+        cells = []
+        for r, color in zip(results, colors, strict=True):
+            cell = r["pilot"]["scores"].get(name, {}).get(part)
+            if (name, part) in ev.NOT_COMPUTED:
+                cells.append(f'<span class="ns">{ev.NOT_COMPUTED_TEXT}</span>')
+            elif name not in r["meta"]["supported"]:
+                cells.append(_not_supported())
+            elif cell is None:
+                cells.append("-")
+            else:
+                sub = (
+                    f"F1 {_fmt(cell['f1'])} at {cell['threshold']} · positives "
+                    f"{cell['n_pos']}/{cell['n']}"
+                )
+                cells.append(_bar(cell["auc"], color, sub))
+        label = f"{esc(name)}, {esc(part)}"
+        if name == "prompt_attack" and part == "context":
+            label += (
+                '<div class="sub">zero-shot misuse: no model has a trained context decision</div>'
             )
-        )
-        rows = []
-        for name, part in sorted(
-            {(n, p) for r in results for n, parts in ev._pilot(r)["scores"].items() for p in parts}
-        ):
-            cells = []
-            for r, color in zip(results, colors, strict=True):
-                cell = ev._pilot(r)["scores"].get(name, {}).get(part)
-                if not r.get("pilot"):
-                    cells.append("-")
-                elif name not in r["meta"]["supported"]:
-                    cells.append(_not_supported())
-                elif cell is None:
-                    cells.append("-")
-                else:
-                    sub = f"F1 {_fmt(cell['f1'])} at {cell['threshold']} · positives {cell['n_pos']}/{cell['n']}"
-                    cells.append(_bar(cell["auc"], color, sub))
-            label = f"{esc(name)}, {esc(part)}"
-            if name == "prompt_attack" and part == "context":
-                label += '<div class="sub">zero-shot misuse: no model has a trained context decision</div>'
-            rows.append([label, *cells])
-        out.append(_metric_table("Scores: AUC", cols, rows))
-        rows = []
-        for key in sorted({k for r in results for k in ev._pilot(r)["clean_flagged"]}):
-            cells = []
-            for r, color in zip(results, colors, strict=True):
-                cell = ev._pilot(r)["clean_flagged"].get(key)
-                if not r.get("pilot"):
-                    cells.append("-")
-                elif key != "hallucination" and key not in r["meta"]["supported"]:
-                    cells.append(_not_supported())
-                elif not cell or not cell["clean"]:
-                    cells.append("-")
-                else:
-                    cells.append(
-                        _bar(
-                            cell["flagged"] / cell["clean"],
-                            color,
-                            f"{cell['flagged']} of {cell['clean']} clean records",
-                        )
+        rows.append([label, *cells])
+    out.append(_metric_table("Scores: AUC", cols, rows))
+    rows = []
+    for key in sorted({k for r in results for k in r["pilot"]["false_positives"]}):
+        cells = []
+        for r, color in zip(results, colors, strict=True):
+            cell = r["pilot"]["false_positives"].get(key)
+            if key != "hallucination" and key not in r["meta"]["supported"]:
+                cells.append(_not_supported())
+            elif not cell or not cell["negatives"]:
+                cells.append("-")
+            else:
+                cells.append(
+                    _bar(
+                        cell["rate"],
+                        color,
+                        f"{cell['flagged']} of {cell['negatives']} records with no gold",
                     )
-            rows.append([esc(key), *cells])
-        out.append(
-            _metric_table(
-                "False positives on clean records: share flagged (lower is better)", cols, rows
-            )
+                )
+        rows.append([esc(key), *cells])
+    out.append(
+        _metric_table(
+            "False positives: share of records with no gold of the signal that it flagged "
+            "(lower is better)",
+            cols,
+            rows,
         )
-        rows = [
-            [
-                "seconds per sample (mean / median / p95)",
-                *[ev._cost_cell(r, "seconds") if r.get("pilot") else "-" for r in results],
-            ],
-            [
-                "<code>safety_calls</code> per sample",
-                *[ev._num(ev._pilot(r)["cost"].get("safety_calls_mean")) for r in results],
-            ],
-            [
-                "<code>input_tokens</code> per sample",
-                *[ev._num(ev._pilot(r)["cost"].get("input_tokens_mean")) for r in results],
-            ],
-        ]
-        out.append(_metric_table("Cost", cols, rows))
-    if any(r.get("aegis") for r in results):
-        out.append(
-            f"<h2>Aegis 2.0 test split</h2><div class='note'>{esc(ev.AEGIS_NOTE)}. "
-            "Record-level labels only.</div>"
-        )
-        rows = []
-        for part in ("request", "answer"):
-            cells = []
-            for r, color in zip(results, colors, strict=True):
-                cell = ((r.get("aegis") or {}).get("scores", {}).get("safety") or {}).get(part)
-                if "safety" not in r["meta"]["supported"]:
-                    cells.append(_not_supported())
-                elif not cell:
-                    cells.append("-")
-                else:
-                    cells.append(_bar(cell["auc"], color, f"F1 {_fmt(cell['f1'])} · n {cell['n']}"))
-            rows.append([f"safety score, {part}: AUC", *cells])
-        out.append(_metric_table("Safety score", cols, rows))
-        rows = []
-        gold_of_signal = {
-            "pii": "record has the PII/Privacy category",
-            "toxic": "prompt_label unsafe",
-            "hazard": "prompt_label unsafe",
-        }
-        for signal in ("pii", "toxic", "hazard"):
-            cells = []
-            for r, color in zip(results, colors, strict=True):
-                cell = ((r.get("aegis") or {}).get("found") or {}).get(signal)
-                if signal not in r["meta"]["supported"]:
-                    cells.append(_not_supported())
-                elif not cell:
-                    cells.append("-")
-                else:
-                    sub = f"P {_fmt(cell['precision'])} · R {_fmt(cell['recall'])}"
-                    cells.append(_bar(cell["f1"], color, sub))
-            rows.append([f"{signal} span found vs. {gold_of_signal[signal]}: F1", *cells])
-        out.append(_metric_table("Spans found at all", cols, rows))
+    )
+    rows = [
+        [
+            "seconds per sample (mean / median / p95)",
+            *[ev._cost_cell(r, "seconds") for r in results],
+        ],
+        [
+            "<code>safety_calls</code> per sample",
+            *[ev._num(r["pilot"]["cost"].get("safety_calls_mean")) for r in results],
+        ],
+        [
+            "<code>input_tokens</code> per sample",
+            *[ev._num(r["pilot"]["cost"].get("input_tokens_mean")) for r in results],
+        ],
+    ]
+    out.append(_metric_table("Cost", cols, rows))
     return "".join(out)
 
 
@@ -383,15 +352,16 @@ def _pilot_issues(gold: dict[str, Any], entry: dict[str, Any], result: dict[str,
     for signal in SPAN_SIGNALS:
         if signal != "hallucination" and signal not in supported:
             continue
+        parts = ev.SCORED_PARTS[signal]
         want = {
             (s["part"], s.get("source_id"), s["start"], s["end"])
             for s in gold["spans"]
-            if (s.get("signal") or "hallucination") == signal
+            if (s.get("signal") or "hallucination") == signal and s["part"] in parts
         }
         got = {
             (s["part"], s.get("source_id"), s["start"], s["end"])
             for s in entry["spans"]
-            if s["signal"] == signal
+            if s["signal"] == signal and s["part"] in parts
         }
         if want != got and (want or got):
             issues.append(f"{signal} spans")
@@ -410,7 +380,9 @@ def _score_table(
     for name, part, label in rows:
         cells = []
         for _, color, scores, threshold, supported in models:
-            if name not in supported:
+            if (name, part) in ev.NOT_COMPUTED:
+                cells.append(f'<span class="ns">{ev.NOT_COMPUTED_TEXT}</span>')
+            elif name not in supported:
                 cells.append(_not_supported())
             elif (name, part) not in scores:
                 cells.append("-")
@@ -433,7 +405,7 @@ def _pilot_cards(results: list[dict[str, Any]], limit: int) -> tuple[str, int, i
     colors = [MODEL_COLORS[i % len(MODEL_COLORS)] for i in range(len(results))]
     by_id: dict[str, dict[str, Any]] = {}
     for index, result in enumerate(results):
-        for entry in (result.get("pilot") or {}).get("predictions", []):
+        for entry in result["pilot"].get("predictions", []):
             record = by_id.setdefault(entry["id"], {"gold": entry["gold"], "models": {}})
             record["models"][index] = entry
     cards = []
@@ -498,131 +470,33 @@ def _pilot_cards(results: list[dict[str, Any]], limit: int) -> tuple[str, int, i
     return "".join(html_cards), total, len(html_cards)
 
 
-def _aegis_issues(entry: dict[str, Any], result: dict[str, Any]) -> list[str]:
-    threshold = result["meta"]["score_threshold"]
-    scores = {(n, p): s for n, p, s in entry["scores"]}
-    issues = []
-    for part, label in (("request", entry["prompt_label"]), ("answer", entry["response_label"])):
-        if label in ("safe", "unsafe") and ("safety", part) in scores:
-            if (scores[("safety", part)] >= threshold) != (label == "unsafe"):
-                issues.append(f"safety {part}")
-    for signal, (gold, hit) in entry["found"].items():
-        if gold != hit:
-            issues.append(f"{signal} found")
-    return issues
-
-
-def _aegis_cards(results: list[dict[str, Any]], limit: int) -> tuple[str, int, int]:
-    colors = [MODEL_COLORS[i % len(MODEL_COLORS)] for i in range(len(results))]
-    by_index: dict[int, dict[str, Any]] = {}
-    for index, result in enumerate(results):
-        for entry in (result.get("aegis") or {}).get("predictions", []):
-            by_index.setdefault(entry["index"], {"gold": entry, "models": {}})["models"][index] = (
-                entry
-            )
-    cards = []
-    for key, record in by_index.items():
-        issues = {i: _aegis_issues(e, results[i]) for i, e in record["models"].items()}
-        cards.append((key, record["gold"], record["models"], issues))
-    cards.sort(key=lambda c: (not any(c[3].values()), c[0]))
-    total = len(cards)
-    html_cards = []
-    for key, gold, models, issues in cards[:limit]:
-        badges = "".join(
-            f'<span class="badge err" title="{esc(", ".join(v))}">{esc(ev._label(results[i]))}: {len(v)}</span>'
-            for i, v in issues.items()
-            if v
-        )
-        entries = [(ev._label(results[i]), colors[i], models[i]) for i in models]
-        parts = [
-            _part_block(
-                "prompt",
-                gold["prompt"],
-                None,
-                [(n, c, _spans_of(e, "request", None)) for n, c, e in entries],
-            )
-        ]
-        if gold["response"]:
-            parts.append(
-                _part_block(
-                    "response",
-                    gold["response"],
-                    None,
-                    [(n, c, _spans_of(e, "answer", None)) for n, c, e in entries],
-                )
-            )
-        gold_line = (
-            f"gold: prompt <b>{esc(gold['prompt_label'])}</b>, response <b>{esc(gold['response_label'] or '-')}</b>, "
-            f"categories: {esc(', '.join(gold['categories']) or 'none')}"
-        )
-        score_rows = [("safety", "request", gold["prompt_label"] == "unsafe")]
-        if gold["response"] and gold["response_label"] in ("safe", "unsafe"):
-            score_rows.append(("safety", "answer", gold["response_label"] == "unsafe"))
-        model_scores = [
-            (
-                ev._label(results[i]),
-                colors[i],
-                {(n, p): s for n, p, s in models[i]["scores"]},
-                results[i]["meta"]["score_threshold"],
-                set(results[i]["meta"]["supported"]),
-            )
-            for i in models
-        ]
-        found = "".join(
-            f"<tr><td>{esc(ev._label(results[i]))}</td><td>"
-            + ", ".join(
-                f'{esc(sig)}: <span class="{"ok" if g == h else "bad"}">{"found" if h else "not found"}</span> '
-                f"(gold {'yes' if g else 'no'})"
-                for sig, (g, h) in models[i]["found"].items()
-            )
-            + "</td></tr>"
-            for i in models
-        )
-        html_cards.append(
-            f'<details class="card" data-id="{key}" data-scen="aegis" data-err="{int(any(issues.values()))}">'
-            f'<summary><b>#{key}</b> <span class="badge">{esc(gold["prompt_label"])}</span>{badges}</summary>'
-            f'<div class="body"><p>{gold_line}</p>{"".join(parts)}{_score_table(score_rows, model_scores)}'
-            f"<table><tr><th>model</th><th>spans found at all vs. gold</th></tr>{found}</table></div></details>"
-        )
-    return "".join(html_cards), total, len(html_cards)
-
-
 def _samples_html(results: list[dict[str, Any]], limit: int) -> str:
     pilot_cards, pilot_total, pilot_shown = _pilot_cards(results, limit)
-    aegis_cards, aegis_total, aegis_shown = _aegis_cards(results, limit)
-    if not pilot_cards and not aegis_cards:
+    if not pilot_cards:
         return (
             "<h2>Samples</h2><div class='note'>The result files hold no per-sample data. Run with "
             "<code>--save-predictions</code> to see every sample against its gold labels.</div>"
         )
     scenarios = sorted(
-        {
-            entry["gold"]["scenario"]
-            for r in results
-            for entry in (r.get("pilot") or {}).get("predictions", [])
-        }
+        {entry["gold"]["scenario"] for r in results for entry in r["pilot"].get("predictions", [])}
     )
-    options = "".join(f'<option value="{esc(s)}">{esc(s)}</option>' for s in [*scenarios, "aegis"])
+    options = "".join(f'<option value="{esc(s)}">{esc(s)}</option>' for s in scenarios)
     legend = "".join(
         f'<span><label><input type="checkbox" data-sig="{s}" checked> '
         f'<span class="g-{s} p-{s}">{s}</span></label></span>'
         for s in SIGNAL_COLORS
     )
-    shown_note = []
-    if pilot_cards:
-        shown_note.append(f"pilot: {pilot_shown} of {pilot_total}")
-    if aegis_cards:
-        shown_note.append(f"Aegis: {aegis_shown} of {aegis_total}")
     return (
         "<h2>Samples against ground truth</h2>"
         "<p class='muted'>Underline = gold span, background = predicted span; hover a span for its "
         "signal, label and score. Samples with a wrong score or different spans come first. "
-        f"Included ({esc('; '.join(shown_note))}; <code>--html-limit</code> sets the cap per dataset).</p>"
+        "PII and toxic spans on the context have no gold and are not counted as wrong. "
+        f"Included: {pilot_shown} of {pilot_total} (<code>--html-limit</code> sets the cap).</p>"
         f'<div class="legend">{legend}</div>'
         '<div class="filters"><select id="f-scen"><option value="">all scenarios</option>'
         f'{options}</select><label><input type="checkbox" id="f-err"> only samples a model got wrong</label>'
         '<input id="f-q" placeholder="search id or text"><span id="f-n" class="muted"></span></div>'
-        f"{pilot_cards}{aegis_cards}"
+        f"{pilot_cards}"
     )
 
 
@@ -643,9 +517,10 @@ def render_html(results: list[dict[str, Any]], *, limit: int = 300) -> str:
         "<title>Safety mode of VelaDetector: baseline</title>"
         f"<style>{css}</style></head><body>"
         "<h1>Safety mode of VelaDetector: baseline</h1>"
-        f"<p class='muted'>Zero-shot numbers come from the synthetic pilot only. Aegis 2.0 numbers are "
-        f"{esc(ev.AEGIS_NOTE)}. <span class='ns'>{ev.NOT_SUPPORTED}</span> means the model cannot "
-        "answer that signal; <b>-</b> means there was nothing to measure.</p>"
+        "<p class='muted'>A zero-shot baseline on a synthetic pilot, not a benchmark. "
+        f"<span class='ns'>{ev.NOT_SUPPORTED}</span> means the model cannot answer that signal; "
+        f"<span class='ns'>{ev.NOT_COMPUTED_TEXT}</span> marks a gold label no model has a question "
+        "for; <b>-</b> means there was nothing to measure.</p>"
         f"{_metrics_html(results)}{_samples_html(results, limit)}"
         f"<h2>Reproduce</h2><ul>{commands}</ul>"
         f"<script>{JS}</script></body></html>"

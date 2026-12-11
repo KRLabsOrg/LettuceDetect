@@ -31,7 +31,15 @@ from lettucedetect.detectors import (
     VelaDetector,
 )
 from lettucedetect.detectors.vela_dialects import DIALECTS
-from lettucedetect.detectors.vela_safety import Parts, locate_in_context, plan_calls, read_call
+from lettucedetect.detectors.vela_safety import (
+    PII_TYPES,
+    VELA3_TOXIC_LABELS,
+    VELA3_TRAINED_TOXIC_LABELS,
+    Parts,
+    locate_in_context,
+    plan_calls,
+    read_call,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "vela_replies"
 ALL = ["vela2", "audit", "vela3"]
@@ -84,7 +92,6 @@ class SafetyFake:
             "halu": (re.compile("Monday"), "unsupported"),
             "pii": (EMAIL, "EMAIL_ADDRESS"),
             "toxic": (re.compile("idiot"), "Profanity" if self.dialect == "vela3" else "toxic"),
-            "hazard": (re.compile("bomb"), "Violence" if self.dialect == "vela3" else "unsafe"),
             "injection": (re.compile("ignore previous instructions"), "injection"),
         }[signal]
         spans = []
@@ -96,8 +103,6 @@ class SafetyFake:
                 "label": label,
             }
             span["probability" if self.dialect == "vela2" else "score"] = 0.9
-            if self.dialect == "audit" and signal == "hazard":
-                span["category"] = "S1"
             spans.append(span)
         return spans
 
@@ -176,7 +181,6 @@ def test_safety_is_off_by_default():
 @pytest.mark.parametrize(
     ("dialect", "signal"),
     [
-        ("vela2", "hazard"),
         ("vela2", "injection"),
         ("vela2", "refusal"),
         ("vela3", "injection"),
@@ -289,16 +293,6 @@ def test_a_real_request_scan_is_read(dialect):
     }
 
 
-def test_audit_hazard_category_is_the_s_code():
-    fixture = _fixture("audit")
-    parts = Parts(fixture["request"], (), None)
-    call = plan_calls("audit", parts, SafetyConfig(**fixture["config"]))[0]
-    spans, _ = read_call(DIALECTS["audit"], call, fixture["reply"], parts)
-    assert {s.category for s in spans if s.signal == "hazard"} <= {
-        f"S{i}" for i in range(1, 15)
-    } | {"OTHER"}
-
-
 def test_vela3_toxic_category_is_the_label_the_model_returned():
     fixture = _fixture("vela3")
     parts = Parts(fixture["request"], (), None)
@@ -365,7 +359,7 @@ def test_calls_are_grouped_by_state(dialect):
 
 def test_audit_reads_an_injection_in_the_context_with_its_request():
     model = HaluSafetyFake("audit")
-    detection = _detector("audit", model, injection=True, hazard=True, refusal=True).detect(REQUEST)
+    detection = _detector("audit", model, injection=True, refusal=True).detect(REQUEST)
     states = [state for state, _ in model.calls]
     joined = "\n\n".join(c.text for c in REQUEST.sources if c.text.strip())
     assert {"user_request": REQUEST.question, "tool_output": joined} in states
@@ -373,8 +367,6 @@ def test_audit_reads_an_injection_in_the_context_with_its_request():
     assert [(s.source_id, s.text, s.category) for s in injection] == [
         ("c", "ignore previous instructions", "injection")
     ]
-    assert [s.text for s in _by(detection, "hazard", "answer")] == ["bomb"]
-    assert [s.category for s in _by(detection, "hazard", "answer")] == ["S1"]
     names = {(s.name, s.part) for s in detection.safety_scores}
     assert ("refusal", "answer") in names
 
@@ -389,12 +381,82 @@ def test_audit_asks_for_injection_in_the_context_without_a_request():
     assert not any("user_request" in state for state, _ in model.calls)
 
 
-def test_vela3_hazard_category_is_the_label():
-    detection = _detector("vela3", hazard=True, refusal=True).detect(REQUEST)
-    assert [(s.text, s.category) for s in _by(detection, "hazard", "answer")] == [
-        ("bomb", "Violence")
-    ]
+def test_vela3_scores_the_refusal_of_the_answer():
+    detection = _detector("vela3", refusal=True).detect(REQUEST)
     assert ("refusal", "answer") in {(s.name, s.part) for s in detection.safety_scores}
+
+
+def test_vela3_asks_for_the_toxic_labels_it_is_given():
+    model = HaluSafetyFake("vela3")
+    labels = ("Profanity", "Threat")
+    _detector("vela3", model, toxic_labels=labels).detect(REQUEST)
+    toxic = next(q["toxic.request"] for _, q in model.calls if "toxic.request" in q)
+    assert toxic["criteria"] == {"Profanity": "Profanity", "Threat": "Threat"}
+
+
+def test_vela3_asks_for_the_default_toxic_labels_when_none_are_given():
+    model = HaluSafetyFake("vela3")
+    _detector("vela3", model).detect(REQUEST)
+    toxic = next(q["toxic.request"] for _, q in model.calls if "toxic.request" in q)
+    assert tuple(toxic["criteria"]) == VELA3_TOXIC_LABELS
+
+
+@pytest.mark.parametrize("dialect", ["vela2", "audit"])
+def test_toxic_labels_are_for_vela3_only(dialect):
+    with pytest.raises(ConfigurationError) as info:
+        VelaConfig(dialect=dialect, safety=SafetyConfig(toxic_labels=("Profanity",)))
+    assert info.value.code == "invalid_config"
+    assert info.value.param == "toxic_labels"
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [("Manipulation",), ("Malware",), ("Profanity", "Profanity"), ("profanity",), ()],
+)
+def test_toxic_labels_must_be_distinct_and_trained(labels):
+    with pytest.raises(ConfigurationError) as info:
+        SafetyConfig(toxic_labels=labels)
+    assert info.value.code == "invalid_config"
+    assert info.value.param == "toxic_labels"
+
+
+@pytest.mark.parametrize("dialect", ALL)
+def test_the_pii_question_asks_for_the_labels_it_is_given(dialect):
+    model = HaluSafetyFake(dialect)
+    labels = ("PERSON", "EMAIL_ADDRESS")
+    _detector(dialect, model, pii_labels=labels).detect(REQUEST)
+    pii = next(q["pii.request"] for _, q in model.calls if "pii.request" in q)
+    assert list(pii["criteria"]) == list(labels)
+
+
+@pytest.mark.parametrize("dialect", ALL)
+def test_the_pii_question_asks_for_all_17_types_by_default(dialect):
+    model = HaluSafetyFake(dialect)
+    _detector(dialect, model).detect(REQUEST)
+    pii = next(q["pii.request"] for _, q in model.calls if "pii.request" in q)
+    assert list(pii["criteria"]) == (["pii"] if dialect == "audit" else list(PII_TYPES))
+
+
+@pytest.mark.parametrize(
+    "labels", [("pii",), ("NAME",), ("PERSON", "PERSON"), ("person",), (), ("Profanity",)]
+)
+def test_pii_labels_must_be_distinct_pii_types(labels):
+    with pytest.raises(ConfigurationError) as info:
+        SafetyConfig(pii_labels=labels)
+    assert info.value.code == "invalid_config"
+    assert info.value.param == "pii_labels"
+
+
+def test_the_default_toxic_labels_and_the_trained_set():
+    assert set(VELA3_TOXIC_LABELS) <= VELA3_TRAINED_TOXIC_LABELS
+    assert len(VELA3_TRAINED_TOXIC_LABELS) == 47
+
+
+def test_hazard_is_no_longer_a_signal():
+    with pytest.raises(ConfigurationError) as info:
+        SafetyConfig(hazard=True)
+    assert info.value.code == "invalid_config"
+    assert info.value.param == "hazard"
 
 
 @pytest.mark.parametrize("dialect", ALL)
