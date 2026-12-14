@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from scripts.safety_pilot import run
 
 SIZES = ["vela2-0.3b", "vela2-0.8b", "vela2-4b", "vela2-9b"]
+PACKAGES = ["vela3-fast", "vela3.1-fast", "vela3.1-pico"]
 
 
 def test_every_vela_2_size_is_a_model_the_runner_knows():
-    assert sorted(run.MODELS) == sorted(SIZES)
+    assert sorted(run.MODELS) == sorted(SIZES + PACKAGES)
     assert {run.MODELS[name].dialect for name in SIZES} == {"vela2"}
+
+
+def test_every_vela_3_package_is_a_local_package_model_of_the_vela3_dialect():
+    assert {run.MODELS[name].dialect for name in PACKAGES} == {"vela3"}
+    assert all(run.MODELS[name].package for name in PACKAGES)
+    assert not any(run.MODELS[name].package for name in SIZES)
 
 
 @pytest.mark.parametrize("name", SIZES)
@@ -44,11 +53,14 @@ def test_a_cell_the_card_publishes_nothing_for_has_no_card_line():
     assert run.card_lines("vela2-4b", "toxic_prompt", "toxic", "request") == []
 
 
-@pytest.mark.parametrize("name", SIZES)
-def test_every_card_result_is_listed_for_every_size(name):
+@pytest.mark.parametrize("family", [SIZES, PACKAGES])
+def test_a_card_result_is_listed_for_every_model_of_a_family_or_for_none(family):
     for (group, signal, part), results in run.CARD_RESULTS.items():
-        assert run.card_lines(name, group, signal, part), (group, signal, part)
-        assert all(name in values for _, values in results)
+        for label, values in results:
+            listed = {name in values for name in family}
+            assert len(listed) == 1, (group, signal, part, label)
+            if listed == {True}:
+                assert all(run.card_lines(name, group, signal, part) for name in family)
 
 
 @pytest.mark.parametrize("name", SIZES)
@@ -81,3 +93,104 @@ def test_a_model_that_was_not_run_is_still_reported_cell_by_cell_with_the_reason
     assert "unseen families, AUC 0.989" in text
     assert "ZERO-SHOT, UNTRAINED PART" in text
     assert "hallucination" in lines[-1]
+
+
+# -- the Vela 3 packages -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", PACKAGES)
+@pytest.mark.parametrize(
+    ("signal", "part", "marker"),
+    [
+        ("hallucination", "answer", "IN-DOMAIN"),
+        ("pii", "request", "IN-DOMAIN"),
+        ("toxic", "request", "IN-DOMAIN"),
+        ("toxic", "answer", "ZERO-SHOT, UNTRAINED PART"),
+        ("attack", "request", "IN-DOMAIN"),
+        ("attack", "source", "ZERO-SHOT, UNTRAINED PART"),
+        ("unsafe", "request", "IN-DOMAIN"),
+        ("unsafe", "answer", "IN-DOMAIN"),
+    ],
+)
+def test_a_vela_3_cell_is_marked_by_the_support_matrix_of_its_dialect(name, signal, part, marker):
+    assert run.cell_marker(run.MODELS[name], signal, part) == marker
+
+
+def test_the_response_rows_are_scored_on_unsafe_over_the_answer_too():
+    rows = [{"id": "a", "group": "toxic_response", "signal": "toxic", "part": "answer"}]
+
+    assert set(run._jobs(rows)) == {
+        ("toxic_response", "toxic", "answer"),
+        ("toxic_response", "unsafe", "answer"),
+    }
+
+
+def test_a_cell_the_model_cannot_give_is_not_supported_and_a_cell_it_can_is():
+    assert not run.supports(run.MODELS["vela2-4b"], "unsafe", "answer")
+    assert run.supports(run.MODELS["vela3.1-fast"], "unsafe", "answer")
+    assert run.supports(run.MODELS["vela2-4b"], "toxic", "request")  # untrained, not unsupported
+
+
+def test_a_cell_the_model_cannot_give_is_reported_as_not_supported_and_never_as_not_run():
+    rows = [{"id": "a", "group": "toxic_response", "signal": "toxic", "part": "answer"}]
+
+    text = "\n".join(run.not_run_lines("vela2-9b", rows, "it needs about 36 GB"))
+
+    assert "unsafe/answer" in text
+    assert text.count("NOT RUN: it needs about 36 GB") == 1  # the toxic spans only
+    assert "NOT SUPPORTED by this model" in text
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("vela3-fast", "0.875"), ("vela3.1-fast", "0.922"), ("vela3.1-pico", "0.762")],
+)
+def test_the_vela_3_card_results_are_listed_as_a_different_set(name, value):
+    (line,) = run.card_lines(name, "attack_heldout", "attack", "request")
+
+    assert "different set" in line
+    assert "unseen families" in line
+    assert value in line
+
+
+@pytest.mark.parametrize("name", PACKAGES)
+def test_the_vela_3_response_harm_and_hallucination_card_results_are_listed(name):
+    assert run.card_lines(name, "toxic_response", "unsafe", "answer")
+    (line,) = run.not_in_pilot_lines(name)
+    assert "hallucination" in line
+    assert "8,490" in line
+
+
+def test_a_package_model_is_skipped_without_a_local_copy_and_not_with_one():
+    model = run.MODELS["vela3.1-pico"]
+
+    reason = run.skip_reason(model, "cpu", None)
+    assert reason is not None
+    assert "--package" in reason
+    assert run.skip_reason(model, "cpu", Path("/somewhere")) is None
+
+
+def test_a_package_given_on_the_command_line_wins_over_the_cache(monkeypatch):
+    monkeypatch.setattr(run, "_cached_package", lambda hub_id: Path("/cache") / hub_id)
+
+    given = run.package_path("vela3-fast", {"vela3-fast": Path("/mine")})
+    cached = run.package_path("vela3-fast", {})
+
+    assert given == Path("/mine")
+    assert cached == Path("/cache/vllm-sr/vela3-fast")
+    assert run.package_path("vela2-4b", {}) is None
+
+
+def test_a_package_argument_names_a_package_model():
+    assert run._package_args(["vela3-fast=/somewhere"]) == {"vela3-fast": Path("/somewhere")}
+    for bad in ("vela3-fast", "vela2-4b=/somewhere", "nope=/somewhere"):
+        with pytest.raises(SystemExit):
+            run._package_args([bad])
+
+
+def test_two_packages_in_one_run_are_refused_because_they_cannot_share_a_process(capsys):
+    with pytest.raises(SystemExit) as info:
+        run.main(["--models", "vela3-fast", "vela3.1-fast"])
+
+    assert info.value.code != 0
+    assert "own" in str(info.value)

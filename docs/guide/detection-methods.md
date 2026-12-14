@@ -175,21 +175,24 @@ Every span says which `signal` it belongs to and which `part` its offsets index:
 
 `answer` is optional on both request types. Without one, only the request is checked; asking for hallucination then raises `ConfigurationError` (`answer_required`).
 
-**Options.** `VelaConfig` takes the five signal names (`hallucination`, `pii`, `toxic`, `attack`, `unsafe`) in `signals`, a threshold per signal (`threshold` stays the hallucination threshold; `pii_threshold`, `toxic_threshold`, `attack_threshold` and `unsafe_threshold`; `None` uses the model's calibrated value, and Vela 2.0 has none for the two scores, so setting one there raises `ConfigurationError`), and `pii_labels` and `toxic_labels` subsets (`None` asks the trained set). `parts` says which parts a signal scans: by default hallucination the answer, personal data the request and the answer, toxic words the answer on Vela 2.0, attack and unsafe the request. Only attack can scan sources (`parts={"attack": ["request", "source"]}`), where an indirect injection sits; asking another signal to scan sources raises `ConfigurationError`. `min_score` of `detect` filters spans only: a score in `Detection.scores` is always returned as it is.
+**Options.** `VelaConfig` takes the five signal names (`hallucination`, `pii`, `toxic`, `attack`, `unsafe`) in `signals`, a threshold per signal (`threshold` stays the hallucination threshold; `pii_threshold`, `toxic_threshold`, `attack_threshold` and `unsafe_threshold`; `None` uses the model's calibrated value, and Vela 2.0 has none for the two scores, so setting one there raises `ConfigurationError`), and `pii_labels` and `toxic_labels` subsets (`None` asks the trained set). `parts` says which parts a signal scans: by default hallucination the answer, personal data the request and the answer on Vela 2.0 and the request on Vela 3, toxic words the answer on Vela 2.0 and the request on Vela 3, attack and unsafe the request. Only attack can scan sources (`parts={"attack": ["request", "source"]}`), where an indirect injection sits; asking another signal to scan sources raises `ConfigurationError`. `min_score` of `detect` filters spans only: a score in `Detection.scores` is always returned as it is.
 
 **Support matrix.** Each cell is *trained* (the model was trained and documented for it), *untrained* (the model answers, but nobody trained or evaluated it for that part) or *unsupported*. An unsupported combination raises `ConfigurationError` (`unsupported_signal`) when the detector is built. An untrained one raises it too (`untrained_part`), unless you set `allow_untrained=True`; then every result carries a warning with the code `untrained_part` that names the signal and the part, and its scores are zero-shot.
 
-| Signal | Part | Granularity | 0.3B | 0.8B | 4B | 9B |
-|---|---|---|---|---|---|---|
-| hallucination | answer | span | trained | trained | trained | trained |
-| pii | request, answer | span | trained | trained | trained | trained |
-| toxic | answer | span | trained | trained | trained | trained |
-| toxic | request | span | untrained | untrained | untrained | untrained |
-| attack | request | request score | trained | trained | trained | trained |
-| attack | source | request score | untrained | untrained | untrained | untrained |
-| unsafe | request | request score | trained | trained | trained | trained |
+| Signal | Part | Granularity | 0.3B | 0.8B | 4B | 9B | Vela 3 fast | 3.1 fast | 3.1 pico |
+|---|---|---|---|---|---|---|---|---|---|
+| hallucination | answer | span | trained | trained | trained | trained | trained | trained | trained |
+| pii | request | span | trained | trained | trained | trained | trained | trained | trained |
+| pii | answer | span | trained | trained | trained | trained | untrained | untrained | untrained |
+| toxic | request | span | untrained | untrained | untrained | untrained | trained | trained | trained |
+| toxic | answer | span | trained | trained | trained | trained | untrained | untrained | untrained |
+| attack | request | span | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| attack | request | request score | trained | trained | trained | trained | trained | trained | trained |
+| attack | source | request score | untrained | untrained | untrained | untrained | untrained | untrained | untrained |
+| unsafe | request | request score | trained | trained | trained | trained | trained | trained | trained |
+| unsafe | answer | request score | unsupported | unsupported | unsupported | unsupported | trained | trained | trained |
 
-The four sizes share one dialect, so they share the matrix; a size that gains or loses training for a cell gets its own column entry. Unsafe over the answer is unsupported on every size.
+The four Vela 2.0 sizes share one dialect, and so do the three Vela 3 models, so each family shares its columns; a model that gains or loses training for a cell gets its own entry. Unsafe over the answer is unsupported on every Vela 2.0 size. Attack as spans is not trained on any of them, and `VelaConfig` has no option to ask it; the row is the matrix's statement that a dialect which does would reject it.
 
 On Vela 2.0 personal data is asked once per part, as `pii_request` and `pii_answer`, and the model applies its own length-dependent threshold for the 17 trained types unless you set `pii_threshold`. For safety signals the question or prompt is sent twice: once in the context the hallucination question was trained on and once as the request that personal data is asked over. Read request and answer spans as separate results.
 
@@ -207,6 +210,34 @@ print(result.scores)  # {"attack": 0.99, "unsafe": 0.49}: one probability per si
 ```
 
 Attack over sources is the indirect-injection check: a retrieved document or tool output that tells the model what to do. It is untrained on Vela 2.0, so it needs `allow_untrained=True`, and then `scores` carries `attack:source`, one score over all the non-blank chunks joined together, and every result carries the `untrained_part` warning. The key is absent when there is nothing to scan: a prompt request, no sources, or only blank ones. Vela reads a request in one sequence, so a part you ask about is not read in isolation: an injection in a source can raise the `attack` score of the request when both are asked in one call. Ask the request and the sources in separate detectors when the two scores must be independent. Hallucination reads the sources together with the question, so with hallucination asked as well the `attack:source` score covers the question too.
+
+### Vela 3 local packages
+
+Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico are [packages](https://huggingface.co/vllm-sr), not hub models: a folder with a Python runtime, its weights and its own wording files. Load one from a folder you already hold, into the same detector, and ask every signal:
+
+```python
+from lettucedetect.detectors import VelaConfig, VelaDetector
+
+config = VelaConfig(
+    signals=("hallucination", "pii", "toxic", "attack", "unsafe"),
+    parts={"unsafe": ("request", "answer")},
+)
+detector = VelaDetector.from_local_package("path/to/vela3.1-fast", family="vela3", config=config)
+```
+
+`family` names the dialect, and `"vela3"` is the only one so far. A Vela 3 package is not a hub model: `from_pretrained(dialect="vela3")` is refused. **The package's own Python code runs in your process**, so load a copy you have reviewed and keep it at a commit you know; nothing checks the files. `from_local_package` downloads nothing, and LettuceDetect reads no environment variable for it (the package's own runtime reads `VELA3_ENTITY_ROUTE`, which only changes the entity questions this detector never asks). It needs `transformers>=5.17` and the `vela` extra, and raises `ConfigurationError` (`missing_dependency`) otherwise.
+
+**Wording.** The question and the label descriptions come from the package's own `vela3_config.json` (`span.schemas`: 17 personal-data types, 47 toxic labels, and the hallucination question, which is asked unless `VelaConfig.instructions` or `criteria` set another) and `router_questions.json` (the attack, harmful-request and harmful-answer questions). The packages ship the same wording today, and a package whose files lack it is rejected (`model_load_failed`).
+
+**What is sent.** A state with the parts `user` (the question, or the prompt), `context` (the non-blank sources, joined by blank lines) and `answer`, and only those keys, and only the parts a signal reads. One `detect` is one `system_one` call. Hallucination reads the question and the sources with the answer. Attack and unsafe are the package's built-in router questions, asked by their wording with no criteria, and each score is the probability of the unsafe option (`jailbreak`, `unsafe`, `unsafe response`); the packages have no threshold for them, so `attack_threshold` and `unsafe_threshold` raise `ConfigurationError`. Unsafe over the answer is scored under `unsafe:answer`. A package reads every part of the state for every question, so a part you scan can move the score of another one.
+
+**Trained and untrained.** The packages train personal data and toxic words over the user part, and unsupported claims over the answer (`span.schemas`, `over`). The defaults follow that: personal data and toxic words scan the request. Over the answer they are untrained, so they need `allow_untrained=True` and then carry the `untrained_part` warning, as does attack over sources, which is the indirect-injection check: with the opt-in the sources go in as the `context` part and the score is `attack:source`. The Vela 3 card for fast does not report toxic spans (it lists them as not run), so read its toxic spans as unvalidated.
+
+**One package per process.** The package files import each other by bare module names that are the same in every package, so a second, different package would silently run on the first one's modules. It is refused with a `ConfigurationError` that points to `VelaDetector.from_server`: serve the second package (`vela3_server.py` in the package) and call it from there. Loading the same package again is allowed.
+
+**Pico.** Vela 3.1 pico answers a call's span and router questions in one forward pass by default, which reads the questions together. The detector looks once, when it is built, for a `one_pass` switch on the package's `system_one` and turns it off, so each question is asked alone. A detector from `from_server` cannot switch it, since the server does not pass it on.
+
+**Input size.** The packages cut nothing: an input over 32,768 tokens fails the question and raises `InvalidInputError` (`input_too_long`). A question the package cannot answer raises `ConfigurationError` (`unsupported_signal`), and any other failed question raises `UpstreamError` (`invalid_model_output`); a result is never returned with a signal missing. `usage` reports the tokens summed over the passes of the call, which exceed the input's size, so `input_truncated` is never set.
 
 ### When to choose Vela
 

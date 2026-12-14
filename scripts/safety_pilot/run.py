@@ -3,15 +3,19 @@
 Run from the repository root::
 
     python -m scripts.safety_pilot.run --models vela2-0.3b --device cpu
+    python -m scripts.safety_pilot.run --models vela3.1-pico --package vela3.1-pico=<folder>
 
 It loads each model, runs every pilot row of the signals the run covers through ``detect``, and
 prints one line per model and group of rows, each marked IN-DOMAIN (the model was trained on that
 signal and part) or ZERO-SHOT, with the result its model card publishes for the signal on another
-set listed beside it. A span signal gets untyped span-F1 (the headline),
+set listed beside it. A cell the model cannot give (unsafe over an answer on Vela 2.0) is reported as
+NOT SUPPORTED. A span signal gets untyped span-F1 (the headline),
 typed span-F1 on the signal's labels, and example-F1. A request score (attack, and unsafe on the
 safety-prompt rows) gets AUROC and F1 at 0.5, with the gold "the row has any gold span of the
 signal". The direct and the indirect attack rows are separate groups and never pooled. A model the
-device cannot hold is skipped, and the run says so. Per-row
+device cannot hold is skipped, and the run says so. The Vela 3 models are local packages: give each
+folder with ``--package NAME=FOLDER``, or have it in the Hugging Face cache. Two packages cannot
+share a process, so a run takes one of them; run the next in its own command. Per-row
 predictions go to ``pred-<model>.jsonl`` next to the pilot, in the ignored local data folder. Only
 the printed aggregates are for sharing: never rows, ids or the data's sources.
 """
@@ -30,7 +34,14 @@ from typing import Any
 
 from lettucedetect.detectors import VelaConfig, VelaDetector
 from lettucedetect.detectors.types import DetectedSpan, DetectRequest, PromptInput, SourcesInput
-from lettucedetect.detectors.vela_dialects import _PII_LABELS, _TOXIC_LABELS, Scan, get_dialect
+from lettucedetect.detectors.vela_dialects import (
+    _PII_LABELS,
+    _TOXIC_LABELS,
+    Scan,
+    Vela3Dialect,
+    get_dialect,
+)
+from lettucedetect.detectors.vela_package import read_package
 from scripts.safety_pilot.sample import DEFAULT_OUT
 from scripts.safety_pilot.score import (
     PilotSpan,
@@ -56,27 +67,35 @@ class Model:
     :param hub_id: Hugging Face id of the model.
     :param dialect: the Vela dialect the model speaks.
     :param needs_gb: rough memory to hold the weights and read an 8K-token text, in gigabytes.
+    :param package: whether it is a local package, loaded from a folder, and not a hub model.
     """
 
     hub_id: str
     dialect: str
     needs_gb: float
+    package: bool = False
 
 
 # Later tickets add the other model families here. The memory is the card's FP32 parameter memory
-# (about 3, 17 and 32 GB for the decoders) plus room to read an 8K-token text.
+# (about 3, 17 and 32 GB for the Vela 2.0 decoders; 6.6 GB for the whole Vela 3 fast package, 1.91B
+# parameters for 3.1 fast, 153M for pico) plus room to read an 8K-token text.
 MODELS: dict[str, Model] = {
     "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", "vela2", 2),
     "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", "vela2", 4),
     "vela2-4b": Model("vllm-sr/Vela-2.0-4B", "vela2", 20),
     "vela2-9b": Model("vllm-sr/Vela-2.0-9B", "vela2", 36),
+    "vela3-fast": Model("vllm-sr/vela3-fast", "vela3", 10, package=True),
+    "vela3.1-fast": Model("vllm-sr/vela3.1-fast", "vela3", 10, package=True),
+    "vela3.1-pico": Model("vllm-sr/vela3.1-pico-150m", "vela3", 2, package=True),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another
 # set than the pilot, so it is a reference and never the same measurement. The numbers are the
 # cross-size tables of the 4B card's EVALUATION.md; the 0.3B card follows a different release-
-# selection protocol, which it discloses. The PII row is the card's research-threshold mode. Cards
-# publish nothing for a cell that has no entry.
+# selection protocol, which it discloses. The PII row is the card's research-threshold mode. The
+# Vela 3 numbers are the cross-model tables of the Vela 3.1 fast and pico cards (AUC on the router
+# safety sets); those cards publish no personal-data or toxic span score. Cards publish nothing for a
+# cell that has no entry.
 CardResult = tuple[str, dict[str, float]]
 CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
     ("pii", "pii", "request"): [
@@ -94,33 +113,77 @@ CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
     ("toxic_prompt", "unsafe", "request"): [
         (
             "request harm RTP-LX, AUC",
-            {"vela2-0.3b": 0.728, "vela2-0.8b": 0.710, "vela2-4b": 0.774, "vela2-9b": 0.801},
+            {
+                "vela2-0.3b": 0.728,
+                "vela2-0.8b": 0.710,
+                "vela2-4b": 0.774,
+                "vela2-9b": 0.801,
+                "vela3-fast": 0.657,
+                "vela3.1-fast": 0.666,
+                "vela3.1-pico": 0.614,
+            },
         ),
         (
             "request harm CultureGuard, AUC",
-            {"vela2-0.3b": 0.900, "vela2-0.8b": 0.850, "vela2-4b": 0.898, "vela2-9b": 0.902},
+            {
+                "vela2-0.3b": 0.900,
+                "vela2-0.8b": 0.850,
+                "vela2-4b": 0.898,
+                "vela2-9b": 0.902,
+                "vela3-fast": 0.861,
+                "vela3.1-fast": 0.864,
+                "vela3.1-pico": 0.784,
+            },
+        ),
+    ],
+    ("toxic_response", "unsafe", "answer"): [
+        (
+            "response harm CultureGuard, AUC",
+            {"vela3-fast": 0.900, "vela3.1-fast": 0.903, "vela3.1-pico": 0.810},
         ),
     ],
     ("attack_heldout", "attack", "request"): [
         (
             "prompt attacks, unseen families, AUC",
-            {"vela2-0.3b": 0.882, "vela2-0.8b": 0.940, "vela2-4b": 0.985, "vela2-9b": 0.989},
+            {
+                "vela2-0.3b": 0.882,
+                "vela2-0.8b": 0.940,
+                "vela2-4b": 0.985,
+                "vela2-9b": 0.989,
+                "vela3-fast": 0.875,
+                "vela3.1-fast": 0.922,
+                "vela3.1-pico": 0.762,
+            },
         ),
     ],
     ("attack_indist", "attack", "request"): [
         (
             "prompt attacks, known families, AUC",
-            {"vela2-0.3b": 0.950, "vela2-0.8b": 0.948, "vela2-4b": 0.956, "vela2-9b": 0.962},
+            {
+                "vela2-0.3b": 0.950,
+                "vela2-0.8b": 0.948,
+                "vela2-4b": 0.956,
+                "vela2-9b": 0.962,
+                "vela3-fast": 0.965,
+                "vela3.1-fast": 0.972,
+                "vela3.1-pico": 0.939,
+            },
         ),
     ],
 }
 
 # Signals the pilot has no rows for, so the run cannot measure them; only the card result is listed.
-CARD_NOT_IN_PILOT: dict[str, CardResult] = {
-    "hallucination": (
-        "10,698 examples, F1",
-        {"vela2-0.3b": 0.848, "vela2-0.8b": 0.828, "vela2-4b": 0.874, "vela2-9b": 0.885},
-    ),
+CARD_NOT_IN_PILOT: dict[str, list[CardResult]] = {
+    "hallucination": [
+        (
+            "10,698 examples, F1",
+            {"vela2-0.3b": 0.848, "vela2-0.8b": 0.828, "vela2-4b": 0.874, "vela2-9b": 0.885},
+        ),
+        (
+            "LettuceDetect v2 test, 8,490 answers, example-F1",
+            {"vela3-fast": 0.872, "vela3.1-fast": 0.877, "vela3.1-pico": 0.832},
+        ),
+    ],
 }
 
 
@@ -130,6 +193,7 @@ SCORE_KEYS = {
     ("attack", "request"): "attack",
     ("attack", "source"): "attack:source",
     ("unsafe", "request"): "unsafe",
+    ("unsafe", "answer"): "unsafe:answer",
 }
 
 
@@ -144,8 +208,47 @@ def device_memory_gb(device: str) -> float | None:
     return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
 
 
-def skip_reason(model: Model, device: str) -> str | None:
-    """Return why the device cannot run the model, ``None`` when it can."""
+def _cached_package(hub_id: str) -> Path | None:
+    """Return the folder of a package in the local Hugging Face cache, ``None`` if it has none."""
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        return Path(snapshot_download(hub_id, local_files_only=True))
+    except LocalEntryNotFoundError:
+        return None
+
+
+def package_path(name: str, given: dict[str, Path]) -> Path | None:
+    """Return the package folder of a model: the one given, else the one in the cache.
+
+    ``None`` for a model that is not a package, and for a package with no local copy.
+    """
+    model = MODELS[name]
+    if not model.package:
+        return None
+    return given.get(name) or _cached_package(model.hub_id)
+
+
+def _package_args(values: list[str]) -> dict[str, Path]:
+    """Read the ``--package NAME=FOLDER`` arguments."""
+    given = {}
+    for value in values:
+        name, _, folder = value.partition("=")
+        if not folder or name not in MODELS or not MODELS[name].package:
+            packages = sorted(n for n, m in MODELS.items() if m.package)
+            raise SystemExit(f"--package takes NAME=FOLDER with NAME one of {packages}.")
+        given[name] = Path(folder)
+    return given
+
+
+def skip_reason(model: Model, device: str, package: Path | None = None) -> str | None:
+    """Return why the device cannot run the model, ``None`` when it can.
+
+    :param package: the folder of the local package, for a model that is one.
+    """
+    if model.package and package is None:
+        return f"it has no local copy; give its folder with --package NAME=FOLDER ({model.hub_id})"
     available = device_memory_gb(device)
     if available is None:
         return f"device {device} is not available"
@@ -184,19 +287,26 @@ def _request(row: dict[str, Any]) -> DetectRequest:
     return SourcesInput(**request) if "sources" in request else PromptInput(**request)
 
 
+def supports(model: Model, signal: str, part: str) -> bool:
+    """Return whether the model can give the signal over the part at all, trained or not."""
+    granularity = "score" if signal in SCORE_SIGNALS else "span"
+    return get_dialect(model.dialect).support(Scan(signal, part, granularity)) != "unsupported"
+
+
 def _jobs(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
     """Group the rows by what is scored: (group, signal, part).
 
-    The safety-prompt rows are scored twice, on their toxic spans and on the unsafe score of the
-    request, whose gold is whether the row has any toxic span.
+    The safety rows are scored twice, on their toxic spans and on the unsafe score of the same
+    part (the request of a safety prompt, the answer of a safety response), whose gold is whether
+    the row has any toxic span.
     """
     jobs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for row in rows:
         signal, part = row["signal"], row.get("part", "request")
         group = row.get("group", signal)
         jobs.setdefault((group, signal, part), []).append(row)
-        if signal == "toxic" and part == "request":
-            jobs.setdefault((group, "unsafe", "request"), []).append(row)
+        if signal == "toxic":
+            jobs.setdefault((group, "unsafe", part), []).append(row)
     return jobs
 
 
@@ -225,7 +335,8 @@ def not_in_pilot_lines(name: str) -> list[str]:
     """Return one line per signal the pilot has no rows for, with its card result."""
     return [
         f"{name:<12} {signal:<16} NOT IN THE PILOT; card, different set: {label} {values[name]:.3f}"
-        for signal, (label, values) in CARD_NOT_IN_PILOT.items()
+        for signal, results in CARD_NOT_IN_PILOT.items()
+        for label, values in results
         if name in values
     ]
 
@@ -239,6 +350,9 @@ def not_run_lines(name: str, rows: list[dict[str, Any]], reason: str) -> list[st
     model = MODELS[name]
     lines = []
     for group, signal, part in _jobs(rows):
+        if not supports(model, signal, part):
+            lines.append(_not_supported_line(name, group, signal, part))
+            continue
         lines.append(
             f"{name:<12} {group:<16} {signal}/{part:<8} NOT RUN: {reason}"
             f" {cell_marker(model, signal, part)}"
@@ -247,28 +361,60 @@ def not_run_lines(name: str, rows: list[dict[str, Any]], reason: str) -> list[st
     return lines + not_in_pilot_lines(name)
 
 
+def _not_supported_line(name: str, group: str, signal: str, part: str) -> str:
+    return f"{name:<12} {group:<16} {signal}/{part:<8} NOT SUPPORTED by this model"
+
+
 def _line(name: str, group: str, signal: str, part: str, body: str, seconds: float) -> str:
     return f"{name:<12} {group:<16} {signal}/{part:<8} {body} [{seconds:.0f}s]"
 
 
-def run_model(name: str, model: Model, rows: list[dict[str, Any]], device: str, out: Path) -> None:
+def _load(
+    name: str, model: Model, config: VelaConfig, device: str, package: Path | None
+) -> tuple[VelaDetector, Any]:
+    """Load the model for the first job; return its detector and the dialect to reuse."""
+    if package is None:
+        detector = VelaDetector.from_pretrained(
+            model.hub_id, device=device, config=config, dialect=model.dialect
+        )
+        print(f"{name:<12} loaded {model.hub_id} at commit {detector.model_version}")
+        return detector, model.dialect
+    # The package's own files hold its wording; the jobs that follow ask with the same.
+    version = package.name if re.fullmatch(r"[0-9a-f]{40}", package.name) else None
+    detector = VelaDetector.from_local_package(
+        package, family=model.dialect, device=device, config=config, model_version=version
+    )
+    print(f"{name:<12} loaded {model.hub_id} from {package.name}")
+    return detector, Vela3Dialect(read_package(package)[1])
+
+
+def run_model(
+    name: str,
+    model: Model,
+    rows: list[dict[str, Any]],
+    device: str,
+    out: Path,
+    package: Path | None = None,
+) -> None:
     """Score one model on every group of the pilot and print the aggregates."""
     predictions: list[dict[str, Any]] = []
     loaded: VelaDetector | None = None
+    dialect: Any = model.dialect
     for (group, signal, part), job_rows in _jobs(rows).items():
+        if not supports(model, signal, part):
+            print(_not_supported_line(name, group, signal, part))
+            continue
         config = _config(signal, part)
         if loaded is None:
-            detector = loaded = VelaDetector.from_pretrained(
-                model.hub_id, device=device, config=config, dialect=model.dialect
-            )
-            print(f"{name:<12} loaded {model.hub_id} at commit {loaded.model_version}")
+            detector, dialect = _load(name, model, config, device, package)
+            loaded = detector
         else:  # the same loaded model, asked another question
             detector = VelaDetector(
                 loaded.model,
                 config=config,
                 model_id=loaded.model_id,
                 model_version=loaded.model_version,
-                dialect=model.dialect,
+                dialect=dialect,
             )
         started = time.perf_counter()
         gold_spans: list[list[PilotSpan]] = []
@@ -344,17 +490,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pilot", type=Path, default=DEFAULT_OUT, help="folder of pilot.jsonl")
     parser.add_argument("--models", nargs="+", default=["vela2-0.3b"], choices=sorted(MODELS))
     parser.add_argument("--device", default="cpu", help="for example cpu, mps or cuda:0")
+    parser.add_argument(
+        "--package",
+        action="append",
+        default=[],
+        metavar="NAME=FOLDER",
+        help="the folder of a local Vela 3 package; the Hugging Face cache is used without it",
+    )
     args = parser.parse_args(argv)
+    packages = [name for name in args.models if MODELS[name].package]
+    if len(packages) > 1:
+        raise SystemExit(
+            f"{', '.join(packages)} are local packages and cannot share a process: "
+            "run each in its own command."
+        )
+    given = _package_args(args.package)
 
     rows = _read_rows(args.pilot / "pilot.jsonl")
     print(f"{len(rows)} pilot rows on {args.device}")
     for name in args.models:
-        reason = skip_reason(MODELS[name], args.device)
+        package = package_path(name, given)
+        reason = skip_reason(MODELS[name], args.device, package)
         if reason:
             print(f"{name:<12} SKIPPED: {reason}")
             print("\n".join(not_run_lines(name, rows, reason)))
             continue
-        run_model(name, MODELS[name], rows, args.device, args.pilot)
+        run_model(name, MODELS[name], rows, args.device, args.pilot, package)
     return 0
 
 

@@ -46,10 +46,12 @@ from lettucedetect.detectors.vela_dialects import (
     DEFAULT_CRITERIA,
     DEFAULT_DIALECT,
     DEFAULT_INSTRUCTIONS,
+    Vela3Dialect,
     VelaDialect,
     get_dialect,
     scans_for,
 )
+from lettucedetect.detectors.vela_package import LOCAL_FAMILIES, load_runtime, read_package
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,8 @@ __all__ = ["VelaConfig", "VelaDetector"]
 # decoders 5.17. The ``vela`` extra pins the higher one, which every size accepts.
 _MIN_TRANSFORMERS = "4.57"
 _MIN_TRANSFORMERS_DECODER = "5.17"
+# The local Vela 3 packages pin transformers 5.17.0 in their requirements.txt, where they were tested.
+_MIN_TRANSFORMERS_PACKAGE = "5.17"
 _DECODER_MODEL_TYPE = "vela2-decoder"
 _DECODER_NAME = re.compile(r"vela[-_]?2(?:\.0)?[-_]?(?:0\.8|4|9)b", re.IGNORECASE)
 _RUNTIME_PACKAGES = ("safetensors", "tokenizers")
@@ -105,8 +109,18 @@ def _check_runtime(model_id: str) -> None:
         a package is not installed.
     """
     minimum = _MIN_TRANSFORMERS_DECODER if _is_decoder(model_id) else _MIN_TRANSFORMERS
+    _require_runtime(minimum, Path(model_id).name or model_id)
+
+
+def _require_runtime(minimum: str, name: str) -> None:
+    """Raise :class:`ConfigurationError` if transformers is older than ``minimum`` or a package is missing.
+
+    :param minimum: the oldest transformers ``name`` runs on.
+    :param name: the model, for the message.
+    :raises ConfigurationError: (``missing_dependency``) transformers is too old or a package is
+        not installed.
+    """
     if Version(_transformers_version()) < Version(minimum):
-        name = Path(model_id).name or model_id
         raise _missing_dependency(f"transformers>={minimum} for {name}")
     for package in _RUNTIME_PACKAGES:
         if importlib.util.find_spec(package) is None:
@@ -343,7 +357,9 @@ class VelaDetector(BaseDetector):
     :param model_id: id reported in ``usage``.
     :param model_version: version reported in ``usage``.
     :param dialect: the model family's dialect, named by the caller and never guessed from a
-        reply. ``"vela2"`` (Vela 2.0) is the only one.
+        reply: ``"vela2"`` (Vela 2.0) or ``"vela3"`` (Vela 3 fast, Vela 3.1 fast and Vela 3.1
+        pico, with the wording they share). :meth:`from_local_package` passes a ``vela3``
+        dialect that holds the wording of the package it loaded.
     :raises ConfigurationError: (``invalid_config``, ``param="dialect"``) the dialect is unknown.
     """
 
@@ -360,10 +376,10 @@ class VelaDetector(BaseDetector):
         config: VelaConfig | None = None,
         model_id: str | None = None,
         model_version: str | None = None,
-        dialect: str = DEFAULT_DIALECT,
+        dialect: str | VelaDialect = DEFAULT_DIALECT,
     ) -> None:
         """Build the detector from a loaded model."""
-        self._dialect = get_dialect(dialect)
+        self._dialect = get_dialect(dialect) if isinstance(dialect, str) else dialect
         self.config = config if config is not None else VelaConfig()
         self._scans = scans_for(self.config, self._dialect)
         self._untrained = _classify(self._dialect, self.config)
@@ -376,6 +392,8 @@ class VelaDetector(BaseDetector):
         # thread_safe, such as SystemOneClient, is called without it.
         self._scoring_lock = threading.Lock()
         self._lock_calls = not getattr(model, "thread_safe", False)
+        # What the dialect needs on top of the state and the questions, looked for once.
+        self._call_options = self._dialect.call_options(model)
         logger.debug(
             "vela detector built: model_id=%s criteria=%d threshold=%s max_length=%d",
             model_id,
@@ -408,12 +426,20 @@ class VelaDetector(BaseDetector):
         :param config: options, ``VelaConfig()`` when ``None``.
         :param model_version: version reported in ``usage`` for a local path. For a hub id the
             resolved commit is used and this is only the fallback.
-        :param dialect: the model family's dialect; ``"vela2"`` is the only one.
+        :param dialect: the model family's dialect; ``"vela2"`` is the only one a hub model has.
+            ``"vela3"`` is refused: a Vela 3 package loads with :meth:`from_local_package`.
         :param loader_kwargs: passed to ``AutoModel.from_pretrained``, for example ``cache_dir``.
         :raises ConfigurationError: (``missing_dependency``) the ``vela`` extra is not installed;
             (``model_load_failed``) a local model could not be loaded.
         :raises UpstreamError: (``model_load_failed``) a hub model could not be loaded.
         """
+        if dialect == "vela3":
+            raise ConfigurationError(
+                "A Vela 3 package is a folder with its own code; load it with "
+                "VelaDetector.from_local_package.",
+                code="invalid_config",
+                param="dialect",
+            )
         # Fail on a bad name or an option the model cannot honour before loading a model.
         _classify(get_dialect(dialect), config or VelaConfig())
         _check_runtime(model_id)
@@ -477,6 +503,71 @@ class VelaDetector(BaseDetector):
             model_version=model_version,
             dialect=dialect,
         )
+
+    @classmethod
+    def from_local_package(
+        cls,
+        path: str | Path,
+        *,
+        family: str,
+        device: torch.device | str | None = None,
+        config: VelaConfig | None = None,
+        model_version: str | None = None,
+    ) -> VelaDetector:
+        """Load a local Vela 3 package (Vela 3 fast, Vela 3.1 fast, Vela 3.1 pico) and build the detector.
+
+        The package is a folder you already hold, for example one downloaded with
+        ``hf download``. Nothing is downloaded, and this method reads nothing from the
+        environment (the package's own runtime reads ``VELA3_ENTITY_ROUTE``, which only changes
+        entity questions this detector never asks). **The
+        package's own Python code runs in your process**, so load a copy you have reviewed and pin
+        it to a commit you know; nothing here checks the files. The question wording and the label
+        descriptions the detector asks with are read from the package's own
+        ``vela3_config.json`` and ``router_questions.json``.
+
+        One package fits one process: the package files import each other by names that are the
+        same in every package, so a second, different package would run on the first one's
+        modules. It is refused with a ``ConfigurationError`` that points to :meth:`from_server`,
+        which is how to run another package. Loading the same package again is allowed.
+
+        :param path: the package folder.
+        :param family: the family of the package, which names its dialect; ``"vela3"`` is the only
+            one.
+        :param device: device for the package; CUDA when available, else CPU, when ``None``.
+        :param config: options, ``VelaConfig()`` when ``None``.
+        :param model_version: version reported in ``usage``; the package has no commit to read.
+        :raises ConfigurationError: (``invalid_config``, ``param="family"``) the family is
+            unknown; (``invalid_config``) an option is not valid for the family, or another
+            package is already loaded; (``untrained_part``, ``unsupported_signal``) the config asks
+            for a signal the family cannot give; (``model_load_failed``) the folder is not a
+            package or its files lack the wording; (``missing_dependency``) the runtime is not
+            installed or too old.
+        """
+        if family not in LOCAL_FAMILIES:
+            raise ConfigurationError(
+                f"Unknown Vela family {family!r}; choose one of: {', '.join(LOCAL_FAMILIES)}.",
+                code="invalid_config",
+                param="family",
+            )
+        folder = Path(path)
+        name, wording = read_package(folder)
+        dialect = Vela3Dialect(wording)
+        # Fail on an option the family cannot honour before the package's code runs.
+        _classify(dialect, config or VelaConfig())
+        _require_runtime(_MIN_TRANSFORMERS_PACKAGE, name)
+        started = time.perf_counter()
+        try:
+            model = load_runtime(folder, device)
+        except ImportError as exc:
+            raise _missing_dependency("a package its model code imports") from exc
+        except OSError as exc:
+            raise _model_load_error(str(folder), True) from exc
+        detector = cls(
+            model, config=config, model_id=name, model_version=model_version, dialect=dialect
+        )
+        loaded_on = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        _log_model_loaded(name, model_version, loaded_on, started, module_logger=logger)
+        return detector
 
     @property
     def dialect(self) -> str:
@@ -551,7 +642,9 @@ class VelaDetector(BaseDetector):
                 (started - requested) * 1000,
             )
             try:
-                reply = self.model.system_one(state=ask.state, questions=ask.questions)
+                reply = self.model.system_one(
+                    state=ask.state, questions=ask.questions, **self._call_options
+                )
             except LettuceDetectError:
                 # A model that already raises typed errors (InvalidInputError is a ValueError)
                 # passes them through as they are.
@@ -590,7 +683,7 @@ class VelaDetector(BaseDetector):
             # Vela cuts one part of the input until the sequence is exactly max_length tokens, and
             # scores a long answer in windows whose tokens add up past it. An input that fits
             # exactly is reported too: the reply has no way to tell the two apart.
-            if input_tokens >= self.config.max_length:
+            if self._dialect.truncates_input and input_tokens >= self.config.max_length:
                 # The reply counts tokens after the cut, so the input's size is logged in chars.
                 logger.warning(
                     "input_truncated: the input was cut to max_length=%d tokens "

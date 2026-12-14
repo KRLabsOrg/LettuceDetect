@@ -272,8 +272,7 @@ def test_unsafe_over_the_answer_is_rejected_at_construction():
     with pytest.raises(ConfigurationError) as info:
         _detector(signals=("unsafe",), parts={"unsafe": ("answer",)})
 
-    assert info.value.code == "invalid_config"
-    assert info.value.param == "parts"
+    assert info.value.code == "unsupported_signal"
     assert "unsafe" in str(info.value) and "answer" in str(info.value)
 
 

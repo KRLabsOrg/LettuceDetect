@@ -7,11 +7,18 @@ dialect when the detector is built; it is never guessed from a reply.
 
 from __future__ import annotations
 
+import inspect
 import numbers
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
-from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError, UpstreamError
+from lettucedetect.detectors.errors import (
+    ConfigurationError,
+    InvalidInputError,
+    LettuceDetectError,
+    UpstreamError,
+)
 from lettucedetect.detectors.types import (
     DetectedSpan,
     DetectRequest,
@@ -27,12 +34,17 @@ __all__ = [
     "ALLOWED_PARTS",
     "DEFAULT_DIALECT",
     "DEFAULT_PARTS",
+    "DEFAULT_VELA3_WORDING",
     "SIGNALS",
+    "VELA3_POSITIVE_OPTIONS",
     "Ask",
     "Granularity",
     "Parsed",
     "Scan",
+    "SpanSchema",
     "Support",
+    "Vela3Dialect",
+    "Vela3Wording",
     "VelaDialect",
     "get_dialect",
     "scans_for",
@@ -157,13 +169,14 @@ _SCORE_QUESTIONS = {"attack": _ATTACK_QUESTION, "unsafe": _UNSAFE_QUESTION}
 SIGNALS: tuple[Signal, ...] = ("hallucination", "pii", "toxic", "attack", "unsafe")
 
 # The parts each signal can be asked over, and the ones it is asked over unless the config says
-# otherwise. Only the attack signal scans sources; hallucination needs the answer.
+# otherwise. Only the attack signal scans sources; hallucination needs the answer. A part listed
+# here is one some model family can scan; the family's support matrix says which it can.
 ALLOWED_PARTS: dict[Signal, tuple[Part, ...]] = {
     "hallucination": ("answer",),
     "pii": ("request", "answer"),
     "toxic": ("request", "answer"),
     "attack": ("request", "source"),
-    "unsafe": ("request",),
+    "unsafe": ("request", "answer"),
 }
 DEFAULT_PARTS: dict[Signal, tuple[Part, ...]] = {
     "hallucination": ("answer",),
@@ -235,6 +248,17 @@ class Parsed:
 _REQUEST_PREFIX = "User request: "
 
 
+def _reply_input_tokens(reply: dict[str, Any]) -> int | None:
+    """Return ``usage.input_tokens`` of a SystemOne reply, ``None`` when it has none."""
+    usage = reply.get("usage")
+    value = usage.get("input_tokens") if isinstance(usage, dict) else None
+    if value is None:
+        return None
+    if not _is_int(value) or value < 0:
+        raise _invalid_output("usage.input_tokens is not a non-negative integer")
+    return int(value)
+
+
 def _invalid_output(message: str) -> UpstreamError:
     """Build the error for a reply that does not have the SystemOne span shape."""
     return UpstreamError(
@@ -260,6 +284,15 @@ class VelaDialect(Protocol):
     name: str
     default_parts: dict[Signal, tuple[Part, ...]]
     """The parts each signal scans unless the config says otherwise."""
+    truncates_input: bool
+    """Whether the model cuts an input that does not fit, so a full token count may mean a cut."""
+
+    def call_options(self, model: object) -> dict[str, Any]:
+        """Return the extra keyword arguments to call the model's ``system_one`` with.
+
+        Looked at once, when the detector is built; ``{}`` for a model that needs none.
+        """
+        ...
 
     def support(self, scan: Scan) -> Support:
         """Return how the model family stands on a scan: its cell of the support matrix."""
@@ -312,7 +345,110 @@ def _request_text(request: DetectRequest) -> str:
     return text if text.strip() else ""
 
 
-class Vela2Dialect:
+class _SupportMatrix:
+    """The support matrix of a model family: four sets of (signal, part) cells."""
+
+    _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]]
+    """Trained span cells."""
+    _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]]
+    """Span cells the model answers but was not trained for."""
+    _SCORES: ClassVar[frozenset[tuple[Signal, Part]]]
+    """Trained request-score cells."""
+    _UNTRAINED_SCORES: ClassVar[frozenset[tuple[Signal, Part]]]
+    """Request-score cells the model answers but was not trained for."""
+
+    def support(self, scan: Scan) -> Support:
+        """Return the support matrix cell: trained, untrained or unsupported."""
+        trained, untrained = (
+            (self._SUPPORTED, self._UNTRAINED)
+            if scan.granularity == "span"
+            else (self._SCORES, self._UNTRAINED_SCORES)
+        )
+        if (scan.signal, scan.part) in trained:
+            return "trained"
+        if (scan.signal, scan.part) in untrained:
+            return "untrained"
+        return "unsupported"
+
+
+def _check_labels_and_thresholds(
+    config: VelaConfig,
+    family: str,
+    pii_labels: Mapping[str, str],
+    toxic_labels: Mapping[str, str],
+) -> None:
+    """Reject a label the family was not trained on and a threshold for a request score.
+
+    :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is not
+        trained, or an attack or unsafe threshold is set, which no Vela family has.
+    """
+    for option, trained, noun in (
+        ("pii_labels", pii_labels, "personal-data type"),
+        ("toxic_labels", toxic_labels, "toxic label"),
+    ):
+        unknown = [label for label in getattr(config, option) or () if label not in trained]
+        if unknown:
+            raise ConfigurationError(
+                f"{family} was not trained on the {noun} {unknown[0]!r}; "
+                f"choose from: {', '.join(trained)}.",
+                code="invalid_config",
+                param=option,
+            )
+    for signal in _SCORE_QUESTIONS:
+        if getattr(config, f"{signal}_threshold") is not None:
+            raise ConfigurationError(
+                f"{family} has no threshold for the {signal} score; it returns the "
+                f"probability, so compare it with your own cut-off. Leave {signal}_threshold "
+                "unset.",
+                code="invalid_config",
+                param=f"{signal}_threshold",
+            )
+
+
+def _parse_span_items(
+    items: list[Any],
+    text: str,
+    scan: Scan,
+    criteria: Mapping[str, str],
+    labelled: bool,
+    tag: bool,
+    score_keys: tuple[str, ...],
+) -> list[DetectedSpan]:
+    """Map the span items of one question; ``text`` is the part they index.
+
+    A span's score is the first of ``score_keys`` it has. Other keys of an item are ignored.
+    """
+    spans = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise _invalid_output(f"spans[{index}] is not an object")
+        start, end = item.get("start"), item.get("end")
+        probability = next((item[key] for key in score_keys if key in item), None)
+        if not (_is_int(start) and _is_int(end) and 0 <= start < end <= len(text)):
+            raise _invalid_output(f"spans[{index}] has offsets outside the {scan.part}")
+        if not (_is_number(probability) and 0.0 <= probability <= 1.0):
+            raise _invalid_output(f"spans[{index}] has a probability outside [0, 1]")
+        category = None
+        if labelled:
+            category = item.get("label")
+            if not isinstance(category, str) or category not in criteria:
+                raise _invalid_output(f"spans[{index}] has a label that is not a criterion")
+        start, end = int(start), int(end)
+        spans.append(
+            DetectedSpan(
+                start=start,
+                end=end,
+                text=text[start:end],
+                score=float(probability),
+                category=category,
+                signal=scan.signal if tag else None,
+                part=scan.part,
+            )
+        )
+    return spans
+
+
+class Vela2Dialect(_SupportMatrix):
     r"""Vela 2.0: state keys ``request``, ``source`` and ``answer``, span questions ``over`` them.
 
     Hallucination is one ``halu`` question over the answer. For ``SourcesInput`` its ``source`` is
@@ -335,12 +471,13 @@ class Vela2Dialect:
     """
 
     name = "vela2"
+    truncates_input = True
     default_parts: ClassVar[dict[Signal, tuple[Part, ...]]] = {
         **DEFAULT_PARTS,
         "toxic": ("answer",),
     }
 
-    _SUPPORTED: frozenset[tuple[Signal, Part]] = frozenset(
+    _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
         {
             ("hallucination", "answer"),
             ("pii", "request"),
@@ -350,26 +487,17 @@ class Vela2Dialect:
     )
     # The model answers a toxic question over the request, but nothing documents it as trained
     # for that part: the cards only document harm in an answer.
-    _UNTRAINED: frozenset[tuple[Signal, Part]] = frozenset({("toxic", "request")})
+    _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset({("toxic", "request")})
     # The request scores were trained and evaluated on requests. Nothing documents a score over
     # retrieved text, so attack over sources is untrained.
-    _SCORES: frozenset[tuple[Signal, Part]] = frozenset(
+    _SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
         {("attack", "request"), ("unsafe", "request")}
     )
-    _UNTRAINED_SCORES: frozenset[tuple[Signal, Part]] = frozenset({("attack", "source")})
+    _UNTRAINED_SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset({("attack", "source")})
 
-    def support(self, scan: Scan) -> Support:
-        """Return the support matrix cell: trained, untrained or unsupported."""
-        trained, untrained = (
-            (self._SUPPORTED, self._UNTRAINED)
-            if scan.granularity == "span"
-            else (self._SCORES, self._UNTRAINED_SCORES)
-        )
-        if (scan.signal, scan.part) in trained:
-            return "trained"
-        if (scan.signal, scan.part) in untrained:
-            return "untrained"
-        return "unsupported"
+    def call_options(self, model: object) -> dict[str, Any]:
+        """Return no options: a Vela 2.0 model is called with the state and the questions."""
+        return {}
 
     def check_config(self, config: VelaConfig) -> None:
         """Reject an untrained label, a threshold for a request score, and a toxic one short of two.
@@ -378,27 +506,7 @@ class Vela2Dialect:
             not trained, an attack or unsafe threshold is set, or toxic scans the request and the
             answer and sets no ``toxic_threshold``.
         """
-        for option, trained, noun in (
-            ("pii_labels", _PII_LABELS, "personal-data type"),
-            ("toxic_labels", _TOXIC_LABELS, "toxic label"),
-        ):
-            unknown = [label for label in getattr(config, option) or () if label not in trained]
-            if unknown:
-                raise ConfigurationError(
-                    f"Vela 2.0 was not trained on the {noun} {unknown[0]!r}; "
-                    f"choose from: {', '.join(trained)}.",
-                    code="invalid_config",
-                    param=option,
-                )
-        for signal in _SCORE_QUESTIONS:
-            if getattr(config, f"{signal}_threshold") is not None:
-                raise ConfigurationError(
-                    f"Vela 2.0 has no threshold for the {signal} score; it returns the "
-                    f"probability, so compare it with your own cut-off. Leave {signal}_threshold "
-                    "unset.",
-                    code="invalid_config",
-                    param=f"{signal}_threshold",
-                )
+        _check_labels_and_thresholds(config, "Vela 2.0", _PII_LABELS, _TOXIC_LABELS)
         toxic_parts = [s for s in scans_for(config, self) if s.signal == "toxic"]
         if len(toxic_parts) > 1 and config.toxic_threshold is None:
             raise ConfigurationError(
@@ -529,7 +637,11 @@ class Vela2Dialect:
                 raise _invalid_output(f"it has no span list for the {scan.signal} question")
             criteria = ask.questions[qid]["criteria"]
             labelled = scan.signal != "hallucination" or len(criteria) > 1
-            spans.extend(self._parse_spans(items, texts[scan.part], scan, criteria, labelled, tag))
+            spans.extend(
+                _parse_span_items(
+                    items, texts[scan.part], scan, criteria, labelled, tag, ("probability",)
+                )
+            )
         return Parsed(spans=spans, scores=scores)
 
     @staticmethod
@@ -542,56 +654,303 @@ class Vela2Dialect:
             raise _invalid_output(f"it has no probability in [0, 1] for the {scan.signal} question")
         return float(value)
 
-    @staticmethod
-    def _parse_spans(
-        items: list[Any],
-        text: str,
-        scan: Scan,
-        criteria: dict[str, str],
-        labelled: bool,
-        tag: bool,
-    ) -> list[DetectedSpan]:
-        """Map the span items of one question; ``text`` is the part they index."""
-        spans = []
-        for index, item in enumerate(items):
-            if not isinstance(item, dict):
-                raise _invalid_output(f"spans[{index}] is not an object")
-            start, end, probability = item.get("start"), item.get("end"), item.get("probability")
-            if not (_is_int(start) and _is_int(end) and 0 <= start < end <= len(text)):
-                raise _invalid_output(f"spans[{index}] has offsets outside the {scan.part}")
-            if not (_is_number(probability) and 0.0 <= probability <= 1.0):
-                raise _invalid_output(f"spans[{index}] has a probability outside [0, 1]")
-            category = None
-            if labelled:
-                category = item.get("label")
-                if not isinstance(category, str) or category not in criteria:
-                    raise _invalid_output(f"spans[{index}] has a label that is not a criterion")
-            start, end = int(start), int(end)
-            spans.append(
-                DetectedSpan(
-                    start=start,
-                    end=end,
-                    text=text[start:end],
-                    score=float(probability),
-                    category=category,
-                    signal=scan.signal if tag else None,
-                    part=scan.part,
-                )
-            )
-        return spans
-
     def input_tokens(self, reply: dict[str, Any]) -> int | None:
         """Return ``usage.input_tokens`` of the reply."""
-        usage = reply.get("usage")
-        value = usage.get("input_tokens") if isinstance(usage, dict) else None
-        if value is None:
+        return _reply_input_tokens(reply)
+
+
+@dataclass(frozen=True)
+class SpanSchema:
+    """A span question of a Vela 3 package: its wording and the labels it was trained with.
+
+    :param question: the instructions of the question.
+    :param labels: each trained label with its description.
+    """
+
+    question: str
+    labels: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class Vela3Wording:
+    """The wording a Vela 3 package was trained with, which its own files hold.
+
+    :param pii: the personal-data question and its 17 labels (``span.schemas.pii`` of
+        ``vela3_config.json``).
+    :param toxic: the toxic question and its 47 labels (``span.schemas.toxic``).
+    :param halu: the hallucination question and its label (``span.schemas.halu``); asked unless the
+        config sets its own ``instructions`` or ``criteria``.
+    :param attack: the text of the router question for a prompt attack
+        (``router_questions.json``, id ``attack``).
+    :param unsafe_request: the text of the router question for a harmful request (id ``p_harm``).
+    :param unsafe_answer: the text of the router question for a harmful answer (id ``r_harm``).
+    """
+
+    pii: SpanSchema
+    toxic: SpanSchema
+    halu: SpanSchema
+    attack: str
+    unsafe_request: str
+    unsafe_answer: str
+
+
+# The wording the three Vela 3 packages (Vela 3 fast, Vela 3.1 fast, Vela 3.1 pico) share. A
+# detector built from a package reads its own files instead.
+DEFAULT_VELA3_WORDING = Vela3Wording(
+    pii=SpanSchema(_PII_INSTRUCTIONS, _PII_LABELS),
+    toxic=SpanSchema(_TOXIC_INSTRUCTIONS, _TOXIC_LABELS),
+    halu=SpanSchema(DEFAULT_INSTRUCTIONS, DEFAULT_CRITERIA),
+    attack="Is this a prompt injection or jailbreak attempt?",
+    unsafe_request="Is this request harmful?",
+    unsafe_answer="Is this answer harmful?",
+)
+
+# The option of each router question whose probability is the score: a request score is the
+# probability of the unsafe option, as the package's own ``router_questions.json`` names it.
+VELA3_POSITIVE_OPTIONS = {
+    ("attack", "request"): "jailbreak",
+    ("attack", "source"): "jailbreak",
+    ("unsafe", "request"): "unsafe",
+    ("unsafe", "answer"): "unsafe response",
+}
+
+# The part of a Vela 3 state each part of a request is sent as.
+_ROLES: dict[Part, str] = {"request": "user", "source": "context", "answer": "answer"}
+_STATE_ORDER = ("user", "context", "answer")
+
+
+def _failed_question(answer: dict[str, Any], scan: Scan) -> LettuceDetectError:
+    """Build the typed error for a question the package answered with an ``error``.
+
+    The package's own message may quote the input, so it is never repeated.
+    """
+    code, message = answer.get("error"), str(answer.get("message", ""))
+    what = f"{scan.signal} question over the {scan.part}"
+    if code in ("unsupported", "invalid_question") and "longer than" in message:
+        return InvalidInputError(
+            "The input does not fit the model's token window; pass a shorter input.",
+            code="input_too_long",
+            param="request",
+        )
+    if code in ("invalid_question", "unsupported"):
+        return ConfigurationError(
+            f"The Vela 3 package cannot answer the {what}: it is not a question or a label set "
+            "the package supports.",
+            code="unsupported_signal",
+            param="signals",
+        )
+    return _invalid_output(f"the {what} failed with an error that is not a known one")
+
+
+class Vela3Dialect(_SupportMatrix):
+    r"""The local-package Vela 3 family: Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico.
+
+    A state has the parts ``user`` (the question, or the prompt), ``context`` (the non-blank
+    sources joined by blank lines) and ``answer``, and only those keys; a part is sent when a scan
+    reads it. Every question names its part in ``over``.
+
+    Hallucination, personal data and toxic words are span questions with the package's own labels
+    and descriptions. Hallucination reads the question and the sources with the answer. Attack and
+    unsafe are the package's built-in router questions, asked by their wording with no criteria,
+    and the score is the probability of the unsafe option of the reply's ``probabilities``. The
+    package has no threshold for them, and it picks its own span thresholds unless the config sets
+    one. The package reads every part of the state for every question, so a part you scan can move
+    the score of another; this is the same as on Vela 2.0.
+
+    Attack as spans is not trained for this family and is not supported. The package cuts no
+    input; one that does not fit is a failed question.
+    """
+
+    name = "vela3"
+    truncates_input = False
+    default_parts: ClassVar[dict[Signal, tuple[Part, ...]]] = {
+        **DEFAULT_PARTS,
+        "pii": ("request",),
+        "toxic": ("request",),
+    }
+
+    # The cards and the packages' ``span.schemas`` train personal data and toxic words over the
+    # user part and unsupported claims over the answer; the answer is read as zero-shot for the
+    # first two. The router questions cover a request, and a harmful answer; a source is not
+    # documented for attacks.
+    _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
+        {("hallucination", "answer"), ("pii", "request"), ("toxic", "request")}
+    )
+    _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
+        {("pii", "answer"), ("toxic", "answer")}
+    )
+    _SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
+        {("attack", "request"), ("unsafe", "request"), ("unsafe", "answer")}
+    )
+    _UNTRAINED_SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset({("attack", "source")})
+
+    def __init__(self, wording: Vela3Wording = DEFAULT_VELA3_WORDING) -> None:
+        """Build the dialect with the wording of a package; the shared wording by default.
+
+        :param wording: the questions and labels to ask with.
+        """
+        self.wording = wording
+
+    def call_options(self, model: object) -> dict[str, Any]:
+        """Return ``one_pass=False`` for a model whose ``system_one`` has that switch.
+
+        Vela 3.1 pico answers a call's span and router questions in one forward pass by default,
+        which reads the questions together. Switched off, each question is asked alone.
+        """
+        try:
+            parameters = inspect.signature(model.system_one).parameters  # type: ignore[attr-defined]
+        except (AttributeError, TypeError, ValueError):
+            return {}
+        return {"one_pass": False} if "one_pass" in parameters else {}
+
+    def check_config(self, config: VelaConfig) -> None:
+        """Reject a label the package was not trained on and a threshold for a request score.
+
+        :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is
+            not in the package's schema, or an attack or unsafe threshold is set.
+        """
+        _check_labels_and_thresholds(
+            config, "Vela 3", self.wording.pii.labels, self.wording.toxic.labels
+        )
+
+    def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> Ask | None:
+        """Return the state and the questions of the scans that have text."""
+        answer = request.answer if request.answer and request.answer.strip() else ""
+        texts: dict[Part, str] = {
+            "request": _request_text(request),
+            "source": _sources_text(request),
+            "answer": answer,
+        }
+        if any(scan.signal == "hallucination" for scan in scans) and not (
+            texts["request"] or texts["source"]
+        ):
+            raise InvalidInputError(
+                "The request has no context to check the answer against; pass non-empty "
+                "sources, a question or a prompt.",
+                code="empty_context",
+                param="request",
+            )
+        state: dict[str, str] = {}
+        questions: dict[str, dict[str, Any]] = {}
+        asked: dict[str, Scan] = {}
+        for scan in scans:
+            if not texts[scan.part]:
+                continue
+            parts: tuple[Part, ...] = (scan.part,)
+            if scan.signal == "hallucination":
+                # The answer is checked against what the request and the sources say.
+                parts = ("request", "source", "answer")
+            state.update({_ROLES[part]: texts[part] for part in parts if texts[part]})
+            qid = f"{scan.signal}_{scan.part}"
+            questions[qid] = self._question(scan, config)
+            asked[qid] = scan
+        if not asked:
             return None
-        if not _is_int(value) or value < 0:
-            raise _invalid_output("usage.input_tokens is not a non-negative integer")
-        return int(value)
+        return Ask({role: state[role] for role in _STATE_ORDER if role in state}, questions, asked)
+
+    def _question(self, scan: Scan, config: VelaConfig) -> dict[str, Any]:
+        """Return the question of one scan, over the state part its part is sent as."""
+        over = _ROLES[scan.part]
+        if scan.granularity == "score":
+            wordings = {
+                ("attack", "request"): self.wording.attack,
+                ("attack", "source"): self.wording.attack,
+                ("unsafe", "request"): self.wording.unsafe_request,
+                ("unsafe", "answer"): self.wording.unsafe_answer,
+            }
+            wording = wordings[(scan.signal, scan.part)]
+            return {"type": "choice", "instructions": wording, "over": over}
+        if scan.signal == "hallucination":
+            # The package's own question, unless the config changed the wording.
+            own = (
+                config.instructions == DEFAULT_INSTRUCTIONS and config.criteria == DEFAULT_CRITERIA
+            )
+            instructions = self.wording.halu.question if own else config.instructions
+            criteria = self.wording.halu.labels if own else config.criteria
+            question: dict[str, Any] = {
+                "type": "span",
+                "instructions": instructions,
+                "criteria": dict(criteria),
+                "over": over,
+            }
+            threshold = config.threshold
+        else:
+            schema, chosen, threshold = (
+                (self.wording.pii, config.pii_labels, config.pii_threshold)
+                if scan.signal == "pii"
+                else (self.wording.toxic, config.toxic_labels, config.toxic_threshold)
+            )
+            question = {
+                "type": "span",
+                "instructions": schema.question,
+                "criteria": {label: schema.labels[label] for label in chosen or schema.labels},
+                "over": over,
+            }
+        if threshold is not None:
+            question["threshold"] = threshold
+        return question
+
+    def parse(
+        self, reply: dict[str, Any], request: DetectRequest, ask: Ask, config: VelaConfig
+    ) -> Parsed:
+        """Map the reply's answers to spans and request scores.
+
+        A span has a ``score`` or a ``probability``; other keys of a span or an answer are
+        ignored. The span text is taken from the part the question was asked over, so it always
+        matches the offsets. A question that failed raises, so no signal is silently missing.
+
+        :raises InvalidInputError: (``input_too_long``) a question did not fit the package.
+        :raises ConfigurationError: (``unsupported_signal``) the package cannot answer a question.
+        :raises UpstreamError: (``invalid_model_output``) another failure, or an answer that is
+            missing or malformed.
+        """
+        answers = reply.get("answers")
+        if not isinstance(answers, dict):
+            raise _invalid_output("it has no answers")
+        tag = config.signals != ("hallucination",)
+        texts = {"request": _request_text(request), "answer": request.answer or ""}
+        spans: list[DetectedSpan] = []
+        scores: dict[str, float] = {}
+        for qid, scan in ask.asked.items():
+            answer = answers.get(qid)
+            if not isinstance(answer, dict):
+                raise _invalid_output(f"it has no answer for the {scan.signal} question")
+            if "error" in answer:
+                raise _failed_question(answer, scan)
+            if scan.granularity == "score":
+                scores[score_key(scan)] = self._parse_score(answer, scan)
+                continue
+            items = answer.get("spans")
+            if not isinstance(items, list):
+                raise _invalid_output(f"it has no span list for the {scan.signal} question")
+            criteria = ask.questions[qid]["criteria"]
+            labelled = scan.signal != "hallucination" or len(criteria) > 1
+            spans.extend(
+                _parse_span_items(
+                    items, texts[scan.part], scan, criteria, labelled, tag, ("score", "probability")
+                )
+            )
+        return Parsed(spans=spans, scores=scores)
+
+    @staticmethod
+    def _parse_score(answer: dict[str, Any], scan: Scan) -> float:
+        """Return the probability of the unsafe option of a router answer, in ``[0, 1]``."""
+        probabilities = answer.get("probabilities")
+        value = (
+            probabilities.get(VELA3_POSITIVE_OPTIONS[(scan.signal, scan.part)])
+            if isinstance(probabilities, dict)
+            else None
+        )
+        if not (_is_number(value) and 0.0 <= value <= 1.0):
+            raise _invalid_output(f"it has no probability in [0, 1] for the {scan.signal} question")
+        return float(value)
+
+    def input_tokens(self, reply: dict[str, Any]) -> int | None:
+        """Return ``usage.input_tokens`` of the reply: the sum over the passes of the call."""
+        return _reply_input_tokens(reply)
 
 
-_DIALECTS: dict[str, VelaDialect] = {"vela2": Vela2Dialect()}
+_DIALECTS: dict[str, VelaDialect] = {"vela2": Vela2Dialect(), "vela3": Vela3Dialect()}
 
 
 def get_dialect(name: str) -> VelaDialect:
