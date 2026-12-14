@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import logging
-import numbers
 import threading
 import time
 from pathlib import Path
@@ -31,7 +30,6 @@ from lettucedetect.detectors.errors import (
     UpstreamError,
 )
 from lettucedetect.detectors.types import (
-    DetectedSpan,
     Detection,
     DetectRequest,
     ResultWarning,
@@ -39,21 +37,16 @@ from lettucedetect.detectors.types import (
     Usage,
 )
 from lettucedetect.detectors.vela_client import SystemOneClient
+from lettucedetect.detectors.vela_dialects import (
+    DEFAULT_CRITERIA,
+    DEFAULT_DIALECT,
+    DEFAULT_INSTRUCTIONS,
+    get_dialect,
+)
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["VelaConfig", "VelaDetector"]
-
-# Id of the span question in the SystemOne request and reply.
-_QUESTION_ID = "halu"
-
-# The hallucination question as Vela documents it (``halu_schema`` in the model's calibration.json).
-_DEFAULT_INSTRUCTIONS = "Which spans of the answer are not supported by the context?"
-_DEFAULT_CRITERIA = {"unsupported": "a claim not supported by the context"}
-
-# How Vela's hallucination question was trained to see a question: in front of the context, as
-# "User request: <question>\n\n<context>" (``detect_hallucination`` in the model's code).
-_REQUEST_PREFIX = "User request: "
 
 # Oldest transformers any Vela 2.0 model card suggests; the decoders ask for more (see the extra).
 _MIN_TRANSFORMERS = "4.57"
@@ -87,25 +80,6 @@ def _check_runtime() -> None:
             raise _missing_dependency(f"the {package} package")
 
 
-def _invalid_output(message: str) -> UpstreamError:
-    """Build the error for a reply that does not have the SystemOne span shape."""
-    return UpstreamError(
-        f"Vela returned an unreadable reply: {message}. Check that the model speaks SystemOne.",
-        code="invalid_model_output",
-        service="vela",
-    )
-
-
-def _is_int(value: object) -> bool:
-    """Whether ``value`` is an integer (NumPy integers included) and not a bool."""
-    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
-
-
-def _is_number(value: object) -> bool:
-    """Whether ``value`` is a real number (NumPy floats included) and not a bool."""
-    return isinstance(value, numbers.Real) and not isinstance(value, bool)
-
-
 class VelaConfig(BaseModel):
     """Options of a :class:`VelaDetector`.
 
@@ -126,8 +100,8 @@ class VelaConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
-    instructions: str = Field(default=_DEFAULT_INSTRUCTIONS, min_length=1)
-    criteria: dict[str, str] = Field(default_factory=lambda: dict(_DEFAULT_CRITERIA), min_length=1)
+    instructions: str = Field(default=DEFAULT_INSTRUCTIONS, min_length=1)
+    criteria: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_CRITERIA), min_length=1)
     threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     max_length: int = Field(default=8192, gt=0)
 
@@ -214,6 +188,9 @@ class VelaDetector(BaseDetector):
     :param config: options, ``VelaConfig()`` when ``None``.
     :param model_id: id reported in ``usage``.
     :param model_version: version reported in ``usage``.
+    :param dialect: the model family's dialect, named by the caller and never guessed from a
+        reply. ``"vela2"`` (Vela 2.0) is the only one.
+    :raises ConfigurationError: (``invalid_config``, ``param="dialect"``) the dialect is unknown.
     """
 
     supports_tokens = False
@@ -228,8 +205,10 @@ class VelaDetector(BaseDetector):
         config: VelaConfig | None = None,
         model_id: str | None = None,
         model_version: str | None = None,
+        dialect: str = DEFAULT_DIALECT,
     ) -> None:
         """Build the detector from a loaded model."""
+        self._dialect = get_dialect(dialect)
         self.config = config if config is not None else VelaConfig()
         self.model = model
         self.model_id = model_id
@@ -257,6 +236,7 @@ class VelaDetector(BaseDetector):
         device: torch.device | str | None = None,
         config: VelaConfig | None = None,
         model_version: str | None = None,
+        dialect: str = DEFAULT_DIALECT,
         **loader_kwargs: Any,  # noqa: ANN401
     ) -> VelaDetector:
         """Load the Vela model for ``model_id`` and build the detector.
@@ -271,11 +251,13 @@ class VelaDetector(BaseDetector):
         :param config: options, ``VelaConfig()`` when ``None``.
         :param model_version: version reported in ``usage`` for a local path. For a hub id the
             resolved commit is used and this is only the fallback.
+        :param dialect: the model family's dialect; ``"vela2"`` is the only one.
         :param loader_kwargs: passed to ``AutoModel.from_pretrained``, for example ``cache_dir``.
         :raises ConfigurationError: (``missing_dependency``) the ``vela`` extra is not installed;
             (``model_load_failed``) a local model could not be loaded.
         :raises UpstreamError: (``model_load_failed``) a hub model could not be loaded.
         """
+        get_dialect(dialect)  # fail on a bad name before loading a model or building a client
         _check_runtime()
         is_local = Path(model_id).is_dir()
         kwargs = {**loader_kwargs, "revision": revision, "trust_remote_code": True}
@@ -292,7 +274,9 @@ class VelaDetector(BaseDetector):
         version = model_version
         if not is_local:
             version = _resolved_commit(model_id, kwargs) or model_version
-        detector = cls(model, config=config, model_id=model_id, model_version=version)
+        detector = cls(
+            model, config=config, model_id=model_id, model_version=version, dialect=dialect
+        )
         _log_model_loaded(model_id, version, device, started, module_logger=logger)
         return detector
 
@@ -306,6 +290,7 @@ class VelaDetector(BaseDetector):
         timeout: float = 30.0,
         config: VelaConfig | None = None,
         model_version: str | None = None,
+        dialect: str = DEFAULT_DIALECT,
     ) -> VelaDetector:
         """Build a detector that calls a SystemOne server (``POST /v1/systemone``).
 
@@ -320,11 +305,24 @@ class VelaDetector(BaseDetector):
         :param timeout: seconds to wait for the server, per request.
         :param config: options, ``VelaConfig()`` when ``None``.
         :param model_version: version reported in ``usage``.
+        :param dialect: the model family's dialect; ``"vela2"`` is the only one.
         :raises ConfigurationError: (``invalid_config``) ``base_url`` or ``model`` is blank,
             ``base_url`` is not an ``http://`` or ``https://`` URL, or ``timeout`` is not positive.
         """
+        get_dialect(dialect)  # fail on a bad name before loading a model or building a client
         client = SystemOneClient(base_url, model=model, api_key=api_key, timeout=timeout)
-        return cls(client, config=config, model_id=model, model_version=model_version)
+        return cls(
+            client,
+            config=config,
+            model_id=model,
+            model_version=model_version,
+            dialect=dialect,
+        )
+
+    @property
+    def dialect(self) -> str:
+        """The name of the dialect the detector was built with."""
+        return self._dialect.name
 
     def close(self) -> None:
         """Close the model's connections, if it has any.
@@ -371,7 +369,7 @@ class VelaDetector(BaseDetector):
             units["source_chars"] = sum(len(chunk.text) for chunk in request.sources)
         else:
             units["source_chars"] = len(request.prompt)
-        state = self._state(request)
+        state = self._dialect.state(request)
         if not answer.strip():
             # Vela rejects an empty answer part, and there is nothing to flag in it.
             logger.debug("detect skipped: the answer is blank")
@@ -387,7 +385,9 @@ class VelaDetector(BaseDetector):
                 (started - requested) * 1000,
             )
             try:
-                reply = self.model.system_one(state=state, questions=self._questions())
+                reply = self.model.system_one(
+                    state=state, questions=self._dialect.questions(self.config)
+                )
             except LettuceDetectError:
                 # A model that already raises typed errors (InvalidInputError is a ValueError)
                 # passes them through as they are.
@@ -411,9 +411,14 @@ class VelaDetector(BaseDetector):
             scoring_ms = (time.perf_counter() - started) * 1000
 
         if not isinstance(reply, dict):
-            raise _invalid_output("the reply is not an object")
-        spans = self._parse_spans(reply, answer)
-        input_tokens = self._input_tokens(reply)
+            raise UpstreamError(
+                "Vela returned an unreadable reply: the reply is not an object. "
+                "Check that the model speaks SystemOne.",
+                code="invalid_model_output",
+                service="vela",
+            )
+        spans = self._dialect.parse_spans(reply, answer, self.config)
+        input_tokens = self._dialect.input_tokens(reply)
         warnings: list[ResultWarning] = []
         if input_tokens is not None:
             units["input_tokens"] = input_tokens
@@ -451,93 +456,3 @@ class VelaDetector(BaseDetector):
     def _usage(self, units: dict[str, int]) -> Usage:
         """Return the usage entry of the Vela model."""
         return Usage(model_id=self.model_id, model_version=self.model_version, units=units)
-
-    @staticmethod
-    def _state(request: DetectRequest) -> dict[str, str]:
-        r"""Return the SystemOne state for a request: ``source`` and ``answer``.
-
-        For ``SourcesInput`` the source is ``"User request: <question>\n\n<sources>"``. A blank
-        question or blank sources are left out, since Vela rejects an empty part.
-
-        :raises InvalidInputError: (``empty_context``) there is neither a question nor a source.
-        """
-        if isinstance(request, SourcesInput):
-            parts = []
-            if request.question and request.question.strip():
-                parts.append(_REQUEST_PREFIX + request.question)
-            parts.extend(chunk.text for chunk in request.sources if chunk.text.strip())
-            source = "\n\n".join(parts)
-        else:
-            source = request.prompt if request.prompt.strip() else ""
-        if not source:
-            raise InvalidInputError(
-                "The request has no context to check the answer against; pass non-empty "
-                "sources, a question or a prompt.",
-                code="empty_context",
-                param="request",
-            )
-        return {"source": source, "answer": request.answer}
-
-    def _questions(self) -> dict[str, dict[str, Any]]:
-        """Return the SystemOne questions: the one span question, which targets the answer."""
-        question: dict[str, Any] = {
-            "type": "span",
-            "instructions": self.config.instructions,
-            "criteria": dict(self.config.criteria),
-        }
-        if self.config.threshold is not None:
-            question["threshold"] = self.config.threshold
-        return {_QUESTION_ID: question}
-
-    def _parse_spans(self, reply: dict[str, Any], answer: str) -> list[DetectedSpan]:
-        """Map Vela's ``{label, start, end, text, probability}`` spans to detected spans.
-
-        The span text is taken from the answer, so it always matches the offsets. With more than
-        one criterion the label goes into ``category``; with one it says nothing and is dropped.
-
-        :raises UpstreamError: (``invalid_model_output``) a span is missing or malformed.
-        """
-        labelled = len(self.config.criteria) > 1
-        spans_by_question = reply.get("spans")
-        items = spans_by_question.get(_QUESTION_ID) if isinstance(spans_by_question, dict) else None
-        if not isinstance(items, list):
-            raise _invalid_output("it has no span list for the hallucination question")
-        spans = []
-        for index, item in enumerate(items):
-            if not isinstance(item, dict):
-                raise _invalid_output(f"spans[{index}] is not an object")
-            start, end, probability = item.get("start"), item.get("end"), item.get("probability")
-            if not (_is_int(start) and _is_int(end) and 0 <= start < end <= len(answer)):
-                raise _invalid_output(f"spans[{index}] has offsets outside the answer")
-            if not (_is_number(probability) and 0.0 <= probability <= 1.0):
-                raise _invalid_output(f"spans[{index}] has a probability outside [0, 1]")
-            category = None
-            if labelled:
-                category = item.get("label")
-                if not isinstance(category, str) or category not in self.config.criteria:
-                    raise _invalid_output(f"spans[{index}] has a label that is not a criterion")
-            start, end = int(start), int(end)
-            spans.append(
-                DetectedSpan(
-                    start=start,
-                    end=end,
-                    text=answer[start:end],
-                    score=float(probability),
-                    category=category,
-                )
-            )
-        return spans
-
-    @staticmethod
-    def _input_tokens(reply: dict[str, Any]) -> int | None:
-        """Return ``usage.input_tokens`` of the reply, ``None`` when the model does not report it.
-
-        :raises UpstreamError: (``invalid_model_output``) the count is not a non-negative integer.
-        """
-        usage = reply.get("usage")
-        value = usage.get("input_tokens") if isinstance(usage, dict) else None
-        if value is None:
-            return None
-        if not _is_int(value) or value < 0:
-            raise _invalid_output("usage.input_tokens is not a non-negative integer")
-        return int(value)
