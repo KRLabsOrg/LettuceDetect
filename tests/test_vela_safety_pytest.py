@@ -829,3 +829,16 @@ def test_an_unsupported_combination_is_rejected_before_a_model_is_loaded(monkeyp
 
     assert info.value.code == "untrained_part"
     loader.assert_not_called()
+
+
+def test_split_span_questions_give_the_same_result_on_vela_2():
+    config = {"signals": ("hallucination", "pii", "attack"), "split_span_questions": False}
+    together_model, apart_model = FakeSafetyVela(), FakeSafetyVela()
+    together = _detector(together_model, **config).detect(SOURCES)
+    apart = _detector(apart_model, **{**config, "split_span_questions": True}).detect(SOURCES)
+
+    assert len(together_model.calls) == 1
+    # Hallucination and personal data over the request and the answer, and the attack question.
+    assert len(apart_model.calls) == 4
+    assert apart.spans == together.spans
+    assert apart.scores == together.scores

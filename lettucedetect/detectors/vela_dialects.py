@@ -331,6 +331,10 @@ class VelaDialect(Protocol):
         """
         ...
 
+    def grouped_span_pass(self, reply: dict[str, Any]) -> bool:
+        """Whether the reply shows that more than one span question was answered in one pass."""
+        ...
+
 
 def _sources_text(request: DetectRequest) -> str:
     """Return the non-blank sources of a request joined by blank lines; ``""`` for a prompt."""
@@ -658,6 +662,10 @@ class Vela2Dialect(_SupportMatrix):
         """Return ``usage.input_tokens`` of the reply."""
         return _reply_input_tokens(reply)
 
+    def grouped_span_pass(self, reply: dict[str, Any]) -> bool:
+        """Return ``False``: a Vela 2.0 reply does not show one."""
+        return False
+
 
 @dataclass(frozen=True)
 class SpanSchema:
@@ -948,6 +956,24 @@ class Vela3Dialect(_SupportMatrix):
     def input_tokens(self, reply: dict[str, Any]) -> int | None:
         """Return ``usage.input_tokens`` of the reply: the sum over the passes of the call."""
         return _reply_input_tokens(reply)
+
+    def grouped_span_pass(self, reply: dict[str, Any]) -> bool:
+        """Return whether two or more span answers of the reply have the head ``one_pass``.
+
+        A package that answers a call's span questions in one forward pass marks each such answer
+        with that head. One question alone is not grouped with anything.
+        """
+        answers = reply.get("answers")
+        if not isinstance(answers, dict):
+            return False
+        one_pass = [
+            answer
+            for answer in answers.values()
+            if isinstance(answer, dict)
+            and answer.get("type") == "span"
+            and answer.get("head") == "one_pass"
+        ]
+        return len(one_pass) > 1
 
 
 _DIALECTS: dict[str, VelaDialect] = {"vela2": Vela2Dialect(), "vela3": Vela3Dialect()}

@@ -235,9 +235,25 @@ detector = VelaDetector.from_local_package("path/to/vela3.1-fast", family="vela3
 
 **One package per process.** The package files import each other by bare module names that are the same in every package, so a second, different package would silently run on the first one's modules. It is refused with a `ConfigurationError` that points to `VelaDetector.from_server`: serve the second package (`vela3_server.py` in the package) and call it from there. Loading the same package again is allowed.
 
-**Pico.** Vela 3.1 pico answers a call's span and router questions in one forward pass by default, which reads the questions together. The detector looks once, when it is built, for a `one_pass` switch on the package's `system_one` and turns it off, so each question is asked alone. A detector from `from_server` cannot switch it, since the server does not pass it on.
+**Pico.** Vela 3.1 pico answers a call's span and router questions in one forward pass by default, which reads the questions together. The detector looks once, when it is built, for a `one_pass` switch on the package's `system_one` and turns it off, so each question is asked alone. A detector from `from_server` cannot switch it, since the server does not pass it on; see [Vela 3 over a server](#vela-3-over-a-server).
 
 **Input size.** The packages cut nothing: an input over 32,768 tokens fails the question and raises `InvalidInputError` (`input_too_long`). A question the package cannot answer raises `ConfigurationError` (`unsupported_signal`), and any other failed question raises `UpstreamError` (`invalid_model_output`); a result is never returned with a signal missing. `usage` reports the tokens summed over the passes of the call, which exceed the input's size, so `input_truncated` is never set.
+
+### Vela 3 over a server
+
+A Vela 3 package ships `vela3_server.py`, a standard-library HTTP server that loads the package through its own runtime and answers `POST /v1/systemone`. Serving the package is also how a second, different package runs next to the first one. Call it with the `vela3` dialect; it is the same detector, with the same state, signals and errors as a local package. The wording is the one the packages share, since a server cannot hand over a package's files; a package whose files word a question differently needs `from_local_package`:
+
+```python
+detector = VelaDetector.from_server(
+    "http://127.0.0.1:8000", model="vllm-sr/vela3.1-pico-150m", api_key="<key>", dialect="vela3"
+)
+```
+
+`dialect` defaults to `"vela2"`, so existing callers are unchanged. The server ignores `model`; it is the `model_id` in `usage`.
+
+**Errors.** The server answers a question over its input limit with a 422 whose detail says the input is "longer than the maximum model length", which raises `InvalidInputError` (`input_too_long`). A 422 that lists failed questions (`invalid_questions`) raises `ConfigurationError` (`unsupported_signal`), or `input_too_long` when a listed reason says the input is too long. The server's messages can quote the input, so they are never repeated.
+
+**Grouped span questions.** Pico answers a call's span questions in one forward pass, which reads them together, and the server cannot switch that off. A reply that shows two or more span questions answered in one pass adds the `grouped_span_pass` warning to the result. Set `VelaConfig(split_span_questions=True)` to send one call per span question and one more for the other questions; the result then carries no such warning. It costs a pass over the input per span question, and the input tokens in `usage` are the sum over the calls. The option is off by default and works with any dialect.
 
 ### When to choose Vela
 

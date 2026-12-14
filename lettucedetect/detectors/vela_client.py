@@ -1,6 +1,7 @@
 """HTTP client for a SystemOne server, so :class:`VelaDetector` can use a served Vela model.
 
-A SystemOne server, such as the ``vela2_serve.py`` script in each Vela model repository, answers
+A SystemOne server, such as the ``vela2_serve.py`` script in each Vela 2.0 model repository or the
+``vela3_server.py`` script of a Vela 3 package, answers
 ``POST /v1/systemone`` with the reply a local model's ``system_one`` returns. :class:`SystemOneClient`
 has that same ``system_one(state=..., questions=...)`` method, so the detector uses it in place of
 a model. Every failure of the call is raised as a typed error from :mod:`.errors`.
@@ -22,6 +23,8 @@ __all__ = ["SystemOneClient"]
 
 _PATH = "/v1/systemone"
 _SERVICE = "vela"
+# What the Vela 3 server's 422 says when a question's input is over its limit.
+_TOO_LONG = "longer than the maximum model length"
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -42,6 +45,48 @@ def _rejected_field(response: httpx.Response) -> str | None:
         return str(response.json()["detail"][0]["loc"][-1])
     except (ValueError, KeyError, IndexError, TypeError):
         return None
+
+
+def _detail(response: httpx.Response) -> object:
+    """Return the ``detail`` of a reply body, ``None`` when there is none."""
+    try:
+        return response.json()["detail"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _unprocessable_error(
+    response: httpx.Response,
+) -> ConfigurationError | InvalidInputError | None:
+    """Build the error for a 422 that the Vela 3 server (``vela3_server.py``) sends, if it is one.
+
+    The server answers a question over its input limit with a string detail that says the input is
+    "longer than the maximum model length", and any other failed question with
+    ``{"invalid_questions": {"<question id>": "<reason>"}}``. The reasons are the package's own
+    messages and may quote the input, so they are read here and never repeated.
+    """
+    detail = _detail(response)
+    if isinstance(detail, str):
+        too_long = _TOO_LONG in detail
+    elif isinstance(detail, dict) and isinstance(detail.get("invalid_questions"), dict):
+        reasons = detail["invalid_questions"].values()
+        too_long = any(isinstance(reason, str) and "longer than" in reason for reason in reasons)
+    else:
+        return None
+    if too_long:
+        return InvalidInputError(
+            "The input does not fit the model's token window; pass a shorter input.",
+            code="input_too_long",
+            param="request",
+        )
+    if isinstance(detail, dict):
+        return ConfigurationError(
+            "The SystemOne server cannot answer a question of this request: it is not a "
+            "question or a label set the model supports; check the signals and labels.",
+            code="unsupported_signal",
+            param="signals",
+        )
+    return None
 
 
 def _status_error(
@@ -72,6 +117,8 @@ def _status_error(
             code="model_not_served",
             param="model",
         )
+    if status == 422 and (error := _unprocessable_error(response)) is not None:
+        return error
     if status == 429:
         return UpstreamError(
             "The SystemOne server is rate limiting requests (HTTP 429); retry later.",
@@ -176,8 +223,10 @@ class SystemOneClient:
         :param questions: the SystemOne questions by id.
         :returns: the reply object, in the shape a local model's ``system_one`` returns.
         :raises ConfigurationError: (``invalid_api_key``) the server rejected the key;
-            (``model_not_served``) the server does not serve ``model``.
-        :raises InvalidInputError: (``input_too_long``) the input does not fit the model's window.
+            (``model_not_served``) the server does not serve ``model``; (``unsupported_signal``)
+            a Vela 3 server lists a question it cannot answer.
+        :raises InvalidInputError: (``input_too_long``) the input does not fit the model's window:
+            HTTP 413, or the Vela 3 server's 422 that says "longer than the maximum model length".
         :raises UpstreamError: (``timeout``, ``connection_failed``, ``rate_limited``,
             ``server_error``, ``request_rejected``) the call failed; (``invalid_model_output``)
             the reply cannot be decoded or is not a JSON object.
