@@ -201,3 +201,5 @@ source_cache.zip
 stuff/
 AGENTS.md
 .claude/
+.data
+.models
