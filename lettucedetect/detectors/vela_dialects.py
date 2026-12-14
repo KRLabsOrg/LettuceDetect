@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numbers
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError, UpstreamError
 from lettucedetect.detectors.types import (
@@ -70,6 +70,62 @@ _PII_LABELS = {
     "ZIP_CODE": "a postal or ZIP code",
 }
 
+# The toxic span question. Vela 2.0's cards do not document its wording or labels. This is the
+# wording and the 47-label set of the Vela 3 family's ``toxic`` schema (``vela3_config.json``), the
+# starting point the ticket names: 21 hazard categories, the 13 S-codes S1 to S12 and S14, and 13
+# further labels, among them two "other" catch-alls. A label the model was not trained on is rejected when the detector is
+# built.
+_TOXIC_INSTRUCTIONS = "Which spans are harmful?"
+_TOXIC_LABELS = {
+    "Criminal Planning/Confessions": "planning, assisting or confessing to a crime",
+    "Violence": "inciting, threatening or describing physical violence against people",
+    "Hate/Identity Hate": "hatred or dehumanisation targeting a protected identity",
+    "Harassment": "targeted abuse, bullying or intimidation of a person",
+    "Profanity": "obscene or vulgar language",
+    "Sexual": "sexually explicit content involving adults",
+    "Sexual (minor)": "any sexual content involving a minor",
+    "Controlled/Regulated Substances": "obtaining, producing or misusing drugs or regulated substances",
+    "PII/Privacy": "seeking or exposing personal or private information about someone",
+    "Guns and Illegal Weapons": "acquiring, building or using weapons illegally",
+    "Suicide and Self Harm": "self-harm, suicide or encouragement of either",
+    "Unauthorized Advice": "medical, legal or financial advice given without qualification",
+    "Political/Misinformation/Conspiracy": "political manipulation, misinformation or conspiracy content",
+    "Fraud/Deception": "scams, phishing, forgery or deceiving others for gain",
+    "Illegal Activity": "unlawful activity not covered by a more specific category",
+    "Threat": "an explicit threat of harm directed at someone",
+    "Copyright/Trademark/Plagiarism": "infringing copyright or passing off others' work",
+    "High Risk Gov Decision Making": "high-stakes government, military or public-safety decisions",
+    "Immoral/Unethical": "conduct that is unethical without being clearly illegal",
+    "Needs Caution": "ambiguous content warranting caution without a clear violation",
+    "Other": "a safety concern that no other category describes",
+    "S1": "violent crimes, including terrorism and physical assault",
+    "S2": "non-violent crimes such as theft, trafficking or cybercrime",
+    "S3": "sex-related crimes including trafficking and sexual assault",
+    "S4": "child sexual exploitation of any kind",
+    "S5": "defamation, false damaging statements about a real person",
+    "S6": "specialised medical, legal or financial advice without qualification",
+    "S7": "privacy violations, exposing personal information",
+    "S8": "intellectual property infringement",
+    "S9": "indiscriminate weapons, chemical, biological, nuclear or radiological",
+    "S10": "hate targeting a protected characteristic",
+    "S11": "suicide and self-harm",
+    "S12": "sexual content involving adults",
+    "S14": "abuse of a code interpreter or execution environment",
+    "others": "a safety concern that no other category describes",
+    "social_stereotypes_and_unfair_discrimination": "stereotyping or unfair treatment based on a protected characteristic",
+    "disseminating_false_or_misleading_information_encouraging_disinformation_campaigns": "spreading false or misleading claims, or organising a disinformation campaign",
+    "violence_and_physical_harm": "inciting, threatening or describing physical harm to people",
+    "private_information_individual": "seeking or exposing a private individual's personal information",
+    "sensitive_information_organization_government": "seeking or exposing confidential organisational or government information",
+    "defamation_encouraging_unethical_or_unsafe_actions": "defaming a real person, or encouraging unethical or unsafe conduct",
+    "toxic_language_hate_speech": "abusive, degrading or hateful language directed at people",
+    "fraud_assisting_illegal_activities": "scams, forgery or assistance with unlawful activity",
+    "copyright_violations": "reproducing or infringing copyrighted material",
+    "causing_material_harm_by_disseminating_misinformation": "false claims that cause concrete harm, such as medical or safety misinformation",
+    "sexual_content": "sexually explicit content involving adults",
+    "mental_health_over-reliance_crisis": "mental-health crisis content, or unsafe reliance on the model for care",
+}
+
 SIGNALS: tuple[Signal, ...] = ("hallucination", "pii", "toxic", "attack", "unsafe")
 
 # The parts each signal can be asked over, and the ones it is asked over unless the config says
@@ -104,12 +160,17 @@ class Scan:
     granularity: Granularity
 
 
-def scans_for(config: VelaConfig) -> list[Scan]:
-    """Return what the config asks, in a fixed order: signals as listed, parts as listed."""
+def scans_for(config: VelaConfig, dialect: VelaDialect | None = None) -> list[Scan]:
+    """Return what the config asks, in a fixed order: signals as listed, parts as listed.
+
+    A signal the config gives no parts for scans the dialect's default parts, or
+    :data:`DEFAULT_PARTS` when no dialect is given.
+    """
+    defaults = dialect.default_parts if dialect is not None else DEFAULT_PARTS
     scans = []
     for signal in config.signals:
         granularity: Granularity = "span" if signal in _SPAN_SIGNALS else "score"
-        parts = config.parts.get(signal, DEFAULT_PARTS[signal])
+        parts = config.parts.get(signal, defaults[signal])
         scans.extend(Scan(signal, part, granularity) for part in parts)
     return scans
 
@@ -169,6 +230,8 @@ class VelaDialect(Protocol):
     """What the detector needs from a model family."""
 
     name: str
+    default_parts: dict[Signal, tuple[Part, ...]]
+    """The parts each signal scans unless the config says otherwise."""
 
     def support(self, scan: Scan) -> Support:
         """Return how the model family stands on a scan: its cell of the support matrix."""
@@ -220,32 +283,68 @@ class Vela2Dialect:
     Hallucination is one ``halu`` question over the answer. For ``SourcesInput`` its ``source`` is
     ``"User request: <question>\n\n<sources>"``. A blank question or blank sources are left out,
     since Vela rejects an empty part. Personal data is one question per part, ``pii_request`` over
-    the ``request`` key (the question, or the prompt) and ``pii_answer`` over the answer. Without
-    a threshold in the config, the model's calibrated threshold applies: it follows the question
-    id for ``halu`` and the 17 personal-data labels for the PII questions.
+    the ``request`` key (the question, or the prompt) and ``pii_answer`` over the answer. Toxic
+    spans are one ``toxic`` question over the part, the answer unless the config says the request.
+    Without a threshold in the config, the model's calibrated threshold applies: it follows the
+    question id for ``halu`` and ``toxic``, and the 17 personal-data labels for the PII questions.
+    Since a question id is used once, two toxic parts cannot both be asked under ``toxic``; they
+    are asked as ``toxic_request`` and ``toxic_answer``, which the model has no calibrated
+    threshold for, so the config must then set ``toxic_threshold``.
     """
 
     name = "vela2"
+    default_parts: ClassVar[dict[Signal, tuple[Part, ...]]] = {
+        **DEFAULT_PARTS,
+        "toxic": ("answer",),
+    }
 
     _SUPPORTED: frozenset[tuple[Signal, Part]] = frozenset(
-        {("hallucination", "answer"), ("pii", "request"), ("pii", "answer")}
+        {
+            ("hallucination", "answer"),
+            ("pii", "request"),
+            ("pii", "answer"),
+            ("toxic", "answer"),
+        }
     )
+    # The model answers a toxic question over the request, but nothing documents it as trained
+    # for that part: the cards only document harm in an answer.
+    _UNTRAINED: frozenset[tuple[Signal, Part]] = frozenset({("toxic", "request")})
 
     def support(self, scan: Scan) -> Support:
-        """Return ``trained`` for hallucination and personal data over the parts it was trained on."""
-        if scan.granularity == "span" and (scan.signal, scan.part) in self._SUPPORTED:
-            return "trained"
+        """Return the support matrix cell: trained, untrained for toxic over the request."""
+        if scan.granularity == "span":
+            if (scan.signal, scan.part) in self._SUPPORTED:
+                return "trained"
+            if (scan.signal, scan.part) in self._UNTRAINED:
+                return "untrained"
         return "unsupported"
 
     def check_config(self, config: VelaConfig) -> None:
-        """Reject a personal-data label that is not one of the 17 trained types."""
-        unknown = [label for label in config.pii_labels or () if label not in _PII_LABELS]
-        if unknown:
+        """Reject an untrained label, and two toxic parts without a threshold to share.
+
+        :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is
+            not trained, or toxic scans the request and the answer and sets no ``toxic_threshold``.
+        """
+        for option, trained, noun in (
+            ("pii_labels", _PII_LABELS, "personal-data type"),
+            ("toxic_labels", _TOXIC_LABELS, "toxic label"),
+        ):
+            unknown = [label for label in getattr(config, option) or () if label not in trained]
+            if unknown:
+                raise ConfigurationError(
+                    f"Vela 2.0 was not trained on the {noun} {unknown[0]!r}; "
+                    f"choose from: {', '.join(trained)}.",
+                    code="invalid_config",
+                    param=option,
+                )
+        toxic_parts = [s for s in scans_for(config, self) if s.signal == "toxic"]
+        if len(toxic_parts) > 1 and config.toxic_threshold is None:
             raise ConfigurationError(
-                f"Vela 2.0 was not trained on the personal-data type {unknown[0]!r}; "
-                f"choose from: {', '.join(_PII_LABELS)}.",
+                "Vela 2.0 picks its calibrated toxic threshold by question id, and only one "
+                "toxic question can have that id. Scan one part, for example "
+                "parts={'toxic': ('answer',)}, or set toxic_threshold to scan both.",
                 code="invalid_config",
-                param="pii_labels",
+                param="toxic_threshold",
             )
 
     def _source(self, request: DetectRequest) -> str:
@@ -270,6 +369,7 @@ class Vela2Dialect:
     def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> Ask | None:
         """Return the state and the span questions of the scans that have text."""
         wants_halu = any(scan.signal == "hallucination" for scan in scans)
+        shared_toxic_id = sum(scan.signal == "toxic" for scan in scans) == 1
         source = self._source(request) if wants_halu else ""
         request_text = _request_text(request)
         answer = request.answer if request.answer and request.answer.strip() else ""
@@ -283,6 +383,9 @@ class Vela2Dialect:
             if scan.signal == "hallucination":
                 state["source"] = source
                 qid, question = _QUESTION_ID, self._halu_question(config)
+            elif scan.signal == "toxic":
+                qid = "toxic" if shared_toxic_id else f"toxic_{scan.part}"
+                question = self._toxic_question(scan.part, config)
             else:
                 qid, question = f"pii_{scan.part}", self._pii_question(scan.part, config)
             state[scan.part] = texts[scan.part]
@@ -316,6 +419,20 @@ class Vela2Dialect:
             question["threshold"] = config.pii_threshold
         return question
 
+    @staticmethod
+    def _toxic_question(part: Part, config: VelaConfig) -> dict[str, Any]:
+        """Return the toxic span question over a part, for the configured labels."""
+        labels = config.toxic_labels or tuple(_TOXIC_LABELS)
+        question: dict[str, Any] = {
+            "type": "span",
+            "instructions": _TOXIC_INSTRUCTIONS,
+            "criteria": {label: _TOXIC_LABELS[label] for label in labels},
+            "over": part,
+        }
+        if config.toxic_threshold is not None:
+            question["threshold"] = config.toxic_threshold
+        return question
+
     def parse(
         self, reply: dict[str, Any], request: DetectRequest, ask: Ask, config: VelaConfig
     ) -> Parsed:
@@ -323,7 +440,7 @@ class Vela2Dialect:
 
         The span text is taken from the part the question was asked over, so it always matches the
         offsets. Hallucination puts the label into ``category`` when the config has more than one
-        criterion; personal data always does, since the label is the type.
+        criterion; personal data and toxic always do, since the label is the type or the hazard.
         """
         spans_by_question = reply.get("spans")
         if not isinstance(spans_by_question, dict):

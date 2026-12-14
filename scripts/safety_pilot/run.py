@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import asdict, dataclass
@@ -24,12 +25,17 @@ from typing import Any
 
 from lettucedetect.detectors import VelaConfig, VelaDetector
 from lettucedetect.detectors.types import DetectedSpan, PromptInput
-from lettucedetect.detectors.vela_dialects import _PII_LABELS
+from lettucedetect.detectors.vela_dialects import _PII_LABELS, _TOXIC_LABELS
 from scripts.safety_pilot.sample import DEFAULT_OUT
 from scripts.safety_pilot.score import PilotSpan, score_spans
 
-# The labels of each signal's typed score.
-TYPED_LABELS: dict[str, frozenset[str]] = {"pii": frozenset(_PII_LABELS)}
+# The labels of each signal's typed score: the 17 personal-data types, and for toxic the trained
+# S-codes (S1 to S12 and S14) only, since the other hazard labels do not have the same meaning in
+# every gold set.
+TYPED_LABELS: dict[str, frozenset[str]] = {
+    "pii": frozenset(_PII_LABELS),
+    "toxic": frozenset(label for label in _TOXIC_LABELS if re.fullmatch(r"S\d+", label)),
+}
 
 
 @dataclass(frozen=True)
@@ -76,9 +82,13 @@ def skip_reason(model: Model, device: str) -> str | None:
     return None
 
 
-def _config(signal: str) -> VelaConfig:
-    """Return the detector options for the rows of a signal."""
-    return VelaConfig(signals=(signal,), parts={signal: ("request",)})
+def _config(signal: str, part: str) -> VelaConfig:
+    """Return the detector options for the rows of a signal scanned over one part.
+
+    The runner opts in to untrained parts, so the pilot can measure them; the result is then
+    marked as zero-shot on an untrained part, never as the model's intended use.
+    """
+    return VelaConfig(signals=(signal,), parts={signal: (part,)}, allow_untrained=True)
 
 
 def _to_pilot_span(span: DetectedSpan) -> PilotSpan:
@@ -97,28 +107,42 @@ def _read_rows(path: Path) -> list[dict[str, Any]]:
 
 
 def run_model(name: str, model: Model, rows: list[dict[str, Any]], device: str, out: Path) -> None:
-    """Score one model on every signal of the pilot and print the aggregates."""
-    by_signal: dict[str, list[dict[str, Any]]] = {}
+    """Score one model on every signal and part of the pilot and print the aggregates."""
+    by_scan: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in rows:
-        by_signal.setdefault(row["signal"], []).append(row)
+        by_scan.setdefault((row["signal"], row.get("part", "request")), []).append(row)
     predictions: list[dict[str, Any]] = []
-    for signal, signal_rows in by_signal.items():
-        detector = VelaDetector.from_pretrained(
-            model.hub_id, device=device, config=_config(signal), dialect=model.dialect
-        )
+    loaded: VelaDetector | None = None
+    for (signal, part), scan_rows in by_scan.items():
+        config = _config(signal, part)
+        if loaded is None:
+            detector = loaded = VelaDetector.from_pretrained(
+                model.hub_id, device=device, config=config, dialect=model.dialect
+            )
+        else:  # the same loaded model, asked another question
+            detector = VelaDetector(
+                loaded.model,
+                config=config,
+                model_id=loaded.model_id,
+                model_version=loaded.model_version,
+                dialect=model.dialect,
+            )
         started = time.perf_counter()
         gold, predicted = [], []
-        for row in signal_rows:
+        untrained = False
+        for row in scan_rows:
             detection = detector.detect(PromptInput(**row["request"]))
+            untrained = untrained or any(w.code == "untrained_part" for w in detection.warnings)
             predicted.append([_to_pilot_span(span) for span in detection.spans])
             gold.append([_gold(g) for g in row["gold"]])
             predictions.append({"id": row["id"], "spans": [asdict(s) for s in predicted[-1]]})
         scores = score_spans(gold, predicted, TYPED_LABELS.get(signal))
         typed = "-" if scores.typed_span_f1 is None else f"{scores.typed_span_f1:.3f}"
         print(
-            f"{name:<12} {signal:<6} rows={scores.rows:<4} span_f1={scores.span_f1:.3f} "
+            f"{name:<12} {signal}/{part:<8} rows={scores.rows:<4} span_f1={scores.span_f1:.3f} "
             f"(p={scores.span_precision:.3f} r={scores.span_recall:.3f}) typed_span_f1={typed} "
             f"example_f1={scores.example_f1:.3f} [{time.perf_counter() - started:.0f}s]"
+            + (" ZERO-SHOT, UNTRAINED PART" if untrained else "")
         )
     with (out / f"pred-{name}.jsonl").open("w", encoding="utf-8") as handle:
         for prediction in predictions:

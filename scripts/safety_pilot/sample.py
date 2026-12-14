@@ -7,10 +7,12 @@ Run from the repository root::
 A seeded draw writes ``pilot.jsonl`` and ``manifest.json`` into the ignored local data folder
 (``.data/safety-pilot/pilot`` unless ``--out`` says otherwise). A row there is::
 
-    {"id": "pii-1a2b3c4d5e", "signal": "pii", "request": {"prompt": "..."},
+    {"id": "pii-0000000000", "signal": "pii", "part": "request", "request": {"prompt": "..."},
      "gold": [{"signal": "pii", "part": "request", "start": 0, "end": 9, "label": "PERSON"}]}
 
-``request`` holds the arguments of ``PromptInput`` or ``SourcesInput``. The ids are opaque; the
+``request`` holds the arguments of ``PromptInput`` or ``SourcesInput``, and ``part`` is the part
+the signal is scanned over and the gold offsets index. A toxic response row has the user's prompt
+as the request and the response as the answer, and is scanned over the answer. The ids are opaque; the
 manifest keeps the map back to the data's own ids, and stays in the ignored folder with the rows.
 Nothing derived from an in-house row is committed: not the rows, not the manifest, not an id.
 The data is referred to only as in-house data. It is never sampled from a development split, so
@@ -23,6 +25,7 @@ import argparse
 import hashlib
 import json
 import random
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +43,8 @@ def _opaque_id(signal: str, seed: int, source_id: str) -> str:
     return f"{signal}-{digest[:10]}"
 
 
-def _pii_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
-    """Return the request and gold spans of a personal-data row, ``None`` when it is unusable."""
+def _gold_spans(row: dict[str, Any], signal: str, part: str) -> list[dict[str, Any]] | None:
+    """Return the gold spans of a row, ``None`` when the row has no text or an offset is bad."""
     text = row.get("text")
     if not isinstance(text, str) or not text.strip():
         return None
@@ -49,15 +52,45 @@ def _pii_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]
     for start, end, label in row.get("spans", []):
         if not 0 <= start < end <= len(text):
             return None
-        gold.append(
-            {"signal": "pii", "part": "request", "start": start, "end": end, "label": label}
-        )
-    return {"prompt": text}, gold
+        gold.append({"signal": signal, "part": part, "start": start, "end": end, "label": label})
+    return gold
 
 
-# The signals the sampler can draw, with how each turns a row of the data into a pilot row.
+def _request_row(signal: str) -> Callable[[dict[str, Any]], tuple[dict[str, Any], list] | None]:
+    """Return how to read a row whose text is the request and whose spans are in it."""
+
+    def make_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        gold = _gold_spans(row, signal, "request")
+        return None if gold is None else ({"prompt": row["text"]}, gold)
+
+    return make_row
+
+
+_PROMPT_LINE = "Prompt: "
+
+
+def _toxic_response_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    """Return the request and gold spans of a safety-response row.
+
+    The user's prompt comes after the task line of the row's instruction; the spans are in the
+    response, which becomes the answer.
+    """
+    gold = _gold_spans(row, "toxic", "answer")
+    _, _, rest = str(row.get("instruction", "")).partition("\n")
+    prompt = rest.removeprefix(_PROMPT_LINE) if rest.startswith(_PROMPT_LINE) else ""
+    if gold is None or not prompt.strip():
+        return None
+    return {"prompt": prompt, "answer": row["text"]}, gold
+
+
+# The kinds of rows the sampler can draw, each with its signal, the part the signal is scanned
+# over, how a row of the data becomes a pilot row, and how many to draw unless told otherwise.
 # Later tickets add their signals here.
-SIGNAL_ROWS = {"pii": _pii_row}
+SIGNAL_ROWS = {
+    "pii": ("pii", "request", _request_row("pii"), 60),
+    "toxic_prompt": ("toxic", "request", _request_row("toxic"), 45),
+    "toxic_response": ("toxic", "answer", _toxic_response_row, 25),
+}
 
 
 def sample_signal(
@@ -65,7 +98,7 @@ def sample_signal(
 ) -> tuple[list[dict[str, Any]], dict[str, str], int]:
     """Draw up to ``n`` rows of a signal from a test set.
 
-    :param signal: the signal to draw, a key of ``SIGNAL_ROWS``.
+    :param signal: the kind of row to draw, a key of ``SIGNAL_ROWS``.
     :param path: the held-out test set, a JSONL file; a development split is refused.
     :param n: how many rows to draw at most.
     :param seed: the seed of the draw.
@@ -75,7 +108,7 @@ def sample_signal(
         drawn from.
     """
     refuse_development_split(path)
-    make_row = SIGNAL_ROWS[signal]
+    pilot_signal, part, make_row, _ = SIGNAL_ROWS[signal]
     pool = []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
@@ -83,7 +116,7 @@ def sample_signal(
             if lang is not None and row.get("lang", lang) != lang:
                 continue
             made = make_row(row)
-            if made is None or len(made[0].get("prompt", "")) > max_chars:
+            if made is None or sum(len(text) for text in made[0].values()) > max_chars:
                 continue
             pool.append((str(row["id"]), *made))
     drawn = random.Random(seed).sample(pool, min(n, len(pool)))  # noqa: S311 (seeded, not crypto)
@@ -91,7 +124,9 @@ def sample_signal(
     for source_id, request, gold in drawn:
         opaque = _opaque_id(signal, seed, source_id)
         id_map[opaque] = source_id
-        rows.append({"id": opaque, "signal": signal, "request": request, "gold": gold})
+        rows.append(
+            {"id": opaque, "signal": pilot_signal, "part": part, "request": request, "gold": gold}
+        )
     return rows, id_map, len(pool)
 
 
@@ -129,7 +164,12 @@ def main(argv: list[str] | None = None) -> None:
     }
     for signal, path in sets.items():
         drawn, id_map, available = sample_signal(
-            signal, Path(path), int(counts.get(signal, 60)), args.seed, args.lang, args.max_chars
+            signal,
+            Path(path),
+            int(counts.get(signal, SIGNAL_ROWS[signal][3])),
+            args.seed,
+            args.lang,
+            args.max_chars,
         )
         rows.extend(drawn)
         manifest["ids"].update(id_map)

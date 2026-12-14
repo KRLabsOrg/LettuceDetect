@@ -151,8 +151,9 @@ class VelaConfig(BaseModel):
         a request score) is rejected when the detector is built.
     :param parts: the parts of the request a signal scans, by signal, for example
         ``{"attack": ["request", "source"]}``. Unset signals scan their default: hallucination the
-        answer, personal data and toxic words the request and the answer, attack the request,
-        unsafe the request. Only attack can scan sources, where an indirect injection sits.
+        answer, personal data the request and the answer, toxic words the answer on Vela 2.0 (the
+        request and the answer on a model that can calibrate both), attack the request, unsafe the
+        request. Only attack can scan sources, where an indirect injection sits.
     :param pii_threshold: probability above which a personal-data span is returned. ``None`` uses
         the model's calibrated threshold.
     :param toxic_threshold: the same for toxic spans.
@@ -220,7 +221,7 @@ def _classify(dialect: VelaDialect, config: VelaConfig) -> list[ResultWarning]:
     """
     dialect.check_config(config)
     warnings: list[ResultWarning] = []
-    for scan in scans_for(config):
+    for scan in scans_for(config, dialect):
         state = dialect.support(scan)
         what = f"{scan.signal} as {scan.granularity} over the {scan.part}"
         if state == "unsupported":
@@ -335,7 +336,7 @@ class VelaDetector(BaseDetector):
         """Build the detector from a loaded model."""
         self._dialect = get_dialect(dialect)
         self.config = config if config is not None else VelaConfig()
-        self._scans = scans_for(self.config)
+        self._scans = scans_for(self.config, self._dialect)
         self._untrained = _classify(self._dialect, self.config)
         self.model = model
         self.model_id = model_id

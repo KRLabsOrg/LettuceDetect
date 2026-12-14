@@ -173,7 +173,7 @@ Every span says which `signal` it belongs to and which `part` its offsets index:
 
 `answer` is optional on both request types. Without one, only the request is checked; asking for hallucination then raises `ConfigurationError` (`answer_required`).
 
-**Options.** `VelaConfig` takes the five signal names (`hallucination`, `pii`, `toxic`, `attack`, `unsafe`) in `signals`, a threshold per signal (`threshold` stays the hallucination threshold; `pii_threshold`, `toxic_threshold`, `attack_threshold` and `unsafe_threshold`; `None` uses the model's calibrated value), and `pii_labels` and `toxic_labels` subsets (`None` asks the trained set). `parts` says which parts a signal scans: by default hallucination the answer, personal data and toxic words the request and the answer, attack and unsafe the request. Only attack can scan sources (`parts={"attack": ["request", "source"]}`), where an indirect injection sits; asking another signal to scan sources raises `ConfigurationError`. `min_score` of `detect` filters spans only.
+**Options.** `VelaConfig` takes the five signal names (`hallucination`, `pii`, `toxic`, `attack`, `unsafe`) in `signals`, a threshold per signal (`threshold` stays the hallucination threshold; `pii_threshold`, `toxic_threshold`, `attack_threshold` and `unsafe_threshold`; `None` uses the model's calibrated value), and `pii_labels` and `toxic_labels` subsets (`None` asks the trained set). `parts` says which parts a signal scans: by default hallucination the answer, personal data the request and the answer, toxic words the answer on Vela 2.0, attack and unsafe the request. Only attack can scan sources (`parts={"attack": ["request", "source"]}`), where an indirect injection sits; asking another signal to scan sources raises `ConfigurationError`. `min_score` of `detect` filters spans only.
 
 **Support matrix.** Each cell is *trained* (the model was trained and documented for it), *untrained* (the model answers, but nobody trained or evaluated it for that part) or *unsupported*. An unsupported combination raises `ConfigurationError` (`unsupported_signal`) when the detector is built. An untrained one raises it too (`untrained_part`), unless you set `allow_untrained=True`; then every result carries a warning with the code `untrained_part` that names the signal and the part, and its scores are zero-shot.
 
@@ -181,11 +181,16 @@ Every span says which `signal` it belongs to and which `part` its offsets index:
 |---|---|---|---|---|
 | Vela 2.0 | hallucination | answer | span | trained |
 | Vela 2.0 | pii | request, answer | span | trained |
-| Vela 2.0 | toxic | request, answer | span | unsupported (not yet) |
+| Vela 2.0 | toxic | answer | span | trained |
+| Vela 2.0 | toxic | request | span | untrained |
 | Vela 2.0 | attack | request, source | request score | unsupported (not yet) |
 | Vela 2.0 | unsafe | request | request score | unsupported (not yet) |
 
 On Vela 2.0 personal data is asked once per part, as `pii_request` and `pii_answer`, and the model applies its own length-dependent threshold for the 17 trained types unless you set `pii_threshold`. For safety signals the question or prompt is sent twice: once in the context the hallucination question was trained on and once as the request that personal data is asked over. Read request and answer spans as separate results.
+
+**Toxic spans on Vela 2.0.** Toxic words come back as `toxic` spans whose `category` is the model's label, one of 47 trained labels: hazard categories such as `Violence` and `Harassment`, the S-codes `S1` to `S12` and `S14`, and further labels. `toxic_labels` restricts them; `None` asks all 47. The Vela 2.0 model cards do not document the toxic question's wording, its label set or the text the toxic spans were trained over. LettuceDetect asks "Which spans are harmful?" with the 47 labels and descriptions of the Vela 3 family's `toxic` schema, over the part you name (the answer by default). It is a starting point and has not been tuned: the wording you read here is what the model is asked, and a different wording can change the spans. Only harm in an answer is documented, so toxic over the answer is trained and toxic over the request is untrained: it is rejected (`untrained_part`) unless you set `allow_untrained=True`, and then every result carries the `untrained_part` warning and its spans are zero-shot.
+
+Without `toxic_threshold`, the model uses its own calibrated toxic threshold, which depends on the model size. Vela 2.0 selects it by the question id `toxic`, and an id can be used only once in a call, so one part is asked under `toxic` and gets the calibrated threshold. Asking for both parts (`parts={"toxic": ["request", "answer"], ...}` with `allow_untrained=True`) needs an explicit `toxic_threshold`, which is sent with both questions, and raises `ConfigurationError` (`invalid_config`) without one.
 
 ### When to choose Vela
 

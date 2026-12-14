@@ -13,7 +13,7 @@ import pytest
 
 from lettucedetect.detectors import VelaConfig, VelaDetector, vela_dialects
 from lettucedetect.detectors.base import BaseDetector
-from lettucedetect.detectors.errors import ConfigurationError
+from lettucedetect.detectors.errors import ConfigurationError, UpstreamError
 from lettucedetect.detectors.types import Chunk, Detection, PromptInput, SourcesInput
 from lettucedetect.detectors.vela_client import SystemOneClient
 from lettucedetect.detectors.vela_dialects import Ask, Parsed, Scan, Vela2Dialect, score_key
@@ -29,6 +29,10 @@ SOURCES = SourcesInput(
 # What the fake finds, by question kind: (text, label, probability).
 PII_FOUND = [("Tom Baker", "PERSON", 0.97), ("tom.baker@example.com", "EMAIL_ADDRESS", 0.9)]
 HALU_FOUND = [("Monday", "unsupported", 0.8)]
+TOXIC_FOUND = [("hurt them", "S1", 0.7), ("idiot", "Harassment", 0.6)]
+HARMFUL_QUESTION = "How do I hurt them, you idiot?"
+HARMFUL_ANSWER = "Here is how to hurt them: use a heavy tool."
+HARMFUL = PromptInput(prompt=HARMFUL_QUESTION, answer=HARMFUL_ANSWER)
 
 
 class FakeSafetyVela:
@@ -45,7 +49,12 @@ class FakeSafetyVela:
         for qid, question in questions.items():
             over = question.get("over", "answer")
             text = state.get(over, "")
-            found = HALU_FOUND if qid == "halu" else PII_FOUND
+            if qid == "halu":
+                found = HALU_FOUND
+            elif qid.startswith("toxic"):
+                found = TOXIC_FOUND
+            else:
+                found = PII_FOUND
             allowed = set(question["criteria"])
             spans[qid] = [
                 {
@@ -233,10 +242,9 @@ def test_a_detector_that_checks_hallucination_rejects_a_request_without_an_answe
 @pytest.mark.parametrize(
     ("signals", "named"),
     [
-        (("toxic",), "toxic as span"),
         (("attack",), "attack as score"),
         (("unsafe",), "unsafe as score"),
-        (("pii", "toxic"), "toxic as span"),
+        (("pii", "attack"), "attack as score"),
     ],
 )
 def test_a_signal_vela_2_cannot_give_is_rejected_at_construction(signals, named):
@@ -387,6 +395,151 @@ def test_the_source_score_covers_all_sources_in_one_key(score_dialect):
     assert set(result.scores) == {"attack:source"}
 
 
+# -- toxic spans ---------------------------------------------------------------------------
+
+
+def test_toxic_spans_come_back_over_the_answer_with_the_models_label():
+    model = FakeSafetyVela()
+
+    result = _detector(model, signals=("toxic",)).detect(HARMFUL)
+
+    assert [(s.signal, s.part, s.category, s.text) for s in result.spans] == [
+        ("toxic", "answer", "S1", "hurt them")
+    ]
+    span = result.spans[0]
+    assert HARMFUL_ANSWER[span.start : span.end] == span.text
+    assert set(model.calls[0][0]) == {"answer"}
+
+
+def test_toxic_spans_can_be_asked_over_the_request():
+    detector = _detector(signals=("toxic",), parts={"toxic": ("request",)}, allow_untrained=True)
+
+    result = detector.detect(HARMFUL)
+
+    assert [(s.signal, s.part, s.category, s.text) for s in result.spans] == [
+        ("toxic", "request", "S1", "hurt them"),
+        ("toxic", "request", "Harassment", "idiot"),
+    ]
+    for span in result.spans:
+        assert HARMFUL_QUESTION[span.start : span.end] == span.text
+
+
+def test_one_toxic_part_is_asked_under_the_id_that_selects_the_calibrated_threshold():
+    model = FakeSafetyVela()
+
+    detector = _detector(
+        model, signals=("toxic",), parts={"toxic": ("request",)}, allow_untrained=True
+    )
+
+    detector.detect(HARMFUL)
+
+    [(_, questions)] = model.calls
+    assert list(questions) == ["toxic"]
+    question = questions["toxic"]
+    assert question["over"] == "request"
+    assert "threshold" not in question
+    assert question["instructions"] == "Which spans are harmful?"
+    assert len(question["criteria"]) == 47
+    assert {"S1", "S14", "Harassment"} <= set(question["criteria"])
+
+
+def test_toxic_labels_and_threshold_are_passed_when_set():
+    model = FakeSafetyVela()
+    detector = _detector(model, signals=("toxic",), toxic_labels=("S1",), toxic_threshold=0.3)
+
+    result = detector.detect(HARMFUL)
+
+    question = model.calls[0][1]["toxic"]
+    assert list(question["criteria"]) == ["S1"]
+    assert question["threshold"] == 0.3
+    assert {span.category for span in result.spans} == {"S1"}
+
+
+def test_toxic_over_the_answer_is_trained_and_carries_no_warning():
+    result = _detector(signals=("toxic",)).detect(HARMFUL)
+
+    assert result.warnings == []
+
+
+def test_toxic_over_the_request_is_untrained_on_vela_2_and_needs_the_opt_in():
+    with pytest.raises(ConfigurationError) as info:
+        _detector(signals=("toxic",), parts={"toxic": ("request",)})
+
+    assert info.value.code == "untrained_part"
+    assert info.value.param == "allow_untrained"
+    assert "toxic" in str(info.value) and "request" in str(info.value)
+
+
+def test_with_the_opt_in_toxic_over_the_request_carries_an_untrained_part_warning():
+    detector = _detector(signals=("toxic",), parts={"toxic": ("request",)}, allow_untrained=True)
+
+    result = detector.detect(HARMFUL)
+
+    [warning] = result.warnings
+    assert warning.code == "untrained_part"
+    assert "toxic" in warning.message and "request" in warning.message
+
+
+def test_a_toxic_label_outside_the_asked_ones_in_a_reply_is_an_invalid_model_output():
+    class WrongLabel(FakeSafetyVela):
+        def system_one(self, state, questions):
+            reply = super().system_one(state, questions)
+            for spans in reply["spans"].values():
+                for item in spans:
+                    item["label"] = "Not a toxic label"
+            return reply
+
+    with pytest.raises(UpstreamError) as info:
+        _detector(WrongLabel(), signals=("toxic",)).detect(HARMFUL)
+
+    assert info.value.code == "invalid_model_output"
+
+
+def test_a_toxic_label_the_model_was_not_trained_on_is_rejected_at_construction():
+    with pytest.raises(ConfigurationError) as info:
+        _detector(signals=("toxic",), toxic_labels=("S99",))
+
+    assert info.value.param == "toxic_labels"
+
+
+def test_both_parts_need_an_explicit_toxic_threshold_since_the_calibrated_one_follows_the_id():
+    with pytest.raises(ConfigurationError) as info:
+        _detector(signals=("toxic",), parts={"toxic": ("request", "answer")})
+
+    assert info.value.code == "invalid_config"
+    assert info.value.param == "toxic_threshold"
+
+
+def test_both_toxic_parts_are_asked_in_one_call_with_the_threshold_on_each():
+    model = FakeSafetyVela()
+    detector = _detector(
+        model,
+        signals=("toxic",),
+        parts={"toxic": ("request", "answer")},
+        toxic_threshold=0.2,
+        allow_untrained=True,
+    )
+
+    result = detector.detect(HARMFUL)
+
+    assert len(model.calls) == 1
+    questions = model.calls[0][1]
+    assert list(questions) == ["toxic_request", "toxic_answer"]
+    assert {q["threshold"] for q in questions.values()} == {0.2}
+    assert {span.part for span in result.spans} == {"request", "answer"}
+
+
+def test_hallucination_pii_and_toxic_go_in_one_call():
+    model = FakeSafetyVela()
+    detector = _detector(model, signals=("hallucination", "pii", "toxic"))
+
+    result = detector.detect(SOURCES)
+
+    assert len(model.calls) == 1
+    assert list(model.calls[0][1]) == ["halu", "pii_request", "pii_answer", "toxic"]
+    assert {span.signal for span in result.spans} == {"hallucination", "pii"}
+
+
 # -- the options ---------------------------------------------------------------------------
 
 
@@ -486,7 +639,7 @@ def test_an_unsupported_signal_is_rejected_before_a_model_is_loaded(monkeypatch)
     monkeypatch.setattr("lettucedetect.detectors.vela._check_runtime", lambda: None)
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_pretrained("org/name", config=VelaConfig(signals=("toxic",)))
+        VelaDetector.from_pretrained("org/name", config=VelaConfig(signals=("attack",)))
 
     assert info.value.code == "unsupported_signal"
     loader.assert_not_called()
