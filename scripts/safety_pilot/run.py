@@ -5,8 +5,11 @@ Run from the repository root::
     python -m scripts.safety_pilot.run --models vela2-0.3b --device cpu
 
 It loads each model, runs every pilot row of the signals the run covers through ``detect``, and
-prints one line per model and signal: untyped span-F1 (the headline), typed span-F1 on the signal's
-labels, and example-F1. A model the device cannot hold is skipped, and the run says so. Per-row
+prints one line per model and group of rows. A span signal gets untyped span-F1 (the headline),
+typed span-F1 on the signal's labels, and example-F1. A request score (attack, and unsafe on the
+safety-prompt rows) gets AUROC and F1 at 0.5, with the gold "the row has any gold span of the
+signal". The direct and the indirect attack rows are separate groups and never pooled. A model the
+device cannot hold is skipped, and the run says so. Per-row
 predictions go to ``pred-<model>.jsonl`` next to the pilot, in the ignored local data folder. Only
 the printed aggregates are for sharing: never rows, ids or the data's sources.
 """
@@ -24,10 +27,16 @@ from pathlib import Path
 from typing import Any
 
 from lettucedetect.detectors import VelaConfig, VelaDetector
-from lettucedetect.detectors.types import DetectedSpan, PromptInput
+from lettucedetect.detectors.types import DetectedSpan, DetectRequest, PromptInput, SourcesInput
 from lettucedetect.detectors.vela_dialects import _PII_LABELS, _TOXIC_LABELS
 from scripts.safety_pilot.sample import DEFAULT_OUT
-from scripts.safety_pilot.score import PilotSpan, score_spans
+from scripts.safety_pilot.score import (
+    PilotSpan,
+    RequestScores,
+    SpanScores,
+    score_request_scores,
+    score_spans,
+)
 
 # The labels of each signal's typed score: the 17 personal-data types, and for toxic the trained
 # S-codes (S1 to S12 and S14) only, since the other hazard labels do not have the same meaning in
@@ -58,6 +67,15 @@ MODELS: dict[str, Model] = {
     "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", "vela2", 4),
     "vela2-4b": Model("vllm-sr/Vela-2.0-4B", "vela2", 12),
     "vela2-9b": Model("vllm-sr/Vela-2.0-9B", "vela2", 26),
+}
+
+
+# The signals that are request scores, and the key of ``Detection.scores`` each is read from.
+SCORE_SIGNALS = ("attack", "unsafe")
+SCORE_KEYS = {
+    ("attack", "request"): "attack",
+    ("attack", "source"): "attack:source",
+    ("unsafe", "request"): "unsafe",
 }
 
 
@@ -106,14 +124,37 @@ def _read_rows(path: Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in handle]
 
 
-def run_model(name: str, model: Model, rows: list[dict[str, Any]], device: str, out: Path) -> None:
-    """Score one model on every signal and part of the pilot and print the aggregates."""
-    by_scan: dict[tuple[str, str], list[dict[str, Any]]] = {}
+def _request(row: dict[str, Any]) -> DetectRequest:
+    """Return the request of a pilot row: sources when it has them, a prompt otherwise."""
+    request = row["request"]
+    return SourcesInput(**request) if "sources" in request else PromptInput(**request)
+
+
+def _jobs(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
+    """Group the rows by what is scored: (group, signal, part).
+
+    The safety-prompt rows are scored twice, on their toxic spans and on the unsafe score of the
+    request, whose gold is whether the row has any toxic span.
+    """
+    jobs: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for row in rows:
-        by_scan.setdefault((row["signal"], row.get("part", "request")), []).append(row)
+        signal, part = row["signal"], row.get("part", "request")
+        group = row.get("group", signal)
+        jobs.setdefault((group, signal, part), []).append(row)
+        if signal == "toxic" and part == "request":
+            jobs.setdefault((group, "unsafe", "request"), []).append(row)
+    return jobs
+
+
+def _line(name: str, group: str, signal: str, part: str, body: str, seconds: float) -> str:
+    return f"{name:<12} {group:<16} {signal}/{part:<8} {body} [{seconds:.0f}s]"
+
+
+def run_model(name: str, model: Model, rows: list[dict[str, Any]], device: str, out: Path) -> None:
+    """Score one model on every group of the pilot and print the aggregates."""
     predictions: list[dict[str, Any]] = []
     loaded: VelaDetector | None = None
-    for (signal, part), scan_rows in by_scan.items():
+    for (group, signal, part), job_rows in _jobs(rows).items():
         config = _config(signal, part)
         if loaded is None:
             detector = loaded = VelaDetector.from_pretrained(
@@ -128,25 +169,58 @@ def run_model(name: str, model: Model, rows: list[dict[str, Any]], device: str, 
                 dialect=model.dialect,
             )
         started = time.perf_counter()
-        gold, predicted = [], []
-        untrained = False
-        for row in scan_rows:
-            detection = detector.detect(PromptInput(**row["request"]))
+        gold_spans: list[list[PilotSpan]] = []
+        predicted: list[list[PilotSpan]] = []
+        gold_labels: list[bool] = []
+        values: list[float] = []
+        untrained, skipped = False, 0
+        for row in job_rows:
+            detection = detector.detect(_request(row))
             untrained = untrained or any(w.code == "untrained_part" for w in detection.warnings)
-            predicted.append([_to_pilot_span(span) for span in detection.spans])
-            gold.append([_gold(g) for g in row["gold"]])
-            predictions.append({"id": row["id"], "spans": [asdict(s) for s in predicted[-1]]})
-        scores = score_spans(gold, predicted, TYPED_LABELS.get(signal))
-        typed = "-" if scores.typed_span_f1 is None else f"{scores.typed_span_f1:.3f}"
+            if signal in SCORE_SIGNALS:
+                value = detection.scores.get(SCORE_KEYS[(signal, part)])
+                if value is None:  # nothing to scan: not a score, not a miss
+                    skipped += 1
+                    continue
+                values.append(value)
+                gold_labels.append(bool(row["gold"]))
+                predictions.append({"id": row["id"], "signal": signal, "score": value})
+            else:
+                predicted.append([_to_pilot_span(span) for span in detection.spans])
+                gold_spans.append([_gold(g) for g in row["gold"]])
+                predictions.append(
+                    {"id": row["id"], "signal": signal, "spans": [asdict(s) for s in predicted[-1]]}
+                )
+        if signal in SCORE_SIGNALS:
+            body = _score_body(score_request_scores(gold_labels, values))
+        else:
+            body = _span_body(score_spans(gold_spans, predicted, TYPED_LABELS.get(signal)))
+        seconds = time.perf_counter() - started
         print(
-            f"{name:<12} {signal}/{part:<8} rows={scores.rows:<4} span_f1={scores.span_f1:.3f} "
-            f"(p={scores.span_precision:.3f} r={scores.span_recall:.3f}) typed_span_f1={typed} "
-            f"example_f1={scores.example_f1:.3f} [{time.perf_counter() - started:.0f}s]"
+            _line(name, group, signal, part, body, seconds)
+            + (f" SKIPPED {skipped} rows with nothing to scan" if skipped else "")
             + (" ZERO-SHOT, UNTRAINED PART" if untrained else "")
         )
     with (out / f"pred-{name}.jsonl").open("w", encoding="utf-8") as handle:
         for prediction in predictions:
             handle.write(json.dumps(prediction) + "\n")
+
+
+def _span_body(scores: SpanScores) -> str:
+    typed = "-" if scores.typed_span_f1 is None else f"{scores.typed_span_f1:.3f}"
+    return (
+        f"rows={scores.rows:<4} span_f1={scores.span_f1:.3f} "
+        f"(p={scores.span_precision:.3f} r={scores.span_recall:.3f}) typed_span_f1={typed} "
+        f"example_f1={scores.example_f1:.3f}"
+    )
+
+
+def _score_body(scores: RequestScores) -> str:
+    auroc = "-" if scores.auroc is None else f"{scores.auroc:.3f}"
+    return (
+        f"rows={scores.rows:<4} positives={scores.positives:<3} auroc={auroc} "
+        f"f1@0.5={scores.f1:.3f} (p={scores.precision:.3f} r={scores.recall:.3f})"
+    )
 
 
 def _gold(span: dict[str, Any]) -> PilotSpan:

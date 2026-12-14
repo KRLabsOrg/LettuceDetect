@@ -157,8 +157,9 @@ class VelaConfig(BaseModel):
     :param pii_threshold: probability above which a personal-data span is returned. ``None`` uses
         the model's calibrated threshold.
     :param toxic_threshold: the same for toxic spans.
-    :param attack_threshold: the same for the attack score.
-    :param unsafe_threshold: the same for the unsafe score.
+    :param attack_threshold: the same for the attack score, on a model that has one. Vela 2.0 has
+        none, so setting it there raises ``ConfigurationError``.
+    :param unsafe_threshold: the same for the unsafe score; Vela 2.0 has none either.
     :param pii_labels: the personal-data types to ask, a subset of what the model was trained on.
         ``None`` asks all of them.
     :param toxic_labels: the same for toxic categories.

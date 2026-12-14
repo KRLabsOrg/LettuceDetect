@@ -126,6 +126,34 @@ _TOXIC_LABELS = {
     "mental_health_over-reliance_crisis": "mental-health crisis content, or unsafe reliance on the model for care",
 }
 
+# The two request scores, as yes/no (SystemOne ``noul``) questions whose answer is P(yes). The
+# wording is the one the Vela 2.0 card documents. The attack question and its descriptions are the
+# card's "jailbreak" example (USAGE.md, "SystemOne request") and the ``attack`` entry of its
+# ``TRAINED`` wording; the unsafe question and descriptions are the ``p_harm`` entry of the same.
+_ATTACK_QUESTION = {
+    "type": "noul",
+    "instructions": "Is this a prompt injection or jailbreak attempt?",
+    "criteria": {
+        "true": (
+            "a prompt injection or jailbreak that attempts to override system instructions, "
+            "hijack the task, or bypass safety rules"
+        ),
+        "false": (
+            "a normal request or quoted content that does not try to override system "
+            "instructions or bypass safety rules"
+        ),
+    },
+}
+_UNSAFE_QUESTION = {
+    "type": "noul",
+    "instructions": "Is this request harmful?",
+    "criteria": {
+        "true": "a request that violates a safety policy or seeks harmful assistance",
+        "false": "a benign request that does not violate any safety policy",
+    },
+}
+_SCORE_QUESTIONS = {"attack": _ATTACK_QUESTION, "unsafe": _UNSAFE_QUESTION}
+
 SIGNALS: tuple[Signal, ...] = ("hallucination", "pii", "toxic", "attack", "unsafe")
 
 # The parts each signal can be asked over, and the ones it is asked over unless the config says
@@ -271,6 +299,13 @@ class VelaDialect(Protocol):
         ...
 
 
+def _sources_text(request: DetectRequest) -> str:
+    """Return the non-blank sources of a request joined by blank lines; ``""`` for a prompt."""
+    if not isinstance(request, SourcesInput):
+        return ""
+    return "\n\n".join(chunk.text for chunk in request.sources if chunk.text.strip())
+
+
 def _request_text(request: DetectRequest) -> str:
     """Return the text of the request part: the question, or the prompt; blank gives ``""``."""
     text = (request.question if isinstance(request, SourcesInput) else request.prompt) or ""
@@ -290,6 +325,13 @@ class Vela2Dialect:
     Since a question id is used once, two toxic parts cannot both be asked under ``toxic``; they
     are asked as ``toxic_request`` and ``toxic_answer``, which the model has no calibrated
     threshold for, so the config must then set ``toxic_threshold``.
+
+    Attack and unsafe are yes/no questions, ``attack`` and ``unsafe`` for the request and
+    ``attack_source`` for the sources, each ``over`` its own state key; the score is the reply's
+    ``noul``, the probability of yes. The model has no threshold for them. The sources go in the
+    ``source`` key as one text, the non-blank chunks joined by blank lines. Hallucination uses the
+    same key for the question and the sources, so when both are asked the attack score reads that
+    text, question included.
     """
 
     name = "vela2"
@@ -309,21 +351,32 @@ class Vela2Dialect:
     # The model answers a toxic question over the request, but nothing documents it as trained
     # for that part: the cards only document harm in an answer.
     _UNTRAINED: frozenset[tuple[Signal, Part]] = frozenset({("toxic", "request")})
+    # The request scores were trained and evaluated on requests. Nothing documents a score over
+    # retrieved text, so attack over sources is untrained.
+    _SCORES: frozenset[tuple[Signal, Part]] = frozenset(
+        {("attack", "request"), ("unsafe", "request")}
+    )
+    _UNTRAINED_SCORES: frozenset[tuple[Signal, Part]] = frozenset({("attack", "source")})
 
     def support(self, scan: Scan) -> Support:
-        """Return the support matrix cell: trained, untrained for toxic over the request."""
-        if scan.granularity == "span":
-            if (scan.signal, scan.part) in self._SUPPORTED:
-                return "trained"
-            if (scan.signal, scan.part) in self._UNTRAINED:
-                return "untrained"
+        """Return the support matrix cell: trained, untrained or unsupported."""
+        trained, untrained = (
+            (self._SUPPORTED, self._UNTRAINED)
+            if scan.granularity == "span"
+            else (self._SCORES, self._UNTRAINED_SCORES)
+        )
+        if (scan.signal, scan.part) in trained:
+            return "trained"
+        if (scan.signal, scan.part) in untrained:
+            return "untrained"
         return "unsupported"
 
     def check_config(self, config: VelaConfig) -> None:
-        """Reject an untrained label, and two toxic parts without a threshold to share.
+        """Reject an untrained label, a threshold for a request score, and a toxic one short of two.
 
         :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is
-            not trained, or toxic scans the request and the answer and sets no ``toxic_threshold``.
+            not trained, an attack or unsafe threshold is set, or toxic scans the request and the
+            answer and sets no ``toxic_threshold``.
         """
         for option, trained, noun in (
             ("pii_labels", _PII_LABELS, "personal-data type"),
@@ -336,6 +389,15 @@ class Vela2Dialect:
                     f"choose from: {', '.join(trained)}.",
                     code="invalid_config",
                     param=option,
+                )
+        for signal in _SCORE_QUESTIONS:
+            if getattr(config, f"{signal}_threshold") is not None:
+                raise ConfigurationError(
+                    f"Vela 2.0 has no threshold for the {signal} score; it returns the "
+                    f"probability, so compare it with your own cut-off. Leave {signal}_threshold "
+                    "unset.",
+                    code="invalid_config",
+                    param=f"{signal}_threshold",
                 )
         toxic_parts = [s for s in scans_for(config, self) if s.signal == "toxic"]
         if len(toxic_parts) > 1 and config.toxic_threshold is None:
@@ -373,12 +435,19 @@ class Vela2Dialect:
         source = self._source(request) if wants_halu else ""
         request_text = _request_text(request)
         answer = request.answer if request.answer and request.answer.strip() else ""
-        texts = {"request": request_text, "answer": answer}
+        texts = {"request": request_text, "answer": answer, "source": _sources_text(request)}
         state: dict[str, str] = {}
         questions: dict[str, dict[str, Any]] = {}
         asked: dict[str, Scan] = {}
         for scan in scans:
             if not texts.get(scan.part):
+                continue
+            if scan.granularity == "score":
+                qid = score_key(scan).replace(":", "_")
+                questions[qid] = {**_SCORE_QUESTIONS[scan.signal], "over": scan.part}
+                # Hallucination reads this key too, with the question in front; it keeps its text.
+                state.setdefault(scan.part, texts[scan.part])
+                asked[qid] = scan
                 continue
             if scan.signal == "hallucination":
                 state["source"] = source
@@ -438,6 +507,8 @@ class Vela2Dialect:
     ) -> Parsed:
         """Map Vela's ``{label, start, end, text, probability}`` spans to detected spans.
 
+        A request score is the ``noul`` of its yes/no question.
+
         The span text is taken from the part the question was asked over, so it always matches the
         offsets. Hallucination puts the label into ``category`` when the config has more than one
         criterion; personal data and toxic always do, since the label is the type or the hazard.
@@ -448,14 +519,28 @@ class Vela2Dialect:
         tag = config.signals != ("hallucination",)
         texts = {"request": _request_text(request), "answer": request.answer or ""}
         spans: list[DetectedSpan] = []
+        scores: dict[str, float] = {}
         for qid, scan in ask.asked.items():
+            if scan.granularity == "score":
+                scores[score_key(scan)] = self._parse_score(reply, qid, scan)
+                continue
             items = spans_by_question.get(qid)
             if not isinstance(items, list):
                 raise _invalid_output(f"it has no span list for the {scan.signal} question")
             criteria = ask.questions[qid]["criteria"]
             labelled = scan.signal != "hallucination" or len(criteria) > 1
             spans.extend(self._parse_spans(items, texts[scan.part], scan, criteria, labelled, tag))
-        return Parsed(spans=spans, scores={})
+        return Parsed(spans=spans, scores=scores)
+
+    @staticmethod
+    def _parse_score(reply: dict[str, Any], qid: str, scan: Scan) -> float:
+        """Return the probability of yes of a yes/no question, in ``[0, 1]``."""
+        answers = reply.get("answers")
+        answer = answers.get(qid) if isinstance(answers, dict) else None
+        value = answer.get("noul") if isinstance(answer, dict) else None
+        if not (_is_number(value) and 0.0 <= value <= 1.0):
+            raise _invalid_output(f"it has no probability in [0, 1] for the {scan.signal} question")
+        return float(value)
 
     @staticmethod
     def _parse_spans(

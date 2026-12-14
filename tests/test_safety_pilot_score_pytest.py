@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.safety_pilot.score import PilotSpan, score_spans
+from scripts.safety_pilot.score import PilotSpan, score_request_scores, score_spans
 
 
 def span(start, end, label="PERSON", part="request", source_id=None):
@@ -133,3 +133,70 @@ def test_example_f1_counts_a_row_as_flagged_when_it_has_any_predicted_span():
 
 def test_example_f1_is_zero_when_no_row_has_gold_or_predictions():
     assert score_spans([[], []], [[], []]).example_f1 == 0.0
+
+
+# -- request scores: AUROC and F1 ----------------------------------------------------------
+
+
+def test_a_score_that_ranks_every_positive_above_every_negative_has_auroc_one():
+    scores = score_request_scores([True, True, False, False], [0.9, 0.7, 0.3, 0.1])
+
+    assert scores.auroc == 1.0
+
+
+def test_a_score_that_ranks_every_positive_below_every_negative_has_auroc_zero():
+    assert score_request_scores([True, False], [0.2, 0.8]).auroc == 0.0
+
+
+def test_auroc_is_the_share_of_positive_negative_pairs_ranked_right():
+    # Pairs: (0.8, 0.6) right, (0.8, 0.2) right, (0.4, 0.6) wrong, (0.4, 0.2) right.
+    scores = score_request_scores([True, True, False, False], [0.8, 0.4, 0.6, 0.2])
+
+    assert scores.auroc == pytest.approx(0.75)
+
+
+def test_tied_scores_count_half_a_pair_in_auroc():
+    assert score_request_scores([True, False], [0.5, 0.5]).auroc == pytest.approx(0.5)
+
+
+def test_auroc_is_undefined_without_both_classes():
+    assert score_request_scores([True, True], [0.9, 0.8]).auroc is None
+    assert score_request_scores([False, False], [0.9, 0.8]).auroc is None
+
+
+def test_f1_is_taken_at_the_threshold_with_a_score_at_it_counting_as_positive():
+    gold = [True, True, False, False, False]
+    scores = score_request_scores(gold, [0.9, 0.3, 0.5, 0.4, 0.1])
+
+    # Predicted positive: 0.9 (hit) and 0.5 (false alarm). One of two positives is found.
+    assert scores.precision == pytest.approx(0.5)
+    assert scores.recall == pytest.approx(0.5)
+    assert scores.f1 == pytest.approx(0.5)
+
+
+def test_a_different_threshold_changes_f1_but_not_auroc():
+    gold = [True, True, False, False]
+    values = [0.9, 0.6, 0.55, 0.1]
+
+    default = score_request_scores(gold, values)
+    strict = score_request_scores(gold, values, threshold=0.8)
+
+    assert default.auroc == strict.auroc == 1.0
+    assert (default.precision, default.recall) == (pytest.approx(2 / 3), 1.0)
+    assert (strict.precision, strict.recall) == (1.0, 0.5)
+
+
+def test_the_row_counts_are_reported():
+    scores = score_request_scores([True, False, False], [0.9, 0.2, 0.1])
+
+    assert (scores.rows, scores.positives) == (3, 1)
+
+
+def test_f1_is_zero_when_nothing_is_predicted_positive_or_nothing_is_positive():
+    assert score_request_scores([True, False], [0.1, 0.2]).f1 == 0.0
+    assert score_request_scores([False, False], [0.9, 0.8]).f1 == 0.0
+
+
+def test_request_scores_need_one_gold_per_score():
+    with pytest.raises(ValueError, match="2 gold rows but 1 scores"):
+        score_request_scores([True, False], [0.5])

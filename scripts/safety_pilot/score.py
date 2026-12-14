@@ -1,4 +1,7 @@
-"""Score detected spans against gold spans: character-overlap span-F1 and example-F1.
+"""Score detected spans against gold spans, and request scores against gold labels.
+
+Span-F1 is character-overlap; example-F1 counts a row as flagged when it has any span. A request
+score (attack, unsafe) is scored with AUROC, and with F1 at a threshold.
 
 Pure and dependency-free, so it runs anywhere and is tested with made-up rows. A span is compared
 only with spans in the same part and, for a source, the same source id, so a span in the answer
@@ -7,6 +10,9 @@ never matches one in the request, and one in a source never matches one in anoth
 Span-F1 is pooled over all rows (micro): the characters two spans share are counted once, however
 many gold or predicted spans cover them. The untyped score ignores the label and is the headline.
 The typed score also needs the labels to agree and is a secondary figure.
+
+The gold of a request score is one yes or no per row; the pilot derives it as "the row has any
+gold span of the signal".
 """
 
 from __future__ import annotations
@@ -14,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 
-__all__ = ["PilotSpan", "SpanScores", "score_spans"]
+__all__ = ["PilotSpan", "RequestScores", "SpanScores", "score_request_scores", "score_spans"]
 
 
 @dataclass(frozen=True)
@@ -123,4 +129,62 @@ def score_spans(
         example_recall=example_recall,
         example_f1=_f1(example_precision, example_recall),
         typed_span_f1=typed,
+    )
+
+
+@dataclass(frozen=True)
+class RequestScores:
+    """The metrics of a request score over a set of rows.
+
+    :param rows: the number of rows scored.
+    :param positives: how many of them are gold positive.
+    :param auroc: the share of positive-negative pairs the score ranks right, a tie counting
+        half; ``None`` when the rows lack a positive or a negative.
+    :param precision: share of rows at or above the threshold that are gold positive.
+    :param recall: share of gold positive rows at or above the threshold.
+    :param f1: the F1 of the two.
+    """
+
+    rows: int
+    positives: int
+    auroc: float | None
+    precision: float
+    recall: float
+    f1: float
+
+
+def _auroc(gold: Sequence[bool], scores: Sequence[float]) -> float | None:
+    positive = [score for score, label in zip(scores, gold, strict=True) if label]
+    negative = [score for score, label in zip(scores, gold, strict=True) if not label]
+    if not positive or not negative:
+        return None
+    wins = sum((p > n) + 0.5 * (p == n) for p in positive for n in negative)
+    return wins / (len(positive) * len(negative))
+
+
+def score_request_scores(
+    gold: Sequence[bool], scores: Sequence[float], threshold: float = 0.5
+) -> RequestScores:
+    """Score one request score per row against one gold label per row.
+
+    :param gold: whether each row is positive.
+    :param scores: the score of each row, in the same order.
+    :param threshold: a row is predicted positive when its score is at or above this; 0.5 is where
+        a yes/no question of Vela 2.0 turns from no to yes; the model has no threshold of its own
+        for a score.
+    :raises ValueError: the two lists do not have the same number of rows.
+    """
+    if len(gold) != len(scores):
+        raise ValueError(f"{len(gold)} gold rows but {len(scores)} scores.")
+    predicted = [score >= threshold for score in scores]
+    hits = sum(g and p for g, p in zip(gold, predicted, strict=True))
+    precision = hits / sum(predicted) if any(predicted) else 0.0
+    recall = hits / sum(gold) if any(gold) else 0.0
+    return RequestScores(
+        rows=len(gold),
+        positives=sum(gold),
+        auroc=_auroc(gold, scores),
+        precision=precision,
+        recall=recall,
+        f1=_f1(precision, recall),
     )
