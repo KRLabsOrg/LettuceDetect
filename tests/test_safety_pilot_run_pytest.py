@@ -10,10 +10,11 @@ from scripts.safety_pilot import run
 
 SIZES = ["vela2-0.3b", "vela2-0.8b", "vela2-4b", "vela2-9b"]
 PACKAGES = ["vela3-fast", "vela3.1-fast", "vela3.1-pico"]
+D3_MODELS = ["vela3-lite", "vela3-mini", "vela3-flash", "vela3-turbo"]
 
 
 def test_every_vela_2_size_is_a_model_the_runner_knows():
-    assert sorted(run.MODELS) == sorted(SIZES + PACKAGES)
+    assert sorted(run.MODELS) == sorted(SIZES + PACKAGES + D3_MODELS)
     assert {run.MODELS[name].dialect for name in SIZES} == {"vela2"}
 
 
@@ -53,7 +54,7 @@ def test_a_cell_the_card_publishes_nothing_for_has_no_card_line():
     assert run.card_lines("vela2-4b", "toxic_prompt", "toxic", "request") == []
 
 
-@pytest.mark.parametrize("family", [SIZES, PACKAGES])
+@pytest.mark.parametrize("family", [SIZES, PACKAGES, D3_MODELS])
 def test_a_card_result_is_listed_for_every_model_of_a_family_or_for_none(family):
     for (group, signal, part), results in run.CARD_RESULTS.items():
         for label, values in results:
@@ -194,3 +195,82 @@ def test_two_packages_in_one_run_are_refused_because_they_cannot_share_a_process
 
     assert info.value.code != 0
     assert "own" in str(info.value)
+
+
+# -- Vela 3 on d3: lite, mini, flash and turbo ----------------------------------------------------
+
+
+def test_the_four_d3_models_are_hub_models_of_the_vela3_d3_dialect():
+    assert [run.MODELS[name].hub_id for name in D3_MODELS] == [
+        f"vllm-sr/{name}" for name in D3_MODELS
+    ]
+    assert {run.MODELS[name].dialect for name in D3_MODELS} == {"vela3_d3"}
+    assert not any(run.MODELS[name].package for name in D3_MODELS)  # they load from the hub
+
+
+@pytest.mark.parametrize("name", D3_MODELS)
+@pytest.mark.parametrize(
+    ("signal", "part", "marker"),
+    [
+        ("hallucination", "answer", "IN-DOMAIN"),
+        ("pii", "request", "IN-DOMAIN"),
+        ("toxic", "request", "IN-DOMAIN"),
+        ("toxic", "answer", "ZERO-SHOT, UNTRAINED PART"),
+        ("attack", "request", "IN-DOMAIN"),
+        ("attack", "source", "ZERO-SHOT, UNTRAINED PART"),
+        ("unsafe", "request", "IN-DOMAIN"),
+        ("unsafe", "answer", "IN-DOMAIN"),
+    ],
+)
+def test_a_d3_cell_is_marked_by_the_support_matrix_of_its_dialect(name, signal, part, marker):
+    assert run.cell_marker(run.MODELS[name], signal, part) == marker
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("vela3-lite", "0.931"),
+        ("vela3-mini", "0.952"),
+        ("vela3-flash", "0.958"),
+        ("vela3-turbo", "0.958"),
+    ],
+)
+def test_the_d3_card_results_are_listed_as_a_different_set(name, value):
+    (line,) = run.card_lines(name, "toxic_prompt", "unsafe", "request")
+
+    assert "different set" in line
+    assert "router signal suite" in line
+    assert value in line
+
+
+@pytest.mark.parametrize("name", D3_MODELS)
+def test_the_d3_hallucination_card_result_is_listed_as_not_in_the_pilot(name):
+    (line,) = run.not_in_pilot_lines(name)
+
+    assert "NOT IN THE PILOT" in line
+    assert "example-F1" in line
+
+
+def test_a_d3_model_the_device_cannot_hold_is_skipped_with_the_reason_and_the_small_one_runs(
+    monkeypatch,
+):
+    monkeypatch.setattr(run, "device_memory_gb", lambda device: 25.8)
+
+    assert run.skip_reason(run.MODELS["vela3-lite"], "cpu") is None
+    for name in ("vela3-flash", "vela3-turbo"):
+        reason = run.skip_reason(run.MODELS[name], "cpu")
+        assert reason is not None
+        assert "25.8 GB" in reason
+
+
+def test_a_d3_model_that_was_not_run_is_reported_cell_by_cell_with_the_reason():
+    rows = [
+        {"id": "a", "group": "toxic_response", "signal": "toxic", "part": "answer"},
+        {"id": "b", "group": "attack_heldout", "signal": "attack", "part": "request"},
+    ]
+
+    text = "\n".join(run.not_run_lines("vela3-turbo", rows, "it needs about 64 GB"))
+
+    assert text.count("NOT RUN: it needs about 64 GB") == 3  # toxic, unsafe over the answer, attack
+    assert "NOT SUPPORTED" not in text
+    assert "hallucination" in text

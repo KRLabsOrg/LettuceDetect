@@ -59,6 +59,7 @@ vela = [
     "transformers>=5.17",
     "safetensors",
     "tokenizers",
+    "accelerate",
 ]
 docs = [
     "mkdocs-material>=9.0",

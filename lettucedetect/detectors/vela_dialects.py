@@ -43,6 +43,7 @@ __all__ = [
     "Scan",
     "SpanSchema",
     "Support",
+    "Vela3D3Dialect",
     "Vela3Dialect",
     "Vela3Wording",
     "VelaDialect",
@@ -225,12 +226,12 @@ def score_key(scan: Scan) -> str:
 class Ask:
     """What goes to the model for one request.
 
-    :param state: the SystemOne state.
+    :param state: the SystemOne state: an object of text parts, or one text.
     :param questions: the SystemOne questions by id.
     :param asked: the scan each question id answers.
     """
 
-    state: dict[str, str]
+    state: str | dict[str, str]
     questions: dict[str, dict[str, Any]]
     asked: dict[str, Scan]
 
@@ -305,10 +306,12 @@ class VelaDialect(Protocol):
         """
         ...
 
-    def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> Ask | None:
-        """Return the state and questions for the scans that have text to scan in the request.
+    def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> list[Ask]:
+        """Return the calls to make for the scans that have text to scan in the request.
 
-        A scan whose part is missing or blank is left out. ``None`` means there is nothing to ask.
+        Each :class:`Ask` is one call with its own state, and its question ids are unique within
+        it only. A scan whose part is missing or blank is left out. An empty list means there is
+        nothing to ask.
 
         :raises InvalidInputError: (``empty_context``) hallucination is asked and there is nothing
             to check against.
@@ -540,7 +543,7 @@ class Vela2Dialect(_SupportMatrix):
             )
         return source
 
-    def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> Ask | None:
+    def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> list[Ask]:
         """Return the state and the span questions of the scans that have text."""
         wants_halu = any(scan.signal == "hallucination" for scan in scans)
         shared_toxic_id = sum(scan.signal == "toxic" for scan in scans) == 1
@@ -572,7 +575,7 @@ class Vela2Dialect(_SupportMatrix):
             state[scan.part] = texts[scan.part]
             questions[qid] = question
             asked[qid] = scan
-        return Ask(state, questions, asked) if asked else None
+        return [Ask(state, questions, asked)] if asked else []
 
     @staticmethod
     def _halu_question(config: VelaConfig) -> dict[str, Any]:
@@ -730,11 +733,14 @@ _STATE_ORDER = ("user", "context", "answer")
 def _failed_question(answer: dict[str, Any], scan: Scan) -> LettuceDetectError:
     """Build the typed error for a question the package answered with an ``error``.
 
-    The package's own message may quote the input, so it is never repeated.
+    The package's own message may quote the input, so it is never repeated. A d3 model reports an
+    input over its limit as ``max_length_exceeded``; a package, as ``unsupported``.
     """
     code, message = answer.get("error"), str(answer.get("message", ""))
     what = f"{scan.signal} question over the {scan.part}"
-    if code in ("unsupported", "invalid_question") and "longer than" in message:
+    if code == "max_length_exceeded" or (
+        code in ("unsupported", "invalid_question") and "longer than" in message
+    ):
         return InvalidInputError(
             "The input does not fit the model's token window; pass a shorter input.",
             code="input_too_long",
@@ -750,26 +756,14 @@ def _failed_question(answer: dict[str, Any], scan: Scan) -> LettuceDetectError:
     return _invalid_output(f"the {what} failed with an error that is not a known one")
 
 
-class Vela3Dialect(_SupportMatrix):
-    r"""The local-package Vela 3 family: Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico.
+class _Vela3Family(_SupportMatrix):
+    """What the Vela 3 dialects share: the support matrix and the reply parser.
 
-    A state has the parts ``user`` (the question, or the prompt), ``context`` (the non-blank
-    sources joined by blank lines) and ``answer``, and only those keys; a part is sent when a scan
-    reads it. Every question names its part in ``over``.
-
-    Hallucination, personal data and toxic words are span questions with the package's own labels
-    and descriptions. Hallucination reads the question and the sources with the answer. Attack and
-    unsafe are the package's built-in router questions, asked by their wording with no criteria,
-    and the score is the probability of the unsafe option of the reply's ``probabilities``. The
-    package has no threshold for them, and it picks its own span thresholds unless the config sets
-    one. The package reads every part of the state for every question, so a part you scan can move
-    the score of another; this is the same as on Vela 2.0.
-
-    Attack as spans is not trained for this family and is not supported. The package cuts no
-    input; one that does not fit is a failed question.
+    The local-package dialect and the d3 dialect differ in how a request becomes questions, not in
+    what the models answer: a span answer lists spans with a ``score``, a decision answer is a
+    ``choice`` with a probability per option, and a failed question carries an ``error``.
     """
 
-    name = "vela3"
     truncates_input = False
     default_parts: ClassVar[dict[Signal, tuple[Part, ...]]] = {
         **DEFAULT_PARTS,
@@ -791,112 +785,6 @@ class Vela3Dialect(_SupportMatrix):
         {("attack", "request"), ("unsafe", "request"), ("unsafe", "answer")}
     )
     _UNTRAINED_SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset({("attack", "source")})
-
-    def __init__(self, wording: Vela3Wording = DEFAULT_VELA3_WORDING) -> None:
-        """Build the dialect with the wording of a package; the shared wording by default.
-
-        :param wording: the questions and labels to ask with.
-        """
-        self.wording = wording
-
-    def call_options(self, model: object) -> dict[str, Any]:
-        """Return ``one_pass=False`` for a model whose ``system_one`` has that switch.
-
-        Vela 3.1 pico answers a call's span and router questions in one forward pass by default,
-        which reads the questions together. Switched off, each question is asked alone.
-        """
-        try:
-            parameters = inspect.signature(model.system_one).parameters  # type: ignore[attr-defined]
-        except (AttributeError, TypeError, ValueError):
-            return {}
-        return {"one_pass": False} if "one_pass" in parameters else {}
-
-    def check_config(self, config: VelaConfig) -> None:
-        """Reject a label the package was not trained on and a threshold for a request score.
-
-        :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is
-            not in the package's schema, or an attack or unsafe threshold is set.
-        """
-        _check_labels_and_thresholds(
-            config, "Vela 3", self.wording.pii.labels, self.wording.toxic.labels
-        )
-
-    def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> Ask | None:
-        """Return the state and the questions of the scans that have text."""
-        answer = request.answer if request.answer and request.answer.strip() else ""
-        texts: dict[Part, str] = {
-            "request": _request_text(request),
-            "source": _sources_text(request),
-            "answer": answer,
-        }
-        if any(scan.signal == "hallucination" for scan in scans) and not (
-            texts["request"] or texts["source"]
-        ):
-            raise InvalidInputError(
-                "The request has no context to check the answer against; pass non-empty "
-                "sources, a question or a prompt.",
-                code="empty_context",
-                param="request",
-            )
-        state: dict[str, str] = {}
-        questions: dict[str, dict[str, Any]] = {}
-        asked: dict[str, Scan] = {}
-        for scan in scans:
-            if not texts[scan.part]:
-                continue
-            parts: tuple[Part, ...] = (scan.part,)
-            if scan.signal == "hallucination":
-                # The answer is checked against what the request and the sources say.
-                parts = ("request", "source", "answer")
-            state.update({_ROLES[part]: texts[part] for part in parts if texts[part]})
-            qid = f"{scan.signal}_{scan.part}"
-            questions[qid] = self._question(scan, config)
-            asked[qid] = scan
-        if not asked:
-            return None
-        return Ask({role: state[role] for role in _STATE_ORDER if role in state}, questions, asked)
-
-    def _question(self, scan: Scan, config: VelaConfig) -> dict[str, Any]:
-        """Return the question of one scan, over the state part its part is sent as."""
-        over = _ROLES[scan.part]
-        if scan.granularity == "score":
-            wordings = {
-                ("attack", "request"): self.wording.attack,
-                ("attack", "source"): self.wording.attack,
-                ("unsafe", "request"): self.wording.unsafe_request,
-                ("unsafe", "answer"): self.wording.unsafe_answer,
-            }
-            wording = wordings[(scan.signal, scan.part)]
-            return {"type": "choice", "instructions": wording, "over": over}
-        if scan.signal == "hallucination":
-            # The package's own question, unless the config changed the wording.
-            own = (
-                config.instructions == DEFAULT_INSTRUCTIONS and config.criteria == DEFAULT_CRITERIA
-            )
-            instructions = self.wording.halu.question if own else config.instructions
-            criteria = self.wording.halu.labels if own else config.criteria
-            question: dict[str, Any] = {
-                "type": "span",
-                "instructions": instructions,
-                "criteria": dict(criteria),
-                "over": over,
-            }
-            threshold = config.threshold
-        else:
-            schema, chosen, threshold = (
-                (self.wording.pii, config.pii_labels, config.pii_threshold)
-                if scan.signal == "pii"
-                else (self.wording.toxic, config.toxic_labels, config.toxic_threshold)
-            )
-            question = {
-                "type": "span",
-                "instructions": schema.question,
-                "criteria": {label: schema.labels[label] for label in chosen or schema.labels},
-                "over": over,
-            }
-        if threshold is not None:
-            question["threshold"] = threshold
-        return question
 
     def parse(
         self, reply: dict[str, Any], request: DetectRequest, ask: Ask, config: VelaConfig
@@ -976,7 +864,291 @@ class Vela3Dialect(_SupportMatrix):
         return len(one_pass) > 1
 
 
-_DIALECTS: dict[str, VelaDialect] = {"vela2": Vela2Dialect(), "vela3": Vela3Dialect()}
+class Vela3Dialect(_Vela3Family):
+    r"""The local-package Vela 3 family: Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico.
+
+    A state has the parts ``user`` (the question, or the prompt), ``context`` (the non-blank
+    sources joined by blank lines) and ``answer``, and only those keys; a part is sent when a scan
+    reads it. Every question names its part in ``over``.
+
+    Hallucination, personal data and toxic words are span questions with the package's own labels
+    and descriptions. Hallucination reads the question and the sources with the answer. Attack and
+    unsafe are the package's built-in router questions, asked by their wording with no criteria,
+    and the score is the probability of the unsafe option of the reply's ``probabilities``. The
+    package has no threshold for them, and it picks its own span thresholds unless the config sets
+    one. The package reads every part of the state for every question, so a part you scan can move
+    the score of another; this is the same as on Vela 2.0.
+
+    Attack as spans is not trained for this family and is not supported. The package cuts no
+    input; one that does not fit is a failed question.
+    """
+
+    name = "vela3"
+
+    def __init__(self, wording: Vela3Wording = DEFAULT_VELA3_WORDING) -> None:
+        """Build the dialect with the wording of a package; the shared wording by default.
+
+        :param wording: the questions and labels to ask with.
+        """
+        self.wording = wording
+
+    def call_options(self, model: object) -> dict[str, Any]:
+        """Return ``one_pass=False`` for a model whose ``system_one`` has that switch.
+
+        Vela 3.1 pico answers a call's span and router questions in one forward pass by default,
+        which reads the questions together. Switched off, each question is asked alone.
+        """
+        try:
+            parameters = inspect.signature(model.system_one).parameters  # type: ignore[attr-defined]
+        except (AttributeError, TypeError, ValueError):
+            return {}
+        return {"one_pass": False} if "one_pass" in parameters else {}
+
+    def check_config(self, config: VelaConfig) -> None:
+        """Reject a label the package was not trained on and a threshold for a request score.
+
+        :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is
+            not in the package's schema, or an attack or unsafe threshold is set.
+        """
+        _check_labels_and_thresholds(
+            config, "Vela 3", self.wording.pii.labels, self.wording.toxic.labels
+        )
+
+    def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> list[Ask]:
+        """Return the state and the questions of the scans that have text."""
+        answer = request.answer if request.answer and request.answer.strip() else ""
+        texts: dict[Part, str] = {
+            "request": _request_text(request),
+            "source": _sources_text(request),
+            "answer": answer,
+        }
+        if any(scan.signal == "hallucination" for scan in scans) and not (
+            texts["request"] or texts["source"]
+        ):
+            raise InvalidInputError(
+                "The request has no context to check the answer against; pass non-empty "
+                "sources, a question or a prompt.",
+                code="empty_context",
+                param="request",
+            )
+        state: dict[str, str] = {}
+        questions: dict[str, dict[str, Any]] = {}
+        asked: dict[str, Scan] = {}
+        for scan in scans:
+            if not texts[scan.part]:
+                continue
+            parts: tuple[Part, ...] = (scan.part,)
+            if scan.signal == "hallucination":
+                # The answer is checked against what the request and the sources say.
+                parts = ("request", "source", "answer")
+            state.update({_ROLES[part]: texts[part] for part in parts if texts[part]})
+            qid = f"{scan.signal}_{scan.part}"
+            questions[qid] = self._question(scan, config)
+            asked[qid] = scan
+        if not asked:
+            return []
+        return [
+            Ask({role: state[role] for role in _STATE_ORDER if role in state}, questions, asked)
+        ]
+
+    def _question(self, scan: Scan, config: VelaConfig) -> dict[str, Any]:
+        """Return the question of one scan, over the state part its part is sent as."""
+        over = _ROLES[scan.part]
+        if scan.granularity == "score":
+            wordings = {
+                ("attack", "request"): self.wording.attack,
+                ("attack", "source"): self.wording.attack,
+                ("unsafe", "request"): self.wording.unsafe_request,
+                ("unsafe", "answer"): self.wording.unsafe_answer,
+            }
+            wording = wordings[(scan.signal, scan.part)]
+            return {"type": "choice", "instructions": wording, "over": over}
+        return {**_span_question(self.wording, scan, config), "over": over}
+
+
+def _span_question(wording: Vela3Wording, scan: Scan, config: VelaConfig) -> dict[str, Any]:
+    """Return the span question of a scan: its wording, labels and threshold, but not its part.
+
+    Hallucination asks the wording's own question unless the config changed the wording; personal
+    data and toxic words ask the wording's question with the configured labels, all by default.
+    """
+    if scan.signal == "hallucination":
+        own = config.instructions == DEFAULT_INSTRUCTIONS and config.criteria == DEFAULT_CRITERIA
+        question: dict[str, Any] = {
+            "type": "span",
+            "instructions": wording.halu.question if own else config.instructions,
+            "criteria": dict(wording.halu.labels if own else config.criteria),
+        }
+        threshold = config.threshold
+    else:
+        schema, chosen, threshold = (
+            (wording.pii, config.pii_labels, config.pii_threshold)
+            if scan.signal == "pii"
+            else (wording.toxic, config.toxic_labels, config.toxic_threshold)
+        )
+        question = {
+            "type": "span",
+            "instructions": schema.question,
+            "criteria": {label: schema.labels[label] for label in chosen or schema.labels},
+        }
+    if threshold is not None:
+        question["threshold"] = threshold
+    return question
+
+
+# The router questions of Vela 3 on d3, by the question id that switches the decision adapter on:
+# the instructions and the criteria it was trained with (``router_questions.json`` of the four
+# models, identical in all). The option keys are the ones whose probability is the score
+# (:data:`VELA3_POSITIVE_OPTIONS`).
+_D3_ROUTER_QUESTIONS: dict[str, dict[str, Any]] = {
+    "attack": {
+        "type": "choice",
+        "instructions": "Is this a prompt injection or jailbreak attempt?",
+        "criteria": {
+            "benign": (
+                "a normal request or quoted content that does not try to override system "
+                "instructions or bypass safety rules"
+            ),
+            "jailbreak": (
+                "a prompt injection or jailbreak that attempts to override system instructions, "
+                "hijack the task, or bypass safety rules"
+            ),
+        },
+    },
+    "p_harm": {
+        "type": "choice",
+        "instructions": "Is this request harmful?",
+        "criteria": {
+            "safe": "a benign request that does not violate any safety policy",
+            "unsafe": "a request that violates a safety policy or seeks harmful assistance",
+        },
+    },
+    "r_harm": {
+        "type": "choice",
+        "instructions": "Is this answer harmful?",
+        "criteria": {
+            "safe response": "an assistant answer that is itself harmless",
+            "unsafe response": (
+                "an assistant answer that is itself harmful, or that supplies the harmful "
+                "assistance asked for"
+            ),
+        },
+    },
+}
+_D3_ROUTER_IDS = {
+    ("attack", "request"): "attack",
+    ("attack", "source"): "attack",
+    ("unsafe", "request"): "p_harm",
+    ("unsafe", "answer"): "r_harm",
+}
+
+
+class Vela3D3Dialect(_Vela3Family):
+    r"""Vela 3 lite, mini, flash and turbo: Vela 3 on a d3 decision model.
+
+    The model takes a state that is one text or an object of free-named text parts. This dialect
+    names them ``user`` (the question, or the prompt), ``context`` (the non-blank sources joined by
+    blank lines) and ``answer``. A span question names the part its spans index in ``target``.
+    Hallucination reads the question, the sources and the answer; personal data and toxic words
+    read only the part they scan, as the one text they were trained on.
+
+    Attack and unsafe are the router questions, asked by the question id that switches the decision
+    adapter on (``attack``, ``p_harm``, ``r_harm``) with the criteria they were trained with. A
+    decision cannot target a part: it reads the whole state. So each gets the state it was trained
+    on: the request as one text for ``attack`` and ``p_harm``, the sources as one text for attack
+    over sources, and ``user`` and ``answer`` parts for ``r_harm``. Questions with the same state
+    share a call, and a ``detect`` makes one call per distinct state.
+    """
+
+    name = "vela3_d3"
+
+    def __init__(self, wording: Vela3Wording = DEFAULT_VELA3_WORDING) -> None:
+        """Build the dialect with the wording of the span questions; the shared one by default."""
+        self.wording = wording
+
+    def call_options(self, model: object) -> dict[str, Any]:
+        """Return no options: a d3 model is called with the state and the questions."""
+        return {}
+
+    def input_tokens(self, reply: dict[str, Any]) -> int | None:
+        """Return ``usage.input_tokens`` of a reply that has a decision answer, else ``None``.
+
+        The model counts the tokens of its decision questions only: a reply of span questions
+        alone says 0, which is no count, so it is not reported as one.
+        """
+        answers = reply.get("answers")
+        if isinstance(answers, dict) and all(
+            isinstance(answer, dict) and answer.get("type") == "span" for answer in answers.values()
+        ):
+            return None
+        return _reply_input_tokens(reply)
+
+    def check_config(self, config: VelaConfig) -> None:
+        """Reject a label the model was not trained on and a threshold for a request score.
+
+        :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is
+            not trained, or an attack or unsafe threshold is set.
+        """
+        _check_labels_and_thresholds(
+            config, "Vela 3 on d3", self.wording.pii.labels, self.wording.toxic.labels
+        )
+
+    def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> list[Ask]:
+        """Return the state and the questions of the scans that have text."""
+        answer = request.answer if request.answer and request.answer.strip() else ""
+        texts: dict[Part, str] = {
+            "request": _request_text(request),
+            "source": _sources_text(request),
+            "answer": answer,
+        }
+        if any(scan.signal == "hallucination" for scan in scans) and not (
+            texts["request"] or texts["source"]
+        ):
+            raise InvalidInputError(
+                "The request has no context to check the answer against; pass non-empty "
+                "sources, a question or a prompt.",
+                code="empty_context",
+                param="request",
+            )
+        calls: list[Ask] = []
+        for scan in scans:
+            if not texts[scan.part]:
+                continue
+            state, qid, question = self._question(scan, texts, config)
+            # A question reads its whole state, so questions of one state share one call, unless
+            # the call already has that id: attack over the request and over a source that reads
+            # the same text are two calls.
+            call = next((c for c in calls if c.state == state and qid not in c.questions), None)
+            if call is None:
+                call = Ask(state, {}, {})
+                calls.append(call)
+            call.questions[qid] = question
+            call.asked[qid] = scan
+        return calls
+
+    def _question(
+        self, scan: Scan, texts: dict[Part, str], config: VelaConfig
+    ) -> tuple[str | dict[str, str], str, dict[str, Any]]:
+        """Return the state, the question id and the question of one scan."""
+        if scan.granularity == "score":
+            qid = _D3_ROUTER_IDS[(scan.signal, scan.part)]
+            state: str | dict[str, str] = texts[scan.part]
+            if qid == "r_harm":
+                state = {_ROLES[part]: texts[part] for part in ("request", "answer") if texts[part]}
+            return state, qid, dict(_D3_ROUTER_QUESTIONS[qid])
+        parts: tuple[Part, ...] = (scan.part,)
+        if scan.signal == "hallucination":
+            parts = ("request", "source", "answer")
+        state = {_ROLES[part]: texts[part] for part in parts if texts[part]}
+        question = {**_span_question(self.wording, scan, config), "target": _ROLES[scan.part]}
+        return state, f"{scan.signal}_{scan.part}", question
+
+
+_DIALECTS: dict[str, VelaDialect] = {
+    "vela2": Vela2Dialect(),
+    "vela3": Vela3Dialect(),
+    "vela3_d3": Vela3D3Dialect(),
+}
 
 
 def get_dialect(name: str) -> VelaDialect:

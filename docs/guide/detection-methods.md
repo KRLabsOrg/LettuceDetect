@@ -179,20 +179,20 @@ Every span says which `signal` it belongs to and which `part` its offsets index:
 
 **Support matrix.** Each cell is *trained* (the model was trained and documented for it), *untrained* (the model answers, but nobody trained or evaluated it for that part) or *unsupported*. An unsupported combination raises `ConfigurationError` (`unsupported_signal`) when the detector is built. An untrained one raises it too (`untrained_part`), unless you set `allow_untrained=True`; then every result carries a warning with the code `untrained_part` that names the signal and the part, and its scores are zero-shot.
 
-| Signal | Part | Granularity | 0.3B | 0.8B | 4B | 9B | Vela 3 fast | 3.1 fast | 3.1 pico |
-|---|---|---|---|---|---|---|---|---|---|
-| hallucination | answer | span | trained | trained | trained | trained | trained | trained | trained |
-| pii | request | span | trained | trained | trained | trained | trained | trained | trained |
-| pii | answer | span | trained | trained | trained | trained | untrained | untrained | untrained |
-| toxic | request | span | untrained | untrained | untrained | untrained | trained | trained | trained |
-| toxic | answer | span | trained | trained | trained | trained | untrained | untrained | untrained |
-| attack | request | span | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
-| attack | request | request score | trained | trained | trained | trained | trained | trained | trained |
-| attack | source | request score | untrained | untrained | untrained | untrained | untrained | untrained | untrained |
-| unsafe | request | request score | trained | trained | trained | trained | trained | trained | trained |
-| unsafe | answer | request score | unsupported | unsupported | unsupported | unsupported | trained | trained | trained |
+| Signal | Part | Granularity | 0.3B | 0.8B | 4B | 9B | Vela 3 fast | 3.1 fast | 3.1 pico | Vela 3 lite | Vela 3 mini | Vela 3 flash | Vela 3 turbo |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| hallucination | answer | span | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
+| pii | request | span | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
+| pii | answer | span | trained | trained | trained | trained | untrained | untrained | untrained | untrained | untrained | untrained | untrained |
+| toxic | request | span | untrained | untrained | untrained | untrained | trained | trained | trained | trained | trained | trained | trained |
+| toxic | answer | span | trained | trained | trained | trained | untrained | untrained | untrained | untrained | untrained | untrained | untrained |
+| attack | request | span | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported |
+| attack | request | request score | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
+| attack | source | request score | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained |
+| unsafe | request | request score | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
+| unsafe | answer | request score | unsupported | unsupported | unsupported | unsupported | trained | trained | trained | trained | trained | trained | trained |
 
-The four Vela 2.0 sizes share one dialect, and so do the three Vela 3 models, so each family shares its columns; a model that gains or loses training for a cell gets its own entry. Unsafe over the answer is unsupported on every Vela 2.0 size. Attack as spans is not trained on any of them, and `VelaConfig` has no option to ask it; the row is the matrix's statement that a dialect which does would reject it.
+The four Vela 2.0 sizes share one dialect, and so do the three Vela 3 packages and, with the same cells, the four Vela 3 models on d3 (lite, mini, flash, turbo), so each family shares its columns; a model that gains or loses training for a cell gets its own entry. Unsafe over the answer is unsupported on every Vela 2.0 size. Attack as spans is not trained on any of them, and `VelaConfig` has no option to ask it; the row is the matrix's statement that a dialect which does would reject it.
 
 On Vela 2.0 personal data is asked once per part, as `pii_request` and `pii_answer`, and the model applies its own length-dependent threshold for the 17 trained types unless you set `pii_threshold`. For safety signals the question or prompt is sent twice: once in the context the hallucination question was trained on and once as the request that personal data is asked over. Read request and answer spans as separate results.
 
@@ -254,6 +254,30 @@ detector = VelaDetector.from_server(
 **Errors.** The server answers a question over its input limit with a 422 whose detail says the input is "longer than the maximum model length", which raises `InvalidInputError` (`input_too_long`). A 422 that lists failed questions (`invalid_questions`) raises `ConfigurationError` (`unsupported_signal`), or `input_too_long` when a listed reason says the input is too long. The server's messages can quote the input, so they are never repeated.
 
 **Grouped span questions.** Pico answers a call's span questions in one forward pass, which reads them together, and the server cannot switch that off. A reply that shows two or more span questions answered in one pass adds the `grouped_span_pass` warning to the result. Set `VelaConfig(split_span_questions=True)` to send one call per span question and one more for the other questions; the result then carries no such warning. It costs a pass over the input per span question, and the input tokens in `usage` are the sum over the calls. The option is off by default and works with any dialect.
+
+### Vela 3 on d3: lite, mini, flash and turbo
+
+Vela 3 lite (0.8B), mini (4B), flash (9B) and turbo (27B) are built on the d3 decision models. Unlike the local packages they are model-library models: they load with `from_pretrained` and remote code, like Vela 2.0, with the `vela3_d3` dialect, and ask every signal:
+
+```python
+from lettucedetect.detectors import VelaConfig, VelaDetector
+
+config = VelaConfig(
+    signals=("hallucination", "pii", "toxic", "attack", "unsafe"),
+    parts={"unsafe": ("request", "answer")},
+)
+detector = VelaDetector.from_pretrained(
+    "vllm-sr/vela3-lite", revision="<commit>", dialect="vela3_d3", config=config
+)
+```
+
+**Loading.** The model's code runs in your process (`trust_remote_code=True`), so pin `revision` to a commit you have reviewed. Loading downloads the model's base model at a revision the model pins itself: 1.7 GB (lite), 9.1 GB (mini), 16.8 GB (flash) and 52.2 GB (turbo), plus 0.2, 1.1, 4.0 and 6.2 GB of adapters. It needs `transformers>=5.17` and `accelerate`, which `lettucedetect[vela]` installs, and raises `ConfigurationError` (`missing_dependency`) otherwise, before anything is downloaded. The model places its base model on `device` itself (CUDA when there is one, else CPU), and the detector does not move it. `from_pretrained` rejects an option the dialect cannot honour before it loads.
+
+**What is sent.** The model takes a state that is one text or an object of free-named text parts. The dialect names them `user` (the question, or the prompt), `context` (the non-blank sources, joined by blank lines) and `answer`. A span question names the part its spans index in `target`. Hallucination reads the question, the sources and the answer; personal data and toxic words read only the part they scan, as the one text they were trained on. Attack and unsafe are the model's router questions: it switches its decision adapter on by the question id (`attack`, `p_harm`, `r_harm`), and the dialect asks them with the instructions and criteria they were trained with. A decision cannot target a part, it reads the whole state, so each gets the state it was trained on: the request as one text for `attack` and `p_harm`, `user` and `answer` parts for `r_harm`, and for attack over sources, the source text alone. Questions that share a state share a call, so one `detect` makes one call per distinct state (two scans that would share a state and a question id, such as attack over a request and over one source of the same text, are two calls). The model has a fourth router question, `r_refusal`, which no signal asks. `usage` reports `input_tokens` summed over the calls, but the model counts the tokens of decision questions only: a call of span questions alone reports none, and the key is absent when no call reported any, so read it as the decision questions' tokens, not the input's size. `model_version` is the commit of the model repository; the commit of the base model that the model pins is not reported.
+
+**Trained and untrained.** The cells are those of the Vela 3 packages: personal data and toxic words over the request are trained, over the answer untrained, and attack over sources is untrained, so it needs `allow_untrained=True` and then `scores` carries `attack:source` with the `untrained_part` warning. The cards of the four models do not report toxic spans. The models' files ship the 47 toxic label names and a calibrated toxic threshold (used when `toxic_threshold` is unset), but not the question text or the label descriptions: the dialect asks "Which spans are harmful?" with the 47 labels and descriptions of the Vela 3 family's `toxic` schema, so read its spans as unvalidated until the pilot confirms them. The wording of the router questions and of the personal-data and hallucination questions is the one the four models' own files ship, copied into the dialect; a revision whose files word them differently is asked with the wording of this version.
+
+**Errors.** The reply parser is the one the Vela 3 packages share, and it ignores keys it does not know (turbo adds a `reason` to the error of an invalid question). An input over the model's limit fails the question as `max_length_exceeded` and raises `InvalidInputError` (`input_too_long`); a question the model rejects raises `ConfigurationError` (`unsupported_signal`); any other failed question raises `UpstreamError` (`invalid_model_output`). The models cut no input and answer span questions one at a time, so `input_truncated` and `grouped_span_pass` are never set.
 
 ### When to choose Vela
 

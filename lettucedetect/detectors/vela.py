@@ -32,6 +32,7 @@ from lettucedetect.detectors.errors import (
     UpstreamError,
 )
 from lettucedetect.detectors.types import (
+    DetectedSpan,
     Detection,
     DetectRequest,
     Part,
@@ -67,6 +68,8 @@ _MIN_TRANSFORMERS_PACKAGE = "5.17"
 _DECODER_MODEL_TYPE = "vela2-decoder"
 _DECODER_NAME = re.compile(r"vela[-_]?2(?:\.0)?[-_]?(?:0\.8|4|9)b", re.IGNORECASE)
 _RUNTIME_PACKAGES = ("safetensors", "tokenizers")
+# The d3 base model places its weights with accelerate.
+_D3_RUNTIME_PACKAGES = (*_RUNTIME_PACKAGES, "accelerate")
 _EXTRA_HINT = "pip install 'lettucedetect[vela]'"
 
 
@@ -113,17 +116,20 @@ def _check_runtime(model_id: str) -> None:
     _require_runtime(minimum, Path(model_id).name or model_id)
 
 
-def _require_runtime(minimum: str, name: str) -> None:
+def _require_runtime(
+    minimum: str, name: str, packages: tuple[str, ...] = _RUNTIME_PACKAGES
+) -> None:
     """Raise :class:`ConfigurationError` if transformers is older than ``minimum`` or a package is missing.
 
     :param minimum: the oldest transformers ``name`` runs on.
     :param name: the model, for the message.
+    :param packages: the packages the model's code imports besides transformers.
     :raises ConfigurationError: (``missing_dependency``) transformers is too old or a package is
         not installed.
     """
     if Version(_transformers_version()) < Version(minimum):
         raise _missing_dependency(f"transformers>={minimum} for {name}")
-    for package in _RUNTIME_PACKAGES:
+    for package in packages:
         if importlib.util.find_spec(package) is None:
             raise _missing_dependency(f"the {package} package")
 
@@ -376,8 +382,10 @@ class VelaDetector(BaseDetector):
     :param model_id: id reported in ``usage``.
     :param model_version: version reported in ``usage``.
     :param dialect: the model family's dialect, named by the caller and never guessed from a
-        reply: ``"vela2"`` (Vela 2.0) or ``"vela3"`` (Vela 3 fast, Vela 3.1 fast and Vela 3.1
-        pico, with the wording they share). :meth:`from_local_package` passes a ``vela3``
+        reply: ``"vela2"`` (Vela 2.0), ``"vela3"`` (Vela 3 fast, Vela 3.1 fast and Vela 3.1
+        pico, with the wording they share) or ``"vela3_d3"`` (Vela 3 lite, mini, flash and turbo,
+        built on the d3 decision models; :meth:`from_pretrained` loads them).
+        :meth:`from_local_package` passes a ``vela3``
         dialect that holds the wording of the package it loaded.
     :raises ConfigurationError: (``invalid_config``, ``param="dialect"``) the dialect is unknown.
     """
@@ -445,8 +453,12 @@ class VelaDetector(BaseDetector):
         :param config: options, ``VelaConfig()`` when ``None``.
         :param model_version: version reported in ``usage`` for a local path. For a hub id the
             resolved commit is used and this is only the fallback.
-        :param dialect: the model family's dialect; ``"vela2"`` is the only one a hub model has.
+        :param dialect: the model family's dialect: ``"vela2"`` (Vela 2.0) or ``"vela3_d3"``
+            (Vela 3 lite, mini, flash and turbo, which are built on the d3 decision models).
             ``"vela3"`` is refused: a Vela 3 package loads with :meth:`from_local_package`.
+            A ``vela3_d3`` model downloads its base model, at a revision it pins itself, when it
+            loads: 1.7 GB (lite), 9.1 GB (mini), 16.8 GB (flash) or 52.2 GB (turbo). It needs
+            ``transformers>=5.17``. It places that base model on ``device`` itself.
         :param loader_kwargs: passed to ``AutoModel.from_pretrained``, for example ``cache_dir``.
         :raises ConfigurationError: (``missing_dependency``) the ``vela`` extra is not installed;
             (``model_load_failed``) a local model could not be loaded.
@@ -461,9 +473,18 @@ class VelaDetector(BaseDetector):
             )
         # Fail on a bad name or an option the model cannot honour before loading a model.
         _classify(get_dialect(dialect), config or VelaConfig())
-        _check_runtime(model_id)
+        on_d3 = dialect == "vela3_d3"
+        if on_d3:
+            _require_runtime(
+                _MIN_TRANSFORMERS_PACKAGE, Path(model_id).name or model_id, _D3_RUNTIME_PACKAGES
+            )
+        else:
+            _check_runtime(model_id)
         is_local = Path(model_id).is_dir()
         kwargs = {**loader_kwargs, "revision": revision, "trust_remote_code": True}
+        if on_d3:
+            device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+            kwargs["device"] = str(device)
         started = time.perf_counter()
         try:
             model = AutoModel.from_pretrained(model_id, **kwargs)
@@ -471,9 +492,12 @@ class VelaDetector(BaseDetector):
             raise _missing_dependency("a package its model code imports") from exc
         except OSError as exc:
             raise _model_load_error(model_id, is_local) from exc
-        device, _ = _finish_load(model, device, None, None, None)
-        # Vela builds its inference engine on first use; build it now so a call does not.
-        getattr(model, "vela2_engine", None)
+        if on_d3:
+            model.eval()
+        else:
+            device, _ = _finish_load(model, device, None, None, None)
+            # Vela builds its inference engine on first use; build it now so a call does not.
+            getattr(model, "vela2_engine", None)
         version = model_version
         if not is_local:
             version = _resolved_commit(model_id, kwargs) or model_version
@@ -651,8 +675,8 @@ class VelaDetector(BaseDetector):
             units["source_chars"] = sum(len(chunk.text) for chunk in request.sources)
         else:
             units["source_chars"] = len(request.prompt)
-        ask = self._dialect.ask(request, self._scans, self.config)
-        if ask is None:
+        asks = self._dialect.ask(request, self._scans, self.config)
+        if not asks:
             # Vela rejects an empty part, and there is nothing to flag in a blank one.
             logger.debug("detect skipped: there is no text to scan")
             return Detection(usage=[self._usage(units)], warnings=list(self._untrained))
@@ -666,15 +690,23 @@ class VelaDetector(BaseDetector):
                 self.model_id,
                 (started - requested) * 1000,
             )
-            replies = [
-                self._system_one(ask.state, questions) for questions in self._call_groups(ask)
+            # Each ask is a call of its own state; its questions may go as several calls.
+            sent = [
+                [self._system_one(ask.state, questions) for questions in self._call_groups(ask)]
+                for ask in asks
             ]
             scoring_ms = (time.perf_counter() - started) * 1000
 
-        reply = replies[0] if len(replies) == 1 else self._merge_replies(replies)
-        parsed = self._dialect.parse(reply, request, ask, self.config)
-        spans = parsed.spans
-        input_tokens = self._dialect.input_tokens(reply)
+        replies = [reply for group in sent for reply in group]
+        spans: list[DetectedSpan] = []
+        scores: dict[str, float] = {}
+        for ask, group in zip(asks, sent, strict=True):
+            reply = group[0] if len(group) == 1 else self._merge_replies(group)
+            parsed = self._dialect.parse(reply, request, ask, self.config)
+            spans.extend(parsed.spans)
+            scores.update(parsed.scores)
+        counts = [self._dialect.input_tokens(each) for each in replies]
+        input_tokens = None if all(n is None for n in counts) else sum(n or 0 for n in counts)
         warnings: list[ResultWarning] = list(self._untrained)
         if any(self._dialect.grouped_span_pass(each) for each in replies):
             warnings.append(_GROUPED_SPAN_PASS)
@@ -684,8 +716,9 @@ class VelaDetector(BaseDetector):
             # scores a long answer in windows whose tokens add up past it. An input that fits
             # exactly is reported too: the reply has no way to tell the two apart.
             # With split calls each call is held against the budget on its own.
-            counts = (self._dialect.input_tokens(each) or 0 for each in replies)
-            if self._dialect.truncates_input and any(n >= self.config.max_length for n in counts):
+            if self._dialect.truncates_input and any(
+                (n or 0) >= self.config.max_length for n in counts
+            ):
                 # The reply counts tokens after the cut, so the input's size is logged in chars.
                 logger.warning(
                     "input_truncated: the input was cut to max_length=%d tokens "
@@ -711,9 +744,7 @@ class VelaDetector(BaseDetector):
             any(w.code == "input_truncated" for w in warnings),
             scoring_ms,
         )
-        return Detection(
-            spans=spans, scores=parsed.scores, usage=[self._usage(units)], warnings=warnings
-        )
+        return Detection(spans=spans, scores=scores, usage=[self._usage(units)], warnings=warnings)
 
     def _call_groups(self, ask: Ask) -> list[dict[str, dict[str, Any]]]:
         """Return the questions of each ``system_one`` call: all of them in one call.

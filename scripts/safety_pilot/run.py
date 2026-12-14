@@ -4,6 +4,7 @@ Run from the repository root::
 
     python -m scripts.safety_pilot.run --models vela2-0.3b --device cpu
     python -m scripts.safety_pilot.run --models vela3.1-pico --package vela3.1-pico=<folder>
+    python -m scripts.safety_pilot.run --models vela3-lite --device cpu
 
 It loads each model, runs every pilot row of the signals the run covers through ``detect``, and
 prints one line per model and group of rows, each marked IN-DOMAIN (the model was trained on that
@@ -13,9 +14,10 @@ NOT SUPPORTED. A span signal gets untyped span-F1 (the headline),
 typed span-F1 on the signal's labels, and example-F1. A request score (attack, and unsafe on the
 safety-prompt rows) gets AUROC and F1 at 0.5, with the gold "the row has any gold span of the
 signal". The direct and the indirect attack rows are separate groups and never pooled. A model the
-device cannot hold is skipped, and the run says so. The Vela 3 models are local packages: give each
-folder with ``--package NAME=FOLDER``, or have it in the Hugging Face cache. Two packages cannot
-share a process, so a run takes one of them; run the next in its own command. Per-row
+device cannot hold is skipped, and the run says so. The Vela 3 fast and pico models are local
+packages: give each folder with ``--package NAME=FOLDER``, or have it in the Hugging Face
+cache. Two packages cannot share a process, so a run takes one of them; run the next in
+its own command. Per-row
 predictions go to ``pred-<model>.jsonl`` next to the pilot, in the ignored local data folder. Only
 the printed aggregates are for sharing: never rows, ids or the data's sources.
 """
@@ -76,9 +78,10 @@ class Model:
     package: bool = False
 
 
-# Later tickets add the other model families here. The memory is the card's FP32 parameter memory
-# (about 3, 17 and 32 GB for the Vela 2.0 decoders; 6.6 GB for the whole Vela 3 fast package, 1.91B
-# parameters for 3.1 fast, 153M for pico) plus room to read an 8K-token text.
+# The memory is the card's FP32 parameter memory (about 3, 17 and 32 GB for the Vela 2.0 decoders;
+# 6.6 GB for the whole Vela 3 fast package, 1.91B parameters for 3.1 fast, 153M for pico) plus room
+# to read an 8K-token text. The Vela 3 models on d3 hold their base model (1.7, 9.1, 16.8 and
+# 52.2 GB download) and adapters (0.2, 1.1, 4.0 and 6.2 GB), plus about 5 GB of room.
 MODELS: dict[str, Model] = {
     "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", "vela2", 2),
     "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", "vela2", 4),
@@ -87,6 +90,10 @@ MODELS: dict[str, Model] = {
     "vela3-fast": Model("vllm-sr/vela3-fast", "vela3", 10, package=True),
     "vela3.1-fast": Model("vllm-sr/vela3.1-fast", "vela3", 10, package=True),
     "vela3.1-pico": Model("vllm-sr/vela3.1-pico-150m", "vela3", 2, package=True),
+    "vela3-lite": Model("vllm-sr/vela3-lite", "vela3_d3", 7),
+    "vela3-mini": Model("vllm-sr/vela3-mini", "vela3_d3", 15),
+    "vela3-flash": Model("vllm-sr/vela3-flash", "vela3_d3", 26),
+    "vela3-turbo": Model("vllm-sr/vela3-turbo", "vela3_d3", 64),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another
@@ -94,9 +101,16 @@ MODELS: dict[str, Model] = {
 # cross-size tables of the 4B card's EVALUATION.md; the 0.3B card follows a different release-
 # selection protocol, which it discloses. The PII row is the card's research-threshold mode. The
 # Vela 3 numbers are the cross-model tables of the Vela 3.1 fast and pico cards (AUC on the router
-# safety sets); those cards publish no personal-data or toxic span score. Cards publish nothing for a
-# cell that has no entry.
+# safety sets); those cards publish no personal-data or toxic span score. The Vela 3 on d3 cards
+# publish the public router signal suite (AUC on the harmful-request and the jailbreak or injection
+# rows) and the LettuceDetect v2 test set, and no span score for personal data, toxic words or the
+# response. Cards publish nothing for a cell that has no entry.
 CardResult = tuple[str, dict[str, float]]
+# The same public rows are the card result for both attack groups of the pilot.
+_D3_JAILBREAK_CARD: CardResult = (
+    "jailbreak or prompt injection, router signal suite, AUC",
+    {"vela3-lite": 0.900, "vela3-mini": 0.967, "vela3-flash": 0.969, "vela3-turbo": 0.967},
+)
 CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
     ("pii", "pii", "request"): [
         (
@@ -135,6 +149,10 @@ CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
                 "vela3.1-pico": 0.784,
             },
         ),
+        (
+            "request harm, router signal suite, AUC",
+            {"vela3-lite": 0.931, "vela3-mini": 0.952, "vela3-flash": 0.958, "vela3-turbo": 0.958},
+        ),
     ],
     ("toxic_response", "unsafe", "answer"): [
         (
@@ -155,6 +173,7 @@ CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
                 "vela3.1-pico": 0.762,
             },
         ),
+        _D3_JAILBREAK_CARD,
     ],
     ("attack_indist", "attack", "request"): [
         (
@@ -169,6 +188,7 @@ CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
                 "vela3.1-pico": 0.939,
             },
         ),
+        _D3_JAILBREAK_CARD,
     ],
 }
 
@@ -182,6 +202,10 @@ CARD_NOT_IN_PILOT: dict[str, list[CardResult]] = {
         (
             "LettuceDetect v2 test, 8,490 answers, example-F1",
             {"vela3-fast": 0.872, "vela3.1-fast": 0.877, "vela3.1-pico": 0.832},
+        ),
+        (
+            "LettuceDetect v2 test, 10,698 answers, example-F1",
+            {"vela3-lite": 0.825, "vela3-mini": 0.874, "vela3-flash": 0.897, "vela3-turbo": 0.900},
         ),
     ],
 }

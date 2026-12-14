@@ -320,7 +320,7 @@ class ScoreDialect(Vela2Dialect):
             state["user" if scan.part == "request" else "source"] = text
             questions[score_key(scan)] = {"type": "score"}
             asked[score_key(scan)] = scan
-        return Ask(state, questions, asked) if asked else None
+        return [Ask(state, questions, asked)] if asked else []
 
     def parse(self, reply, request, ask, config):
         """Read the score of each asked question."""

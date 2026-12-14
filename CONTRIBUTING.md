@@ -128,7 +128,7 @@ lettucedetect/
     llm_judge.py         # LLMJudgeDetector: an LLM judge on a client the caller passes
     generative.py        # GenerativeDetector: fine-tuned generative models
     rag_fact_checker.py  # RAGFactCheckerDetector: triplet-based fact checking
-    vela.py              # VelaDetector: Vela 2.0 and local Vela 3 packages (vela_client.py is its HTTP client,
+    vela.py              # VelaDetector: Vela 2.0, Vela 3 packages and Vela 3 on d3 (vela_client.py is its HTTP client,
                          # vela_dialects.py the per-family questions and replies, vela_package.py the package loader)
     llm_client.py        # LLMClient, OpenAIClient, BedrockClient
     response_cache.py    # ResponseCache protocol, InMemoryCache, make_cache_key
