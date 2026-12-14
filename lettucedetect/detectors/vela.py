@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -53,8 +55,12 @@ logger = logging.getLogger(__name__)
 
 __all__ = ["VelaConfig", "VelaDetector"]
 
-# Oldest transformers any Vela 2.0 model card suggests; the decoders ask for more (see the extra).
+# Oldest transformers each Vela 2.0 model card asks for: the 0.3B encoder 4.57, the 0.8B, 4B and 9B
+# decoders 5.17. The ``vela`` extra pins the higher one, which every size accepts.
 _MIN_TRANSFORMERS = "4.57"
+_MIN_TRANSFORMERS_DECODER = "5.17"
+_DECODER_MODEL_TYPE = "vela2-decoder"
+_DECODER_NAME = re.compile(r"vela[-_]?2(?:\.0)?[-_]?(?:0\.8|4|9)b", re.IGNORECASE)
 _RUNTIME_PACKAGES = ("safetensors", "tokenizers")
 _EXTRA_HINT = "pip install 'lettucedetect[vela]'"
 
@@ -72,14 +78,36 @@ def _transformers_version() -> str:
     return transformers.__version__
 
 
-def _check_runtime() -> None:
+def _is_decoder(model_id: str) -> bool:
+    """Return whether the model is a Vela 2.0 decoder (0.8B, 4B, 9B) rather than the encoder.
+
+    A local folder is told by the ``model_type`` of its ``config.json``, a hub id by its last path
+    segment, which must read like Vela 2.0 0.8B, 4B or 9B (a mirror with another name is not
+    recognised: use a local folder for it). Anything else is taken for the encoder, and the model
+    loader reports what is wrong with it.
+    """
+    folder = Path(model_id)
+    if folder.is_dir():
+        try:
+            config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(config, dict) and config.get("model_type") == _DECODER_MODEL_TYPE
+    name = model_id.rstrip("/").rsplit("/", 1)[-1]
+    return _DECODER_NAME.search(name) is not None
+
+
+def _check_runtime(model_id: str) -> None:
     """Raise :class:`ConfigurationError` if a package the Vela remote code needs is missing.
 
-    :raises ConfigurationError: (``missing_dependency``) transformers is too old or a package is
-        not installed.
+    :param model_id: Hugging Face id or local directory; its size sets the transformers minimum.
+    :raises ConfigurationError: (``missing_dependency``) transformers is too old for this model or
+        a package is not installed.
     """
-    if Version(_transformers_version()) < Version(_MIN_TRANSFORMERS):
-        raise _missing_dependency(f"transformers>={_MIN_TRANSFORMERS}")
+    minimum = _MIN_TRANSFORMERS_DECODER if _is_decoder(model_id) else _MIN_TRANSFORMERS
+    if Version(_transformers_version()) < Version(minimum):
+        name = Path(model_id).name or model_id
+        raise _missing_dependency(f"transformers>={minimum} for {name}")
     for package in _RUNTIME_PACKAGES:
         if importlib.util.find_spec(package) is None:
             raise _missing_dependency(f"the {package} package")
@@ -388,7 +416,7 @@ class VelaDetector(BaseDetector):
         """
         # Fail on a bad name or an option the model cannot honour before loading a model.
         _classify(get_dialect(dialect), config or VelaConfig())
-        _check_runtime()
+        _check_runtime(model_id)
         is_local = Path(model_id).is_dir()
         kwargs = {**loader_kwargs, "revision": revision, "trust_remote_code": True}
         started = time.perf_counter()

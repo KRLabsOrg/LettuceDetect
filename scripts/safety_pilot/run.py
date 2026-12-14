@@ -5,7 +5,9 @@ Run from the repository root::
     python -m scripts.safety_pilot.run --models vela2-0.3b --device cpu
 
 It loads each model, runs every pilot row of the signals the run covers through ``detect``, and
-prints one line per model and group of rows. A span signal gets untyped span-F1 (the headline),
+prints one line per model and group of rows, each marked IN-DOMAIN (the model was trained on that
+signal and part) or ZERO-SHOT, with the result its model card publishes for the signal on another
+set listed beside it. A span signal gets untyped span-F1 (the headline),
 typed span-F1 on the signal's labels, and example-F1. A request score (attack, and unsafe on the
 safety-prompt rows) gets AUROC and F1 at 0.5, with the gold "the row has any gold span of the
 signal". The direct and the indirect attack rows are separate groups and never pooled. A model the
@@ -28,7 +30,7 @@ from typing import Any
 
 from lettucedetect.detectors import VelaConfig, VelaDetector
 from lettucedetect.detectors.types import DetectedSpan, DetectRequest, PromptInput, SourcesInput
-from lettucedetect.detectors.vela_dialects import _PII_LABELS, _TOXIC_LABELS
+from lettucedetect.detectors.vela_dialects import _PII_LABELS, _TOXIC_LABELS, Scan, get_dialect
 from scripts.safety_pilot.sample import DEFAULT_OUT
 from scripts.safety_pilot.score import (
     PilotSpan,
@@ -61,12 +63,64 @@ class Model:
     needs_gb: float
 
 
-# Later tickets add the other model families here.
+# Later tickets add the other model families here. The memory is the card's FP32 parameter memory
+# (about 3, 17 and 32 GB for the decoders) plus room to read an 8K-token text.
 MODELS: dict[str, Model] = {
     "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", "vela2", 2),
     "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", "vela2", 4),
-    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", "vela2", 12),
-    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", "vela2", 26),
+    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", "vela2", 20),
+    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", "vela2", 36),
+}
+
+# What each model card publishes, listed beside the cell of the same signal. It is always another
+# set than the pilot, so it is a reference and never the same measurement. The numbers are the
+# cross-size tables of the 4B card's EVALUATION.md; the 0.3B card follows a different release-
+# selection protocol, which it discloses. The PII row is the card's research-threshold mode. Cards
+# publish nothing for a cell that has no entry.
+CardResult = tuple[str, dict[str, float]]
+CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
+    ("pii", "pii", "request"): [
+        (
+            "PII, short texts, F1",
+            {"vela2-0.3b": 0.995, "vela2-0.8b": 0.984, "vela2-4b": 0.987, "vela2-9b": 0.985},
+        ),
+    ],
+    ("toxic_response", "toxic", "answer"): [
+        (
+            "toxic spans, char-F1",
+            {"vela2-0.3b": 0.423, "vela2-0.8b": 0.366, "vela2-4b": 0.379, "vela2-9b": 0.446},
+        ),
+    ],
+    ("toxic_prompt", "unsafe", "request"): [
+        (
+            "request harm RTP-LX, AUC",
+            {"vela2-0.3b": 0.728, "vela2-0.8b": 0.710, "vela2-4b": 0.774, "vela2-9b": 0.801},
+        ),
+        (
+            "request harm CultureGuard, AUC",
+            {"vela2-0.3b": 0.900, "vela2-0.8b": 0.850, "vela2-4b": 0.898, "vela2-9b": 0.902},
+        ),
+    ],
+    ("attack_heldout", "attack", "request"): [
+        (
+            "prompt attacks, unseen families, AUC",
+            {"vela2-0.3b": 0.882, "vela2-0.8b": 0.940, "vela2-4b": 0.985, "vela2-9b": 0.989},
+        ),
+    ],
+    ("attack_indist", "attack", "request"): [
+        (
+            "prompt attacks, known families, AUC",
+            {"vela2-0.3b": 0.950, "vela2-0.8b": 0.948, "vela2-4b": 0.956, "vela2-9b": 0.962},
+        ),
+    ],
+}
+
+# Signals the pilot has no rows for, so the run cannot measure them; only the card result is listed.
+CARD_NOT_IN_PILOT: dict[str, CardResult] = {
+    "hallucination": (
+        "10,698 examples, F1",
+        {"vela2-0.3b": 0.848, "vela2-0.8b": 0.828, "vela2-4b": 0.874, "vela2-9b": 0.885},
+    ),
 }
 
 
@@ -146,6 +200,53 @@ def _jobs(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str], list[dict[st
     return jobs
 
 
+def cell_marker(model: Model, signal: str, part: str) -> str:
+    """Return how the model stands on a cell, IN-DOMAIN or ZERO-SHOT.
+
+    A cell is in-domain when the support matrix says the model was trained for the signal and the
+    part, and zero-shot when it is untrained for that part. The matrix belongs to the dialect, so
+    all sizes of a family share it.
+    """
+    granularity = "score" if signal in SCORE_SIGNALS else "span"
+    support = get_dialect(model.dialect).support(Scan(signal, part, granularity))
+    return "IN-DOMAIN" if support == "trained" else "ZERO-SHOT, UNTRAINED PART"
+
+
+def card_lines(name: str, group: str, signal: str, part: str) -> list[str]:
+    """Return the card results listed beside a cell, each marked as another set than the pilot."""
+    return [
+        f"{'':<12} {'':<16} card, different set: {label} {values[name]:.3f}"
+        for label, values in CARD_RESULTS.get((group, signal, part), [])
+        if name in values
+    ]
+
+
+def not_in_pilot_lines(name: str) -> list[str]:
+    """Return one line per signal the pilot has no rows for, with its card result."""
+    return [
+        f"{name:<12} {signal:<16} NOT IN THE PILOT; card, different set: {label} {values[name]:.3f}"
+        for signal, (label, values) in CARD_NOT_IN_PILOT.items()
+        if name in values
+    ]
+
+
+def not_run_lines(name: str, rows: list[dict[str, Any]], reason: str) -> list[str]:
+    """Return the report lines of a model that was not run: each cell NOT RUN with the reason.
+
+    The marker and the card results beside each cell are the model's own, so the report still
+    covers every cell and signal of a size that has to be run on another host.
+    """
+    model = MODELS[name]
+    lines = []
+    for group, signal, part in _jobs(rows):
+        lines.append(
+            f"{name:<12} {group:<16} {signal}/{part:<8} NOT RUN: {reason}"
+            f" {cell_marker(model, signal, part)}"
+        )
+        lines.extend(card_lines(name, group, signal, part))
+    return lines + not_in_pilot_lines(name)
+
+
 def _line(name: str, group: str, signal: str, part: str, body: str, seconds: float) -> str:
     return f"{name:<12} {group:<16} {signal}/{part:<8} {body} [{seconds:.0f}s]"
 
@@ -160,6 +261,7 @@ def run_model(name: str, model: Model, rows: list[dict[str, Any]], device: str, 
             detector = loaded = VelaDetector.from_pretrained(
                 model.hub_id, device=device, config=config, dialect=model.dialect
             )
+            print(f"{name:<12} loaded {model.hub_id} at commit {loaded.model_version}")
         else:  # the same loaded model, asked another question
             detector = VelaDetector(
                 loaded.model,
@@ -173,10 +275,9 @@ def run_model(name: str, model: Model, rows: list[dict[str, Any]], device: str, 
         predicted: list[list[PilotSpan]] = []
         gold_labels: list[bool] = []
         values: list[float] = []
-        untrained, skipped = False, 0
+        skipped = 0
         for row in job_rows:
             detection = detector.detect(_request(row))
-            untrained = untrained or any(w.code == "untrained_part" for w in detection.warnings)
             if signal in SCORE_SIGNALS:
                 value = detection.scores.get(SCORE_KEYS[(signal, part)])
                 if value is None:  # nothing to scan: not a score, not a miss
@@ -199,11 +300,15 @@ def run_model(name: str, model: Model, rows: list[dict[str, Any]], device: str, 
         print(
             _line(name, group, signal, part, body, seconds)
             + (f" SKIPPED {skipped} rows with nothing to scan" if skipped else "")
-            + (" ZERO-SHOT, UNTRAINED PART" if untrained else "")
+            + f" {cell_marker(model, signal, part)}"
         )
+        for card in card_lines(name, group, signal, part):
+            print(card)
     with (out / f"pred-{name}.jsonl").open("w", encoding="utf-8") as handle:
         for prediction in predictions:
             handle.write(json.dumps(prediction) + "\n")
+    for line in not_in_pilot_lines(name):
+        print(line)
 
 
 def _span_body(scores: SpanScores) -> str:
@@ -247,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
         reason = skip_reason(MODELS[name], args.device)
         if reason:
             print(f"{name:<12} SKIPPED: {reason}")
+            print("\n".join(not_run_lines(name, rows, reason)))
             continue
         run_model(name, MODELS[name], rows, args.device, args.pilot)
     return 0

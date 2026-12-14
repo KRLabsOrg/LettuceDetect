@@ -130,6 +130,81 @@ def test_old_transformers_raises_missing_dependency(loader):
     model_loader.assert_not_called()
 
 
+# The transformers each Vela 2.0 size needs: the 0.3B encoder keeps 4.57, the decoders need 5.17.
+ENCODER_SIZES = ["vllm-sr/Vela-2.0-0.3B"]
+DECODER_SIZES = ["vllm-sr/Vela-2.0-0.8B", "vllm-sr/Vela-2.0-4B", "vllm-sr/Vela-2.0-9B"]
+
+
+def _load_with_transformers(version: str, model_id: str) -> VelaDetector:
+    with patch("lettucedetect.detectors.vela._transformers_version", return_value=version):
+        return VelaDetector.from_pretrained(model_id)
+
+
+@pytest.mark.parametrize("model_id", ENCODER_SIZES)
+def test_the_03b_encoder_keeps_its_transformers_minimum(loader, model_id):
+    assert _load_with_transformers("4.57.0", model_id).model_id == model_id
+    with pytest.raises(ConfigurationError) as exc:
+        _load_with_transformers("4.56.2", model_id)
+    assert exc.value.code == "missing_dependency"
+    assert "transformers>=4.57" in exc.value.message
+    assert "lettucedetect[vela]" in exc.value.message
+
+
+@pytest.mark.parametrize("model_id", DECODER_SIZES)
+def test_a_decoder_needs_transformers_5_17(loader, model_id):
+    _, model_loader = loader
+    assert _load_with_transformers("5.17.0", model_id).model_id == model_id
+    model_loader.reset_mock()
+    with pytest.raises(ConfigurationError) as exc:
+        _load_with_transformers("5.16.9", model_id)
+    assert exc.value.code == "missing_dependency"
+    assert "transformers>=5.17" in exc.value.message
+    assert model_id.rsplit("/", 1)[1] in exc.value.message
+    assert "lettucedetect[vela]" in exc.value.message
+    model_loader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "vllm-sr/Vela-2.0-4B/",
+        "org/vela-2.0-9b",
+        "org/Vela-2-0.8B",
+        "org/vela_2.0_4b",
+        "Vela-2.0-9B",
+    ],
+)
+def test_a_mirror_or_a_variant_of_a_decoder_name_is_still_a_decoder(loader, model_id):
+    with pytest.raises(ConfigurationError) as exc:
+        _load_with_transformers("5.16.0", model_id)
+    assert "transformers>=5.17" in exc.value.message
+
+
+@pytest.mark.parametrize(
+    "model_id", ["org/foo-Vela-2.0-0.3B", "org/vela-2.0-0.3b-4bit", "org/name"]
+)
+def test_any_other_name_keeps_the_encoder_minimum(loader, model_id):
+    assert _load_with_transformers("4.57.0", model_id).model_id == model_id
+
+
+def test_a_decoder_is_recognised_by_its_model_type_in_a_local_folder(loader, tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type": "vela2-decoder"}')
+    with pytest.raises(ConfigurationError) as exc:
+        _load_with_transformers("4.57.0", str(tmp_path))
+    assert "transformers>=5.17" in exc.value.message
+    assert _load_with_transformers("5.17.0", str(tmp_path)).model_id == str(tmp_path)
+
+
+def test_an_encoder_in_a_local_folder_keeps_the_encoder_minimum(loader, tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type": "vela2-unified"}')
+    assert _load_with_transformers("4.57.0", str(tmp_path)).model_id == str(tmp_path)
+
+
+def test_an_unreadable_local_config_is_left_to_the_model_loader(loader, tmp_path):
+    (tmp_path / "config.json").write_text("not json")
+    assert _load_with_transformers("4.57.0", str(tmp_path)).model_id == str(tmp_path)
+
+
 def test_missing_runtime_package_raises_missing_dependency(loader):
     with (
         patch("lettucedetect.detectors.vela.importlib.util.find_spec", return_value=None),

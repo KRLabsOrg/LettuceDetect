@@ -821,7 +821,7 @@ def test_an_unsupported_combination_is_rejected_before_a_model_is_loaded(monkeyp
 
     loader = MagicMock()
     monkeypatch.setattr("lettucedetect.detectors.vela.AutoModel.from_pretrained", loader)
-    monkeypatch.setattr("lettucedetect.detectors.vela._check_runtime", lambda: None)
+    monkeypatch.setattr("lettucedetect.detectors.vela._check_runtime", lambda *_: None)
 
     with pytest.raises(ConfigurationError) as info:
         VelaDetector.from_pretrained(

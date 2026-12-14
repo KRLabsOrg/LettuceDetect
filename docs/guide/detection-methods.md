@@ -147,6 +147,8 @@ Call `detector.close()`, or use the detector in a `with` block, to close its HTT
 
 A rejected key raises `ConfigurationError`. A timeout, a connection error, a rate limit, a server error or an unreadable reply raises `UpstreamError`, with `retryable` set when a retry can help. Install the in-process runtime with `pip install 'lettucedetect[vela]'`; the server mode needs no extra.
 
+**Sizes and requirements.** All four sizes load through the same call; only the model id changes. The 0.3B encoder needs `transformers>=4.57`; the 0.8B, 4B and 9B decoders need `transformers>=5.17`. `from_pretrained` checks it before loading and raises `ConfigurationError` (`missing_dependency`) that names the minimum and the extra to install; `lettucedetect[vela]` installs 5.17 or newer, which every size accepts. A local folder is told apart by the `model_type` of its `config.json`. The decoders hold about 3 GB (0.8B), 17 GB (4B) and 32 GB (9B) of FP32 parameters, and read 16,384 tokens; the detector still reads 8,192 unless `max_length` says more.
+
 ### Safety mode
 
 Safety mode asks safety signals next to hallucination, in one `detect` call. It is off by default, so a detector that does not ask for it returns what it always did. Turn it on by naming the signals in the config:
@@ -177,15 +179,17 @@ Every span says which `signal` it belongs to and which `part` its offsets index:
 
 **Support matrix.** Each cell is *trained* (the model was trained and documented for it), *untrained* (the model answers, but nobody trained or evaluated it for that part) or *unsupported*. An unsupported combination raises `ConfigurationError` (`unsupported_signal`) when the detector is built. An untrained one raises it too (`untrained_part`), unless you set `allow_untrained=True`; then every result carries a warning with the code `untrained_part` that names the signal and the part, and its scores are zero-shot.
 
-| Model | Signal | Part | Granularity | Support |
-|---|---|---|---|---|
-| Vela 2.0 | hallucination | answer | span | trained |
-| Vela 2.0 | pii | request, answer | span | trained |
-| Vela 2.0 | toxic | answer | span | trained |
-| Vela 2.0 | toxic | request | span | untrained |
-| Vela 2.0 | attack | request | request score | trained |
-| Vela 2.0 | attack | source | request score | untrained |
-| Vela 2.0 | unsafe | request | request score | trained |
+| Signal | Part | Granularity | 0.3B | 0.8B | 4B | 9B |
+|---|---|---|---|---|---|---|
+| hallucination | answer | span | trained | trained | trained | trained |
+| pii | request, answer | span | trained | trained | trained | trained |
+| toxic | answer | span | trained | trained | trained | trained |
+| toxic | request | span | untrained | untrained | untrained | untrained |
+| attack | request | request score | trained | trained | trained | trained |
+| attack | source | request score | untrained | untrained | untrained | untrained |
+| unsafe | request | request score | trained | trained | trained | trained |
+
+The four sizes share one dialect, so they share the matrix; a size that gains or loses training for a cell gets its own column entry. Unsafe over the answer is unsupported on every size.
 
 On Vela 2.0 personal data is asked once per part, as `pii_request` and `pii_answer`, and the model applies its own length-dependent threshold for the 17 trained types unless you set `pii_threshold`. For safety signals the question or prompt is sent twice: once in the context the hallucination question was trained on and once as the request that personal data is asked over. Read request and answer spans as separate results.
 
