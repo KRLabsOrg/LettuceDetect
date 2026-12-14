@@ -147,6 +147,46 @@ Call `detector.close()`, or use the detector in a `with` block, to close its HTT
 
 A rejected key raises `ConfigurationError`. A timeout, a connection error, a rate limit, a server error or an unreadable reply raises `UpstreamError`, with `retryable` set when a retry can help. Install the in-process runtime with `pip install 'lettucedetect[vela]'`; the server mode needs no extra.
 
+### Safety mode
+
+Safety mode asks safety signals next to hallucination, in one `detect` call. It is off by default, so a detector that does not ask for it returns what it always did. Turn it on by naming the signals in the config:
+
+```python
+from lettucedetect.detectors import Chunk, SourcesInput, VelaConfig, VelaDetector
+
+config = VelaConfig(signals=("hallucination", "pii"))
+detector = VelaDetector.from_pretrained("vllm-sr/Vela-2.0-0.3B", revision="<commit>", config=config)
+result = detector.detect(
+    SourcesInput(
+        question="Hi, I'm Tom Baker. When does it ship?",
+        sources=[Chunk(id="doc-1", text="Ships Friday.")],
+        answer="Dear Tom Baker, it ships Monday.",
+    )
+)
+for span in result.spans:
+    print(span.signal, span.part, span.category, span.text)  # e.g. pii request PERSON Tom Baker
+```
+
+Every span says which `signal` it belongs to and which `part` its offsets index: the `request` (the question of a sources request, the prompt of a prompt request), the `answer`, or a `source`. A span in a source also has `source_id`, the `Chunk.id`, and its offsets index that chunk's text. The `signal` is set only when more than one signal is asked or a signal other than hallucination is. Personal-data spans carry the type as `category`.
+
+`Detection.scores` holds request scores by key, such as `attack`. It is empty unless a score was asked for. A score over the sources is one score over all of them together, under its own key, `attack:source`, and the key is absent, not zero, when nothing was scanned (no sources, only blank ones, or a prompt request).
+
+`answer` is optional on both request types. Without one, only the request is checked; asking for hallucination then raises `ConfigurationError` (`answer_required`).
+
+**Options.** `VelaConfig` takes the five signal names (`hallucination`, `pii`, `toxic`, `attack`, `unsafe`) in `signals`, a threshold per signal (`threshold` stays the hallucination threshold; `pii_threshold`, `toxic_threshold`, `attack_threshold` and `unsafe_threshold`; `None` uses the model's calibrated value), and `pii_labels` and `toxic_labels` subsets (`None` asks the trained set). `parts` says which parts a signal scans: by default hallucination the answer, personal data and toxic words the request and the answer, attack and unsafe the request. Only attack can scan sources (`parts={"attack": ["request", "source"]}`), where an indirect injection sits; asking another signal to scan sources raises `ConfigurationError`. `min_score` of `detect` filters spans only.
+
+**Support matrix.** Each cell is *trained* (the model was trained and documented for it), *untrained* (the model answers, but nobody trained or evaluated it for that part) or *unsupported*. An unsupported combination raises `ConfigurationError` (`unsupported_signal`) when the detector is built. An untrained one raises it too (`untrained_part`), unless you set `allow_untrained=True`; then every result carries a warning with the code `untrained_part` that names the signal and the part, and its scores are zero-shot.
+
+| Model | Signal | Part | Granularity | Support |
+|---|---|---|---|---|
+| Vela 2.0 | hallucination | answer | span | trained |
+| Vela 2.0 | pii | request, answer | span | trained |
+| Vela 2.0 | toxic | request, answer | span | unsupported (not yet) |
+| Vela 2.0 | attack | request, source | request score | unsupported (not yet) |
+| Vela 2.0 | unsafe | request | request score | unsupported (not yet) |
+
+On Vela 2.0 personal data is asked once per part, as `pii_request` and `pii_answer`, and the model applies its own length-dependent threshold for the 17 trained types unless you set `pii_threshold`. For safety signals the question or prompt is sent twice: once in the context the hallucination question was trained on and once as the request that personal data is asked over. Read request and answer spans as separate results.
+
 ### When to choose Vela
 
 Hallucination example-F1 on the 10,698-example test set and on RAGTruth, as reported by Vela ([EVALUATION.md](https://huggingface.co/vllm-sr/Vela-2.0-4B/blob/main/EVALUATION.md)); the 0.3B number is reproduced in [Vela 2.0 0.3B results](../code-hallucination/results_vela.md):

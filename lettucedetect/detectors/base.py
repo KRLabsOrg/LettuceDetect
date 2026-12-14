@@ -12,7 +12,11 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar, cast
 
 from lettucedetect.detectors._deprecation import LettuceDetectDeprecationWarning, _message, _warn
-from lettucedetect.detectors.errors import InvalidInputError, LettuceDetectError
+from lettucedetect.detectors.errors import (
+    ConfigurationError,
+    InvalidInputError,
+    LettuceDetectError,
+)
 from lettucedetect.detectors.types import (
     BatchResult,
     Chunk,
@@ -92,6 +96,8 @@ class BaseDetector(ABC):
     :cvar supports_tokens: whether ``include_tokens=True`` is supported.
     :cvar supports_detail: whether ``include_detail=True`` is supported.
     :cvar model_id: id of the model behind the detector, ``None`` if there is none.
+    :cvar accepts_missing_answer: whether a request without an answer is valid. A detector that
+        checks an answer for hallucination leaves it ``False`` and ``detect`` rejects such a request.
     :cvar max_concurrency: how many requests of one batch ``detect_batch`` runs at once. The
         default of 1 runs them one after the other; a detector that serves concurrent ``detect``
         calls sets its own limit.
@@ -101,6 +107,7 @@ class BaseDetector(ABC):
     supports_detail: bool = False
     model_id: str | None = None
     max_concurrency: int = 1
+    accepts_missing_answer: bool = False
 
     # Set to ``True`` in the body of a class whose own ``predict`` and ``predict_prompt`` are a
     # scoring path of their own beside an inherited ``_detect``; ``detect`` does not go through them.
@@ -149,6 +156,12 @@ class BaseDetector(ABC):
                 param="request",
             )
         self._check_options(min_score, include_tokens, include_detail)
+        if request.answer is None and not self.accepts_missing_answer:
+            raise ConfigurationError(
+                "This detector checks an answer for hallucination; pass a request with an answer.",
+                code="answer_required",
+                param="request",
+            )
         if self._answers_through_predict(request, include_tokens, include_detail):
             result = self._detect_via_predict(request, include_tokens, include_detail, stacklevel=3)
         else:

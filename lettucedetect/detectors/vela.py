@@ -32,16 +32,21 @@ from lettucedetect.detectors.errors import (
 from lettucedetect.detectors.types import (
     Detection,
     DetectRequest,
+    Part,
     ResultWarning,
+    Signal,
     SourcesInput,
     Usage,
 )
 from lettucedetect.detectors.vela_client import SystemOneClient
 from lettucedetect.detectors.vela_dialects import (
+    ALLOWED_PARTS,
     DEFAULT_CRITERIA,
     DEFAULT_DIALECT,
     DEFAULT_INSTRUCTIONS,
+    VelaDialect,
     get_dialect,
+    scans_for,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,6 +85,49 @@ def _check_runtime() -> None:
             raise _missing_dependency(f"the {package} package")
 
 
+def _invalid_option(message: str, param: str) -> ConfigurationError:
+    """Build the error for an option that is not valid together with the others."""
+    return ConfigurationError(message, code="invalid_config", param=param)
+
+
+def _check_safety_options(config: VelaConfig) -> None:
+    """Reject safety options that contradict each other or the signals asked.
+
+    :raises ConfigurationError: (``invalid_config``) a signal is listed twice, a signal is given
+        parts it cannot scan, or an option belongs to a signal that is not asked.
+    """
+    asked = set(config.signals)
+    if len(asked) != len(config.signals):
+        raise _invalid_option("VelaConfig.signals must not list a signal twice.", "signals")
+    for signal, parts in config.parts.items():
+        if signal not in asked:
+            raise _invalid_option(
+                f"VelaConfig.parts names {signal!r}, which is not in signals.", "parts"
+            )
+        if not parts or len(set(parts)) != len(parts):
+            raise _invalid_option(
+                f"VelaConfig.parts[{signal!r}] must list each part once, at least one.", "parts"
+            )
+        for part in parts:
+            if part not in ALLOWED_PARTS[signal]:
+                hint = " Only attack scans sources." if part == "source" else ""
+                raise _invalid_option(
+                    f"The {signal} signal cannot scan the {part}; it scans "
+                    f"{', '.join(ALLOWED_PARTS[signal])}.{hint}",
+                    "parts",
+                )
+    for signal in ("pii", "toxic", "attack", "unsafe"):
+        for option in (f"{signal}_threshold", f"{signal}_labels"):
+            if getattr(config, option, None) is not None and signal not in asked:
+                raise _invalid_option(
+                    f"VelaConfig.{option} is set but {signal!r} is not in signals.", option
+                )
+    for option in ("pii_labels", "toxic_labels"):
+        labels = getattr(config, option)
+        if labels is not None and (len(set(labels)) != len(labels) or any(not x for x in labels)):
+            raise _invalid_option(f"VelaConfig.{option} must list each label once.", option)
+
+
 class VelaConfig(BaseModel):
     """Options of a :class:`VelaDetector`.
 
@@ -96,6 +144,26 @@ class VelaConfig(BaseModel):
         that used the whole budget is reported with the ``input_truncated`` warning. The reply
         cannot tell a cut input from one that fits exactly or a long answer scored in windows,
         so those are reported too.
+    :param signals: what to ask, from ``hallucination``, ``pii``, ``toxic``, ``attack`` and
+        ``unsafe``. The default, hallucination alone, is the detector without safety mode; naming
+        more, or another signal, turns safety mode on, and every span then says which ``signal``
+        it belongs to. A model that cannot give a signal at the granularity it comes in (spans or
+        a request score) is rejected when the detector is built.
+    :param parts: the parts of the request a signal scans, by signal, for example
+        ``{"attack": ["request", "source"]}``. Unset signals scan their default: hallucination the
+        answer, personal data and toxic words the request and the answer, attack the request,
+        unsafe the request. Only attack can scan sources, where an indirect injection sits.
+    :param pii_threshold: probability above which a personal-data span is returned. ``None`` uses
+        the model's calibrated threshold.
+    :param toxic_threshold: the same for toxic spans.
+    :param attack_threshold: the same for the attack score.
+    :param unsafe_threshold: the same for the unsafe score.
+    :param pii_labels: the personal-data types to ask, a subset of what the model was trained on.
+        ``None`` asks all of them.
+    :param toxic_labels: the same for toxic categories.
+    :param allow_untrained: accept a signal on a part the model was not trained for. It is
+        rejected when the detector is built unless this is set; with it set, every result
+        carries an ``untrained_part`` warning that names the signal and the part.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
@@ -104,6 +172,15 @@ class VelaConfig(BaseModel):
     criteria: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_CRITERIA), min_length=1)
     threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     max_length: int = Field(default=8192, gt=0)
+    signals: tuple[Signal, ...] = Field(default=("hallucination",), min_length=1)
+    parts: dict[Signal, tuple[Part, ...]] = Field(default_factory=dict)
+    pii_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    toxic_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    attack_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    unsafe_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    pii_labels: tuple[str, ...] | None = Field(default=None, min_length=1)
+    toxic_labels: tuple[str, ...] | None = Field(default=None, min_length=1)
+    allow_untrained: bool = False
 
     @model_validator(mode="wrap")
     @classmethod
@@ -130,7 +207,47 @@ class VelaConfig(BaseModel):
                 code="invalid_config",
                 param="criteria",
             )
+        _check_safety_options(config)
         return config
+
+
+def _classify(dialect: VelaDialect, config: VelaConfig) -> list[ResultWarning]:
+    """Check what the config asks against the dialect's support matrix; return the warnings to carry.
+
+    :raises ConfigurationError: (``unsupported_signal``) the model cannot give a signal over a
+        part at that granularity; (``untrained_part``) it can, but was not trained for it and
+        ``allow_untrained`` is not set.
+    """
+    dialect.check_config(config)
+    warnings: list[ResultWarning] = []
+    for scan in scans_for(config):
+        state = dialect.support(scan)
+        what = f"{scan.signal} as {scan.granularity} over the {scan.part}"
+        if state == "unsupported":
+            raise ConfigurationError(
+                f"The {dialect.name} dialect cannot give {what}; see the support "
+                "matrix in the documentation.",
+                code="unsupported_signal",
+                param="signals",
+            )
+        if state == "untrained":
+            if not config.allow_untrained:
+                raise ConfigurationError(
+                    f"The {dialect.name} dialect was not trained for {what}. Set "
+                    "allow_untrained=True to accept an unvalidated result.",
+                    code="untrained_part",
+                    param="allow_untrained",
+                )
+            warnings.append(
+                ResultWarning(
+                    code="untrained_part",
+                    message=(
+                        f"The model was not trained for {scan.signal} over the {scan.part}; "
+                        "read its result as zero-shot."
+                    ),
+                )
+            )
+    return warnings
 
 
 class VelaDetector(BaseDetector):
@@ -158,6 +275,13 @@ class VelaDetector(BaseDetector):
     exactly or a long answer scored in windows, since the reply cannot tell them apart.
 
     With more than one criterion in the config, each span's ``category`` is the label Vela matched.
+
+    Safety mode is off unless ``VelaConfig.signals`` asks for more than hallucination. Personal data
+    is then asked in the same ``system_one`` call, over the request and the answer, and each span
+    says which ``signal`` and ``part`` it belongs to. The state then has a ``request`` key beside
+    ``source`` and ``answer``. ``answer`` may be left out of the request when hallucination is not
+    asked. Every signal, part and granularity a model family can give is listed in the support
+    matrix of the documentation; one it cannot give is rejected when the detector is built.
 
     Construction downloads nothing, reads no environment variable and writes no file. Calls to a
     local model run under one private lock, so concurrent calls on one instance run one at a time.
@@ -195,6 +319,7 @@ class VelaDetector(BaseDetector):
 
     supports_tokens = False
     supports_detail = False
+    accepts_missing_answer = True
     model_id: str | None = None
     model_version: str | None = None
 
@@ -210,6 +335,8 @@ class VelaDetector(BaseDetector):
         """Build the detector from a loaded model."""
         self._dialect = get_dialect(dialect)
         self.config = config if config is not None else VelaConfig()
+        self._scans = scans_for(self.config)
+        self._untrained = _classify(self._dialect, self.config)
         self.model = model
         self.model_id = model_id
         self.model_version = model_version
@@ -257,7 +384,8 @@ class VelaDetector(BaseDetector):
             (``model_load_failed``) a local model could not be loaded.
         :raises UpstreamError: (``model_load_failed``) a hub model could not be loaded.
         """
-        get_dialect(dialect)  # fail on a bad name before loading a model or building a client
+        # Fail on a bad name or an option the model cannot honour before loading a model.
+        _classify(get_dialect(dialect), config or VelaConfig())
         _check_runtime()
         is_local = Path(model_id).is_dir()
         kwargs = {**loader_kwargs, "revision": revision, "trust_remote_code": True}
@@ -309,7 +437,8 @@ class VelaDetector(BaseDetector):
         :raises ConfigurationError: (``invalid_config``) ``base_url`` or ``model`` is blank,
             ``base_url`` is not an ``http://`` or ``https://`` URL, or ``timeout`` is not positive.
         """
-        get_dialect(dialect)  # fail on a bad name before loading a model or building a client
+        # Fail on a bad name or an option the model cannot honour before building a client.
+        _classify(get_dialect(dialect), config or VelaConfig())
         client = SystemOneClient(base_url, model=model, api_key=api_key, timeout=timeout)
         return cls(
             client,
@@ -363,17 +492,24 @@ class VelaDetector(BaseDetector):
             :meth:`SystemOneClient.system_one`.
         """
         answer = request.answer
-        units: dict[str, int] = {"answer_chars": len(answer)}
+        if answer is None and "hallucination" in self.config.signals:
+            raise ConfigurationError(
+                "Hallucination is checked against an answer; pass one, or leave hallucination "
+                "out of VelaConfig.signals.",
+                code="answer_required",
+                param="request",
+            )
+        units: dict[str, int] = {"answer_chars": len(answer or "")}
         if isinstance(request, SourcesInput):
             units["sources"] = len(request.sources)
             units["source_chars"] = sum(len(chunk.text) for chunk in request.sources)
         else:
             units["source_chars"] = len(request.prompt)
-        state = self._dialect.state(request)
-        if not answer.strip():
-            # Vela rejects an empty answer part, and there is nothing to flag in it.
-            logger.debug("detect skipped: the answer is blank")
-            return Detection(usage=[self._usage(units)])
+        ask = self._dialect.ask(request, self._scans, self.config)
+        if ask is None:
+            # Vela rejects an empty part, and there is nothing to flag in a blank one.
+            logger.debug("detect skipped: there is no text to scan")
+            return Detection(usage=[self._usage(units)], warnings=list(self._untrained))
 
         requested = time.perf_counter()
         with self._scoring_lock if self._lock_calls else contextlib.nullcontext():
@@ -385,9 +521,7 @@ class VelaDetector(BaseDetector):
                 (started - requested) * 1000,
             )
             try:
-                reply = self.model.system_one(
-                    state=state, questions=self._dialect.questions(self.config)
-                )
+                reply = self.model.system_one(state=ask.state, questions=ask.questions)
             except LettuceDetectError:
                 # A model that already raises typed errors (InvalidInputError is a ValueError)
                 # passes them through as they are.
@@ -417,9 +551,10 @@ class VelaDetector(BaseDetector):
                 code="invalid_model_output",
                 service="vela",
             )
-        spans = self._dialect.parse_spans(reply, answer, self.config)
+        parsed = self._dialect.parse(reply, request, ask, self.config)
+        spans = parsed.spans
         input_tokens = self._dialect.input_tokens(reply)
-        warnings: list[ResultWarning] = []
+        warnings: list[ResultWarning] = list(self._untrained)
         if input_tokens is not None:
             units["input_tokens"] = input_tokens
             # Vela cuts one part of the input until the sequence is exactly max_length tokens, and
@@ -448,10 +583,12 @@ class VelaDetector(BaseDetector):
             "detect finished: spans=%d input_tokens=%s truncated=%s scoring_ms=%.1f",
             len(spans),
             input_tokens,
-            bool(warnings),
+            any(w.code == "input_truncated" for w in warnings),
             scoring_ms,
         )
-        return Detection(spans=spans, usage=[self._usage(units)], warnings=warnings)
+        return Detection(
+            spans=spans, scores=parsed.scores, usage=[self._usage(units)], warnings=warnings
+        )
 
     def _usage(self, units: dict[str, int]) -> Usage:
         """Return the usage entry of the Vela model."""

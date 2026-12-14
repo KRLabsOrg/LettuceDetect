@@ -146,3 +146,54 @@ def test_token_score_rejects_offsets_that_are_empty_or_reversed(start, end):
     # A token is a part of the answer, so its end lies after its start, as for a Span.
     with pytest.raises(ValidationError):
         TokenScore(token="x", start=start, end=end, score=0.5, flagged=False)  # noqa: S106
+
+
+# -- safety additions: signal, part, source_id, scores, optional answer -----------------------
+
+
+def test_a_span_defaults_to_the_answer_with_no_signal():
+    span = DetectedSpan(start=0, end=3, text="The", score=0.5)
+
+    assert (span.signal, span.part, span.source_id) == (None, "answer", None)
+
+
+def test_a_source_span_carries_the_chunk_id_it_is_in():
+    span = DetectedSpan(
+        start=0, end=3, text="The", score=0.5, signal="attack", part="source", source_id="doc-1"
+    )
+
+    assert span.source_id == "doc-1"
+    assert DetectedSpan.model_validate_json(span.model_dump_json()) == span
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"part": "source"},
+        {"part": "answer", "source_id": "doc-1"},
+        {"part": "source", "source_id": ""},
+    ],
+    ids=["source without id", "id without source", "blank id"],
+)
+def test_source_id_goes_with_the_source_part_and_nothing_else(fields):
+    with pytest.raises(ValidationError):
+        DetectedSpan(start=0, end=3, text="The", score=0.5, **fields)
+
+
+def test_a_span_part_must_be_request_answer_or_source():
+    with pytest.raises(ValidationError):
+        DetectedSpan(start=0, end=3, text="The", score=0.5, part="context")
+
+
+def test_a_detection_has_no_scores_unless_asked():
+    assert Detection().scores == {}
+    assert Detection(scores={"attack": 0.9, "attack:source": 0.2}).scores["attack"] == 0.9
+
+
+def test_a_request_may_leave_out_the_answer():
+    sources = SourcesInput(sources=[Chunk(id="a", text=SOURCE)], question="q")
+    prompt = PromptInput(prompt="p")
+
+    assert sources.answer is None and prompt.answer is None
+    assert REQUEST_ADAPTER.validate_json(sources.model_dump_json()) == sources
+    assert REQUEST_ADAPTER.validate_json(prompt.model_dump_json()) == prompt
