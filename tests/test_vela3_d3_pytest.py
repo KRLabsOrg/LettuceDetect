@@ -489,20 +489,21 @@ def hub_files(tmp_path):
     """
     files = _package_files()
     asked: list[tuple[str, str | None]] = []
+    options: list[dict[str, object]] = []
 
     def download(
         repo_id: str, filename: str, *, revision: str | None = None, **kwargs: object
     ) -> str:
         asked.append((filename, revision))
+        options.append(kwargs)
         if filename not in files:
             raise OSError(f"{filename} is not in {repo_id}")
         path = tmp_path / filename
         path.write_text(json.dumps(files[filename]), encoding="utf-8")
         return str(path)
 
-    files_asked = {"asked": asked}
     with patch("lettucedetect.detectors.vela_package.hf_hub_download", download):
-        yield {**files_asked, "files": files}
+        yield {"asked": asked, "options": options, "files": files}
 
 
 @pytest.fixture
@@ -626,7 +627,7 @@ def test_a_d3_model_needs_accelerate_and_a_vela_2_model_does_not(loader):
         VelaDetector.from_pretrained("org/name")  # Vela 2.0 loads without it
 
 
-# -- the wording a model holds in its own files ------------------------------------------------------
+# -- the wording a model holds in its own files -----------------------------------------------
 
 
 def _asked(model: MagicMock) -> dict[str, dict[str, Any]]:
@@ -722,3 +723,51 @@ def test_a_model_whose_config_has_no_pii_labels_raises_model_load_failed(loader,
 
     assert info.value.code == "model_load_failed"
     assert "pii" in info.value.message
+
+
+def test_the_options_that_reach_the_hub_also_reach_the_file_fetch(loader, hub_files):
+    VelaDetector.from_pretrained(
+        D3_ID,
+        device="cpu",
+        dialect="vela3_d3",
+        token="secret",  # noqa: S106
+        cache_dir="/cache",
+        local_files_only=False,
+    )
+
+    assert hub_files["options"]
+    assert all(
+        o == {"token": "secret", "cache_dir": "/cache", "local_files_only": False}
+        for o in hub_files["options"]
+    )
+
+
+def test_a_malformed_model_id_raises_model_load_failed_not_a_value_error(loader):
+    _, model_loader = loader
+
+    def refuse(*args: object, **kwargs: object) -> str:
+        raise ValueError("Repo id must be in the form 'repo_name'")
+
+    with (
+        patch("lettucedetect.detectors.vela_package.hf_hub_download", refuse),
+        pytest.raises(ConfigurationError) as info,
+    ):
+        VelaDetector.from_pretrained("a/b/c", dialect="vela3_d3")
+
+    assert info.value.code == "model_load_failed"
+    model_loader.assert_not_called()
+
+
+def test_a_detector_that_changes_its_questions_does_not_change_another_detectors(loader):
+    model = MagicMock()
+    model.system_one.side_effect = FakeD3().system_one
+    config = VelaConfig(signals=("attack",))
+    first = VelaDetector(model, config=config, dialect="vela3_d3")
+    second = VelaDetector(model, config=config, dialect="vela3_d3")
+    first.detect(PromptInput(prompt=INJECTION))
+    model.system_one.call_args.kwargs["questions"]["attack"]["criteria"]["benign"] = "changed"
+
+    second.detect(PromptInput(prompt=INJECTION))
+
+    sent = model.system_one.call_args.kwargs["questions"]["attack"]["criteria"]["benign"]
+    assert sent != "changed"

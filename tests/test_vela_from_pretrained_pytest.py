@@ -93,6 +93,12 @@ def test_a_hub_model_pinned_to_a_commit_carries_no_pinning_warning(loader):
     assert "unpinned_revision" not in _codes(detector)
 
 
+def test_a_commit_hash_in_capitals_is_a_commit(loader):
+    detector = VelaDetector.from_pretrained("org/name", revision=SHA_V1.upper())
+
+    assert "unpinned_revision" not in _codes(detector)
+
+
 def test_the_pinning_warning_says_what_to_do_and_never_quotes_the_request(loader):
     detector = VelaDetector.from_pretrained("org/name", revision="main")
 

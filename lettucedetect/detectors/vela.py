@@ -77,6 +77,8 @@ _MIN_TRANSFORMERS_PACKAGE = "5.17"
 _DECODER_MODEL_TYPE = "vela2-decoder"
 _DECODER_NAME = re.compile(r"vela[-_]?2(?:\.0)?[-_]?(?:0\.8|4|9)b", re.IGNORECASE)
 _RUNTIME_PACKAGES = ("safetensors", "tokenizers")
+# The options of the model loader that also say where and how to fetch a file from the hub.
+_HUB_OPTIONS = ("token", "cache_dir", "local_files_only", "proxies", "force_download")
 # The d3 base model places its weights with accelerate.
 _D3_RUNTIME_PACKAGES = (*_RUNTIME_PACKAGES, "accelerate")
 _EXTRA_HINT = "pip install 'lettucedetect[vela]'"
@@ -307,7 +309,7 @@ _UNPINNED_REVISION = ResultWarning(
         "model_version) to a commit you have reviewed."
     ),
 )
-_COMMIT = re.compile(r"[0-9a-f]{40}")
+_COMMIT = re.compile(r"[0-9a-f]{40}", re.IGNORECASE)
 
 
 def _unpinned(pin: str | None) -> tuple[ResultWarning, ...]:
@@ -533,9 +535,11 @@ class VelaDetector(BaseDetector):
             # Read what the model was trained with before its code runs.
             try:
                 wording, router = read_d3_package(
-                    model_id, revision=revision, cache_dir=loader_kwargs.get("cache_dir")
+                    model_id,
+                    revision=revision,
+                    **{k: loader_kwargs[k] for k in _HUB_OPTIONS if k in loader_kwargs},
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 raise _model_load_error(model_id, is_local) from exc
             built = Vela3D3Dialect(wording, router)
             placed = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))

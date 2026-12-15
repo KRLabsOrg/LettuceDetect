@@ -7,6 +7,7 @@ dialect when the detector is built; it is never guessed from a reply.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import numbers
 from collections.abc import Collection, Mapping
@@ -1190,7 +1191,7 @@ class Vela3D3Dialect(_Vela3Family):
             state: str | dict[str, str] = texts[scan.part]
             if qid == "r_harm":
                 state = {_ROLES[part]: texts[part] for part in ("request", "answer") if texts[part]}
-            return state, qid, dict(self.router[qid])
+            return state, qid, copy.deepcopy(self.router[qid])
         parts: tuple[Part, ...] = (scan.part,)
         if scan.signal == "hallucination":
             parts = ("request", "source", "answer")

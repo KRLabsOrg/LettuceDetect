@@ -183,7 +183,10 @@ def _d3_router_question(trained: dict[str, Any], qid: str) -> dict[str, Any]:
 
 
 def read_d3_package(
-    model_id: str, *, revision: str | None = None, cache_dir: str | Path | None = None
+    model_id: str,
+    *,
+    revision: str | None = None,
+    **hub_options: Any,  # noqa: ANN401
 ) -> tuple[Vela3Wording, dict[str, dict[str, Any]]]:
     """Return the wording and the router questions of a d3 model, read from its own files.
 
@@ -194,17 +197,19 @@ def read_d3_package(
 
     :param model_id: a model folder or a Hugging Face model id.
     :param revision: the revision to read for a hub id.
-    :param cache_dir: the Hugging Face cache for a hub id; the default cache when ``None``.
+    :param hub_options: passed to ``hf_hub_download`` for a hub id, for example ``token``,
+        ``cache_dir`` or ``local_files_only``.
     :return: the span wording, and the router questions by the id that switches the decision
         adapter on (``attack``, ``p_harm``, ``r_harm``).
     :raises ConfigurationError: (``model_load_failed``) a file lacks a question or a label set that
         a signal needs.
     :raises OSError: a hub file cannot be fetched.
+    :raises ValueError: ``model_id`` is neither a folder nor a valid hub id.
     """
     folder = Path(model_id)
     if not folder.is_dir():
         paths = [
-            Path(hf_hub_download(model_id, name, revision=revision, cache_dir=cache_dir))
+            Path(hf_hub_download(model_id, name, revision=revision, **hub_options))
             for name in _D3_FILES
         ]
         folder = paths[0].parent
