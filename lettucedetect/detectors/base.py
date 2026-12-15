@@ -76,6 +76,26 @@ def _deprecated_predict(replacement: str) -> Callable[[_F], _F]:
     return decorate
 
 
+_ANSWER_REQUIRED = (
+    "This detector checks an answer for hallucination; pass a request with an answer."
+)
+
+
+def require_answer(request: DetectRequest, message: str = _ANSWER_REQUIRED) -> str:
+    """Return the answer of ``request``, or raise if it has none.
+
+    Every detector raises the same error for a missing answer, so a caller handles it once.
+
+    :param request: the request to read.
+    :param message: what the error says, when a detector can name a better way out.
+    :raises InvalidInputError: (``answer_required``, ``param="request"``) the request has no
+        answer.
+    """
+    if request.answer is None:
+        raise InvalidInputError(message, code="answer_required", param="request")
+    return request.answer
+
+
 def _reset_legacy_warnings() -> None:
     """Forget which legacy classes were warned about, so each warns again. For tests."""
     pending: list[type[BaseDetector]] = [BaseDetector]
@@ -158,12 +178,8 @@ class BaseDetector(ABC):
                 param="request",
             )
         self._check_options(min_score, include_tokens, include_detail)
-        if request.answer is None and not self.accepts_missing_answer:
-            raise InvalidInputError(
-                "This detector checks an answer for hallucination; pass a request with an answer.",
-                code="answer_required",
-                param="request",
-            )
+        if not self.accepts_missing_answer:
+            require_answer(request)
         if self._answers_through_predict(request, include_tokens, include_detail):
             result = self._detect_via_predict(request, include_tokens, include_detail, stacklevel=3)
         else:
@@ -438,13 +454,7 @@ class BaseDetector(ABC):
                 code="prompt_input_not_supported",
                 param="request",
             )
-        answer = request.answer
-        if answer is None:
-            raise InvalidInputError(
-                "This detector checks an answer for hallucination; pass a request with an answer.",
-                code="answer_required",
-                param="request",
-            )
+        answer = require_answer(request)
         if not hasattr(_bridging, "detectors"):
             _bridging.detectors = set()
         _bridging.detectors.add(id(self))

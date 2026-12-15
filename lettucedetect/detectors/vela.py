@@ -18,7 +18,7 @@ from packaging.version import Version
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from transformers import AutoModel
 
-from lettucedetect.detectors.base import BaseDetector
+from lettucedetect.detectors.base import BaseDetector, require_answer
 from lettucedetect.detectors.encoder import (
     _finish_load,
     _log_model_loaded,
@@ -766,7 +766,8 @@ class VelaDetector(BaseDetector):
         :param include_tokens: unused, there are no token scores.
         :param include_detail: unused, there is no detail.
         :returns: the detection result.
-        :raises InvalidInputError: (``empty_context``) the request has no context to check against;
+        :raises InvalidInputError: (``answer_required``) hallucination is asked and the request
+            has no answer; (``empty_context``) the request has no context to check against;
             (``input_too_long``) Vela could not cut the input into its token window.
         :raises UpstreamError: (``invalid_model_output``) Vela rejected the request, or the reply
             does not have the span shape.
@@ -774,12 +775,11 @@ class VelaDetector(BaseDetector):
             :meth:`SystemOneClient.system_one`.
         """
         answer = request.answer
-        if answer is None and "hallucination" in self.config.signals:
-            raise ConfigurationError(
+        if "hallucination" in self.config.signals:
+            require_answer(
+                request,
                 "Hallucination is checked against an answer; pass one, or leave hallucination "
                 "out of VelaConfig.signals.",
-                code="answer_required",
-                param="request",
             )
         units: dict[str, int] = {"answer_chars": len(answer or "")}
         if isinstance(request, SourcesInput):

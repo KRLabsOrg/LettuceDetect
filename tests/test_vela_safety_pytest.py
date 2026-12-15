@@ -253,13 +253,14 @@ def test_without_an_answer_only_the_request_is_checked():
     assert set(model.calls[0][0]) == {"request"}
 
 
-def test_hallucination_without_an_answer_is_a_configuration_error():
+def test_hallucination_without_an_answer_raises_the_same_error_as_every_other_detector():
     request = SourcesInput(sources=[Chunk(id="d", text="Ships Friday.")], question=QUESTION)
 
-    with pytest.raises(ConfigurationError) as info:
+    with pytest.raises(InvalidInputError) as info:
         _detector(signals=("hallucination", "pii")).detect(request)
 
     assert info.value.code == "answer_required"
+    assert info.value.param == "request"
 
 
 def test_usage_counts_the_question_when_a_signal_scans_the_request():
@@ -325,7 +326,6 @@ def test_only_the_blank_part_is_named_when_the_other_part_was_scanned():
 
 
 def test_a_detector_that_checks_hallucination_rejects_a_request_without_an_answer():
-    # The request alone is wrong here, so it is a bad call argument, not a configuration error.
     class Plain(BaseDetector):
         def _detect(self, request, *, include_tokens, include_detail):
             return Detection()
