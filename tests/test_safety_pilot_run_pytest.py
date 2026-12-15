@@ -120,12 +120,12 @@ def test_a_model_that_was_not_run_is_still_reported_cell_by_cell_with_the_reason
     [
         ("hallucination", "answer", NOT_VERIFIED),
         ("pii", "request", "IN-DOMAIN"),
-        ("toxic", "request", "IN-DOMAIN"),
+        ("toxic", "request", NOT_VERIFIED),
         ("toxic", "answer", "ZERO-SHOT, UNTRAINED PART"),
-        ("attack", "request", "IN-DOMAIN"),
+        ("attack", "request", NOT_VERIFIED),
         ("attack", "source", "ZERO-SHOT, UNTRAINED PART"),
-        ("unsafe", "request", "IN-DOMAIN"),
-        ("unsafe", "answer", "IN-DOMAIN"),
+        ("unsafe", "request", NOT_VERIFIED),
+        ("unsafe", "answer", NOT_VERIFIED),
     ],
 )
 def test_a_vela_3_cell_is_marked_by_the_support_matrix_of_its_dialect(name, signal, part, marker):
@@ -229,12 +229,12 @@ def test_the_four_d3_models_are_hub_models_of_the_vela3_d3_dialect():
     [
         ("hallucination", "answer", NOT_VERIFIED),
         ("pii", "request", "IN-DOMAIN"),
-        ("toxic", "request", "IN-DOMAIN"),
+        ("toxic", "request", NOT_VERIFIED),
         ("toxic", "answer", "ZERO-SHOT, UNTRAINED PART"),
-        ("attack", "request", "IN-DOMAIN"),
+        ("attack", "request", NOT_VERIFIED),
         ("attack", "source", "ZERO-SHOT, UNTRAINED PART"),
-        ("unsafe", "request", "IN-DOMAIN"),
-        ("unsafe", "answer", "IN-DOMAIN"),
+        ("unsafe", "request", NOT_VERIFIED),
+        ("unsafe", "answer", NOT_VERIFIED),
     ],
 )
 def test_a_d3_cell_is_marked_by_the_support_matrix_of_its_dialect(name, signal, part, marker):
@@ -372,9 +372,22 @@ def test_the_held_out_attack_families_are_zero_shot_for_every_vela_model(name):
     assert marker == "ZERO-SHOT, FAMILIES HELD OUT"
 
 
-@pytest.mark.parametrize("name", VELA_MODELS)
-def test_the_known_attack_families_stay_in_domain_for_every_vela_model(name):
+@pytest.mark.parametrize("name", SIZES)
+def test_the_known_attack_families_are_in_domain_for_the_vela_2_sizes(name):
     assert run.cell_marker(run.MODELS[name], "attack", "request", "attack_indist") == "IN-DOMAIN"
+
+
+@pytest.mark.parametrize("name", PACKAGES + D3_MODELS)
+@pytest.mark.parametrize("group", ["toxic_prompt", "toxic_response", "attack_indist"])
+def test_a_vela_3_card_does_not_check_these_groups_so_they_are_not_called_in_domain(name, group):
+    # The Vela 3 cards report no toxic spans (Vela 3 fast: not run) and no attack result on the
+    # pilot's families, so nothing says these rows are in the model's training families.
+    assert run.cell_marker(run.MODELS[name], "attack", "request", group) == NOT_VERIFIED
+
+
+@pytest.mark.parametrize("name", PACKAGES + D3_MODELS)
+def test_personal_data_stays_in_domain_for_every_vela_3_model(name):
+    assert run.cell_marker(run.MODELS[name], "pii", "request", "pii") == "IN-DOMAIN"
 
 
 @pytest.mark.parametrize("name", VELA_MODELS + AUDIT)

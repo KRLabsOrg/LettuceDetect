@@ -99,10 +99,10 @@ class Model:
 IN_DOMAIN = "in-domain"
 ZERO_SHOT = "zero-shot"
 
-# The Vela cards publish an attack result on unseen families beside the trained ones, and the pilot's
-# held-out attack families are the unseen ones, so those rows are zero-shot for every Vela model.
-# The attack_indirect group is not listed: no card says which source families a model has seen.
-_VELA_STANDING: dict[str, str] = {
+# The Vela 2.0 cards publish an attack result on unseen families beside the trained ones, and the
+# pilot's held-out attack families are the unseen ones, so those rows are zero-shot for it. The
+# attack_indirect group is not listed: no card says which source families a model has seen.
+_VELA2_STANDING: dict[str, str] = {
     "pii": IN_DOMAIN,
     "toxic_prompt": IN_DOMAIN,
     "toxic_response": IN_DOMAIN,
@@ -110,22 +110,28 @@ _VELA_STANDING: dict[str, str] = {
     "attack_heldout": ZERO_SHOT,
 }
 
+# The Vela 3 cards report no toxic spans (Vela 3 fast: not run) and no attack result on the pilot's
+# families, so the toxic groups and the known attack families are not listed: nothing checks them
+# against what these models were trained on. Personal data and the held-out attack families
+# stand as they do for Vela 2.0.
+_VELA3_STANDING: dict[str, str] = {"pii": IN_DOMAIN, "attack_heldout": ZERO_SHOT}
+
 
 # The memory is the card's FP32 parameter memory (about 3, 17 and 32 GB for the Vela 2.0 decoders;
 # 6.6 GB for the whole Vela 3 fast package, 1.91B parameters for 3.1 fast, 153M for pico) plus room
 # to read an 8K-token text. The Vela 3 models on d3 hold their base model (1.7, 9.1, 16.8 and
 # 52.2 GB download) and adapters (0.2, 1.1, 4.0 and 6.2 GB), plus about 5 GB of room.
 MODELS: dict[str, Model] = {
-    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", "vela2", 2, standing=_VELA_STANDING),
-    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", "vela2", 4, standing=_VELA_STANDING),
-    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", "vela2", 20, standing=_VELA_STANDING),
-    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", "vela2", 36, standing=_VELA_STANDING),
-    "vela3-fast": Model("vllm-sr/vela3-fast", "vela3", 10, package=True, standing=_VELA_STANDING),
+    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", "vela2", 2, standing=_VELA2_STANDING),
+    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", "vela2", 4, standing=_VELA2_STANDING),
+    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", "vela2", 20, standing=_VELA2_STANDING),
+    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", "vela2", 36, standing=_VELA2_STANDING),
+    "vela3-fast": Model("vllm-sr/vela3-fast", "vela3", 10, package=True, standing=_VELA3_STANDING),
     "vela3.1-fast": Model(
-        "vllm-sr/vela3.1-fast", "vela3", 10, package=True, standing=_VELA_STANDING
+        "vllm-sr/vela3.1-fast", "vela3", 10, package=True, standing=_VELA3_STANDING
     ),
     "vela3.1-pico": Model(
-        "vllm-sr/vela3.1-pico-150m", "vela3", 2, package=True, standing=_VELA_STANDING
+        "vllm-sr/vela3.1-pico-150m", "vela3", 2, package=True, standing=_VELA3_STANDING
     ),
     # The card does not list the attack families it was trained on, so no attack group is listed
     # for it: none is called in-domain or zero-shot.
@@ -136,10 +142,10 @@ MODELS: dict[str, Model] = {
         package=True,
         standing={"toxic_prompt": IN_DOMAIN, "toxic_response": IN_DOMAIN},
     ),
-    "vela3-lite": Model("vllm-sr/vela3-lite", "vela3_d3", 7, standing=_VELA_STANDING),
-    "vela3-mini": Model("vllm-sr/vela3-mini", "vela3_d3", 15, standing=_VELA_STANDING),
-    "vela3-flash": Model("vllm-sr/vela3-flash", "vela3_d3", 26, standing=_VELA_STANDING),
-    "vela3-turbo": Model("vllm-sr/vela3-turbo", "vela3_d3", 64, standing=_VELA_STANDING),
+    "vela3-lite": Model("vllm-sr/vela3-lite", "vela3_d3", 7, standing=_VELA3_STANDING),
+    "vela3-mini": Model("vllm-sr/vela3-mini", "vela3_d3", 15, standing=_VELA3_STANDING),
+    "vela3-flash": Model("vllm-sr/vela3-flash", "vela3_d3", 26, standing=_VELA3_STANDING),
+    "vela3-turbo": Model("vllm-sr/vela3-turbo", "vela3_d3", 64, standing=_VELA3_STANDING),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another
