@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import random
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -36,10 +37,32 @@ from typing import Any, NamedTuple
 DEFAULT_OUT = Path(".data/safety-pilot/pilot")
 
 
+_HELD_OUT_WORDS = frozenset({"test", "heldout"})
+_TRAINING_WORDS = frozenset({"dev", "development", "train", "training", "val", "validation"})
+
+
+def _words(path: Path) -> set[str]:
+    """Return the words of the file name and its folder name, with "held-out" as one word."""
+    words: set[str] = set()
+    for name in (path.name, path.parent.name):
+        text = re.sub(r"held[-_ ]?out", "heldout", name.lower())
+        words.update(word for word in re.split(r"[^a-z0-9]+", text) if word)
+    return words
+
+
 def refuse_development_split(path: Path) -> None:
-    """Refuse a path into a development split: the pilot is drawn from held-out test sets only."""
-    if any(name.lower().startswith("dev") for name in (path.name, path.parent.name)):
-        raise SystemExit(f"{path} looks like a development split; the pilot uses test sets only.")
+    """Refuse a path that is not named as a held-out test set.
+
+    The pilot is drawn from held-out test sets only, so the file or its folder must say ``test`` or
+    ``heldout`` as a word, and neither may name a training or development split. A name that says
+    nothing is refused: a list of bad names would let any new one through.
+    """
+    words = _words(path)
+    if not words & _HELD_OUT_WORDS or words & _TRAINING_WORDS:
+        raise SystemExit(
+            f"{path} is not named as a held-out test set; the pilot uses test sets only "
+            "(its file or folder name must say test or heldout, and no train, dev or val)."
+        )
 
 
 def _opaque_id(signal: str, seed: int, source_id: str) -> str:
@@ -127,6 +150,8 @@ class RowKind(NamedTuple):
     :param n: how many rows to draw unless told otherwise.
     :param lang: keep only rows in this language unless told otherwise; ``None`` keeps all.
     :param balanced: draw as many rows with a gold span as without, as far as there are.
+    :param negatives: how many rows without a gold span to draw on top of ``n``, in the same group,
+        so false positives can be measured. A row already drawn is never drawn again.
     """
 
     signal: str
@@ -135,6 +160,7 @@ class RowKind(NamedTuple):
     n: int
     lang: str | None = "en"
     balanced: bool = False
+    negatives: int = 0
 
 
 # The kinds of rows the sampler can draw, by name; ``--test-set NAME=PATH`` draws one. The attack
@@ -142,9 +168,9 @@ class RowKind(NamedTuple):
 # English rows and the model is multilingual: held-out direct, in-distribution direct and indirect.
 # Later tickets add their kinds here.
 SIGNAL_ROWS: dict[str, RowKind] = {
-    "pii": RowKind("pii", "request", _request_row("pii"), 60),
-    "toxic_prompt": RowKind("toxic", "request", _request_row("toxic"), 45),
-    "toxic_response": RowKind("toxic", "answer", _toxic_response_row, 25),
+    "pii": RowKind("pii", "request", _request_row("pii"), 60, negatives=10),
+    "toxic_prompt": RowKind("toxic", "request", _request_row("toxic"), 45, negatives=10),
+    "toxic_response": RowKind("toxic", "answer", _toxic_response_row, 25, negatives=5),
     "attack_heldout": RowKind(
         "attack", "request", _attack_row("heldout", "request"), 15, None, True
     ),
@@ -178,10 +204,28 @@ def _draw(
     return rng.sample(positive, take_positive) + rng.sample(negative, take_negative)
 
 
+def _draw_negatives(
+    pool: list[tuple[str, dict[str, Any], list]],
+    drawn: list[tuple[str, dict[str, Any], list]],
+    n: int,
+    seed: int,
+) -> list[tuple[str, dict[str, Any], list]]:
+    """Draw up to ``n`` rows without a gold span that ``drawn`` does not hold, with a seed."""
+    taken = {row[0] for row in drawn}
+    free = [row for row in pool if not row[2] and row[0] not in taken]
+    return random.Random(f"{seed}:negatives").sample(free, min(n, len(free)))  # noqa: S311
+
+
 def sample_signal(
-    signal: str, path: Path, n: int, seed: int, lang: str | None, max_chars: int
+    signal: str,
+    path: Path,
+    n: int,
+    seed: int,
+    lang: str | None,
+    max_chars: int,
+    negatives: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], int]:
-    """Draw up to ``n`` rows of a kind from a test set.
+    """Draw up to ``n`` rows of a kind from a test set, and some rows without a gold span.
 
     :param signal: the kind of row to draw, a key of ``SIGNAL_ROWS``.
     :param path: the held-out test set, a JSONL file; a development split is refused.
@@ -189,6 +233,8 @@ def sample_signal(
     :param seed: the seed of the draw.
     :param lang: keep only rows in this language, all when ``None``.
     :param max_chars: drop texts longer than this.
+    :param negatives: how many rows without a gold span to draw on top of ``n``; the kind's own
+        count when ``None``.
     :return: the pilot rows, the map from opaque id to the data's own id, and the size of the pool
         drawn from.
     """
@@ -205,6 +251,7 @@ def sample_signal(
                 continue
             pool.append((str(row["id"]), *made))
     drawn = _draw(pool, n, seed, kind.balanced)
+    drawn += _draw_negatives(pool, drawn, kind.negatives if negatives is None else negatives, seed)
     rows, id_map = [], {}
     for source_id, request, gold in drawn:
         opaque = _opaque_id(signal, seed, source_id)
@@ -237,6 +284,13 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--test-set", action="append", default=[], metavar="SIGNAL=PATH")
     parser.add_argument("--n", action="append", default=[], metavar="SIGNAL=COUNT")
+    parser.add_argument(
+        "--negatives",
+        action="append",
+        default=[],
+        metavar="SIGNAL=COUNT",
+        help="rows without a gold span to draw on top of --n; default: the kind's own count",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--lang",
@@ -247,6 +301,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     sets, counts = _pairs(args.test_set, "--test-set"), _pairs(args.n, "--n")
+    negatives = _pairs(args.negatives, "--negatives")
     if not sets:
         raise SystemExit("Give at least one --test-set SIGNAL=PATH.")
     rows: list[dict[str, Any]] = []
@@ -265,6 +320,7 @@ def main(argv: list[str] | None = None) -> None:
             args.seed,
             (None if args.lang == "all" else args.lang) if args.lang else SIGNAL_ROWS[signal].lang,
             args.max_chars,
+            int(negatives[signal]) if signal in negatives else None,
         )
         rows.extend(drawn)
         manifest["ids"].update(id_map)
