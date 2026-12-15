@@ -13,7 +13,7 @@ import pytest
 
 from lettucedetect.detectors import VelaConfig, VelaDetector, vela_dialects
 from lettucedetect.detectors.base import BaseDetector
-from lettucedetect.detectors.errors import ConfigurationError, UpstreamError
+from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError, UpstreamError
 from lettucedetect.detectors.types import Chunk, Detection, PromptInput, SourcesInput
 from lettucedetect.detectors.vela_client import SystemOneClient
 from lettucedetect.detectors.vela_dialects import Ask, Parsed, Scan, Vela2Dialect, score_key
@@ -255,13 +255,15 @@ def test_nothing_to_scan_returns_an_empty_result_without_calling_the_model():
 
 
 def test_a_detector_that_checks_hallucination_rejects_a_request_without_an_answer():
+    # The request alone is wrong here, so it is a bad call argument, not a configuration error.
     class Plain(BaseDetector):
         def _detect(self, request, *, include_tokens, include_detail):
             return Detection()
 
-    with pytest.raises(ConfigurationError) as info:
+    with pytest.raises(InvalidInputError) as info:
         Plain().detect(SourcesInput(sources=[], question="q"))
     assert info.value.code == "answer_required"
+    assert info.value.param == "request"
 
 
 # -- the support matrix --------------------------------------------------------------------

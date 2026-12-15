@@ -13,7 +13,6 @@ from typing import Any, TypeVar, cast
 
 from lettucedetect.detectors._deprecation import LettuceDetectDeprecationWarning, _message, _warn
 from lettucedetect.detectors.errors import (
-    ConfigurationError,
     InvalidInputError,
     LettuceDetectError,
 )
@@ -148,7 +147,8 @@ class BaseDetector(ABC):
         :param include_detail: also return fact checker evidence (needs ``supports_detail``).
         :returns: the detection result.
         :raises InvalidInputError: if ``request`` is not a ``SourcesInput`` or ``PromptInput``
-            (``invalid_request``), ``min_score`` is outside ``[0, 1]``, or a flag is set that
+            (``invalid_request``), the request has no answer and the detector needs one
+            (``answer_required``), ``min_score`` is outside ``[0, 1]``, or a flag is set that
             the detector does not support.
         """
         if not isinstance(request, (SourcesInput, PromptInput)):
@@ -159,7 +159,7 @@ class BaseDetector(ABC):
             )
         self._check_options(min_score, include_tokens, include_detail)
         if request.answer is None and not self.accepts_missing_answer:
-            raise ConfigurationError(
+            raise InvalidInputError(
                 "This detector checks an answer for hallucination; pass a request with an answer.",
                 code="answer_required",
                 param="request",
@@ -440,7 +440,7 @@ class BaseDetector(ABC):
             )
         answer = request.answer
         if answer is None:
-            raise ConfigurationError(
+            raise InvalidInputError(
                 "This detector checks an answer for hallucination; pass a request with an answer.",
                 code="answer_required",
                 param="request",
