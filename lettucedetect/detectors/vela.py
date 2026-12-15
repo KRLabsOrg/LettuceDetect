@@ -48,22 +48,13 @@ from lettucedetect.detectors.vela_dialects import (
     DEFAULT_DIALECT,
     DEFAULT_INSTRUCTIONS,
     Ask,
-    AuditDialect,
     Scan,
     Vela3D3Dialect,
-    Vela3Dialect,
     VelaDialect,
     get_dialect,
     scans_for,
 )
-from lettucedetect.detectors.vela_package import (
-    LOCAL_FAMILIES,
-    load_audit,
-    load_runtime,
-    read_audit_package,
-    read_d3_package,
-    read_package,
-)
+from lettucedetect.detectors.vela_package import LOCAL_FAMILIES, PACKAGES, read_d3_package
 
 logger = logging.getLogger(__name__)
 
@@ -563,17 +554,19 @@ class VelaDetector(BaseDetector):
         :raises UpstreamError: (``model_load_failed``) a hub model, or the files of a ``vela3_d3``
             hub model, could not be loaded.
         """
-        if dialect in ("vela3", "audit"):
+        chosen = get_dialect(dialect)
+        if chosen.loads_from == "package":
             raise ConfigurationError(
                 "A Vela 3 or audit-small package is a folder with its own code; load it with "
                 "VelaDetector.from_local_package.",
                 code="invalid_config",
                 param="dialect",
             )
-        # Fail on a bad name or an option the model cannot honour before loading a model.
-        _classify(get_dialect(dialect), config or VelaConfig())
-        on_d3 = dialect == "vela3_d3"
-        if on_d3:
+        # Fail on an option the model cannot honour before loading a model.
+        _classify(chosen, config or VelaConfig())
+        # A hub model whose wording is in its own files (the d3 models) has its own runtime.
+        in_files = chosen.wording_in_model_files
+        if in_files:
             _require_runtime(
                 _MIN_TRANSFORMERS_PACKAGE, Path(model_id).name or model_id, _D3_RUNTIME_PACKAGES
             )
@@ -582,7 +575,7 @@ class VelaDetector(BaseDetector):
         is_local = Path(model_id).is_dir()
         kwargs: dict[str, Any] = {**loader_kwargs, "revision": revision, "trust_remote_code": True}
         built: str | VelaDialect = dialect
-        if on_d3:
+        if in_files:
             # Read what the model was trained with before its code runs.
             try:
                 wording, router = read_d3_package(
@@ -602,7 +595,7 @@ class VelaDetector(BaseDetector):
             raise _missing_dependency("a package its model code imports") from exc
         except OSError as exc:
             raise _model_load_error(model_id, is_local) from exc
-        if on_d3:
+        if in_files:
             model.eval()
         else:
             placed, _ = _finish_load(model, device, None, None, None)
@@ -653,14 +646,16 @@ class VelaDetector(BaseDetector):
             ``base_url`` is not an ``http://`` or ``https://`` URL, or ``timeout`` is not positive;
             (``unsupported_signal``) the server cannot answer a question of the request.
         """
-        if dialect == "audit":
+        chosen = get_dialect(dialect)
+        if not chosen.servable:
             raise ConfigurationError(
-                "audit-small has no server; load its folder with VelaDetector.from_local_package.",
+                f"The {dialect!r} family has no server; load its folder with "
+                "VelaDetector.from_local_package.",
                 code="invalid_config",
                 param="dialect",
             )
-        # Fail on a bad name or an option the model cannot honour before building a client.
-        _classify(get_dialect(dialect), config or VelaConfig())
+        # Fail on an option the model cannot honour before building a client.
+        _classify(chosen, config or VelaConfig())
         client = SystemOneClient(base_url, model=model, api_key=api_key, timeout=timeout)
         return cls(
             client,
@@ -714,26 +709,21 @@ class VelaDetector(BaseDetector):
             package or its files lack the wording; (``missing_dependency``) the runtime is not
             installed or too old.
         """
-        if family not in LOCAL_FAMILIES:
+        package = PACKAGES.get(family) if isinstance(family, str) else None
+        if package is None:
             raise ConfigurationError(
                 f"Unknown Vela family {family!r}; choose one of: {', '.join(LOCAL_FAMILIES)}.",
                 code="invalid_config",
                 param="family",
             )
         folder = Path(path)
-        dialect: VelaDialect
-        if family == "audit":
-            name, audit_wording = read_audit_package(folder)
-            dialect = AuditDialect(audit_wording)
-        else:
-            name, wording = read_package(folder)
-            dialect = Vela3Dialect(wording)
+        name, dialect = package.open(folder)
         # Fail on an option the family cannot honour before the package's code runs.
         _classify(dialect, config or VelaConfig())
         _require_runtime(_MIN_TRANSFORMERS_PACKAGE, name)
         started = time.perf_counter()
         try:
-            model = (load_audit if family == "audit" else load_runtime)(folder, device)
+            model = package.load(folder, device)
         except ImportError as exc:
             raise _missing_dependency("a package its model code imports") from exc
         except OSError as exc:

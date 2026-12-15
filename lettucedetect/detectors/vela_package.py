@@ -18,6 +18,8 @@ import importlib.util
 import json
 import sys
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,22 +29,24 @@ from lettucedetect.detectors.errors import ConfigurationError
 from lettucedetect.detectors.vela_dialects import (
     DEFAULT_VELA3_WORDING,
     VELA3_POSITIVE_OPTIONS,
+    AuditDialect,
     AuditWording,
     SpanSchema,
+    Vela3Dialect,
     Vela3Wording,
+    VelaDialect,
 )
 
 __all__ = [
     "LOCAL_FAMILIES",
+    "PACKAGES",
+    "Package",
     "load_audit",
     "load_runtime",
     "read_audit_package",
     "read_d3_package",
     "read_package",
 ]
-
-# The families a local package can belong to, which name the dialect that talks to them.
-LOCAL_FAMILIES = ("vela3", "audit")
 
 # The Python files of a package that import each other by bare module name.
 _BARE_MODULES = ("vela3_encoder", "vela3_schema", "ub_d3_common", "render31", "pico_schema")
@@ -380,3 +384,36 @@ def load_audit(folder: Path, device: object | None = None) -> Any:  # noqa: ANN4
                 for entry in (str(here), str(folder)):
                     while entry in sys.path:
                         sys.path.remove(entry)
+
+
+def _open_vela3(folder: Path) -> tuple[str, VelaDialect]:
+    """Read a Vela 3 package's name and build its dialect with the package's wording."""
+    name, wording = read_package(folder)
+    return name, Vela3Dialect(wording)
+
+
+def _open_audit(folder: Path) -> tuple[str, VelaDialect]:
+    """Read an audit-small package's name and build its dialect with the package's wording."""
+    name, wording = read_audit_package(folder)
+    return name, AuditDialect(wording)
+
+
+@dataclass(frozen=True)
+class Package:
+    """How a family of local packages is read and loaded.
+
+    :param open: read the package's files and return its name and the dialect worded by them;
+        this runs none of the package's code.
+    :param load: run the package's code and return the model, on a device or the package's own.
+    """
+
+    open: Callable[[Path], tuple[str, VelaDialect]]
+    load: Callable[[Path, object | None], Any]
+
+
+# The families a local package can belong to, by the name of the dialect that talks to them.
+PACKAGES: dict[str, Package] = {
+    Vela3Dialect.name: Package(_open_vela3, load_runtime),
+    AuditDialect.name: Package(_open_audit, load_audit),
+}
+LOCAL_FAMILIES = tuple(PACKAGES)

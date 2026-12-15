@@ -312,6 +312,21 @@ class VelaDialect(Protocol):
         ...
 
     @property
+    def loads_from(self) -> Literal["hub", "package"]:
+        """Where the model loads from: the model library or a local package folder."""
+        ...
+
+    @property
+    def servable(self) -> bool:
+        """Whether a server of the family exists for :meth:`VelaDetector.from_server` to call."""
+        ...
+
+    @property
+    def wording_in_model_files(self) -> bool:
+        """Whether the question wording is read from the model's own files before it loads."""
+        ...
+
+    @property
     def truncates_input(self) -> bool:
         """Whether the model cuts an input that does not fit, so a full token count may mean a cut."""
         ...
@@ -511,6 +526,9 @@ class Vela2Dialect(_SupportMatrix):
     """
 
     name = "vela2"
+    loads_from: Literal["hub", "package"] = "hub"
+    servable = True
+    wording_in_model_files = False
     truncates_input = True
     default_parts: ClassVar[dict[Signal, tuple[Part, ...]]] = {
         **DEFAULT_PARTS,
@@ -931,6 +949,9 @@ class Vela3Dialect(_Vela3Family):
     """
 
     name = "vela3"
+    loads_from: Literal["hub", "package"] = "package"
+    servable = True
+    wording_in_model_files = True
 
     def __init__(self, wording: Vela3Wording = DEFAULT_VELA3_WORDING) -> None:
         """Build the dialect with the wording of a package; the shared wording by default.
@@ -1112,6 +1133,9 @@ class Vela3D3Dialect(_Vela3Family):
     """
 
     name = "vela3_d3"
+    loads_from: Literal["hub", "package"] = "hub"
+    servable = True
+    wording_in_model_files = True
 
     def __init__(
         self,
@@ -1270,6 +1294,9 @@ class AuditDialect(_Vela3Family):
     """
 
     name = "audit"
+    loads_from: Literal["hub", "package"] = "package"
+    servable = False
+    wording_in_model_files = True
     default_parts: ClassVar[dict[Signal, tuple[Part, ...]]] = {
         **DEFAULT_PARTS,
         "pii": ("request",),
