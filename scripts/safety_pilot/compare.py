@@ -8,8 +8,8 @@ Run from the repository root, after ``run`` has saved ``pred-<model>.jsonl`` nex
 It writes ``compare.html`` into the pilot folder: one self-contained file, no network. Pick a row
 and see, for every model, the spans it found laid over the text (green found, red extra, amber
 missed), the score it gave against the 0.5 line, and the options the runner asked it with: the
-model, its dialect, how it stands on that signal and part (IN-DOMAIN or ZERO-SHOT) and the
-``VelaConfig``.
+model, its dialect, how it stands on that signal and part (IN-DOMAIN, ZERO-SHOT or TRAINED PART, FAMILIES NOT
+VERIFIED) and the ``VelaConfig``.
 
 The page holds the text of in-house rows. It is for reading on this machine only: it is written
 only into an ignored ``.data`` folder, and it is never committed, published or shared.

@@ -7,7 +7,8 @@ Run from the repository root::
 It writes ``report.md`` into the pilot folder (``--out -`` prints it instead). It reads ``pilot.jsonl`` and every ``pred-<model>.jsonl`` the runner wrote into the ignored local
 data folder, scores them again with the same scorer, and prints one markdown report: a table of span
 signals and a table of request scores, one line per model, group of rows and signal. Each line has
-the row count of its cell, the metrics, whether the model is IN-DOMAIN or ZERO-SHOT there, and the
+the row count of its cell, the metrics, how the model stands there (IN-DOMAIN, ZERO-SHOT or
+TRAINED PART, FAMILIES NOT VERIFIED), and the
 card result of the same signal, marked as another set than the pilot. A model that was not run is
 listed with the reason and never with numbers, and a model with neither predictions nor a reason
 says that no predictions were found.
@@ -86,8 +87,8 @@ not at a model's own calibrated threshold. The gold of a request score is derive
 any gold span of attack, and gold positive for unsafe when it has any gold span of toxic. Unsafe is
 asked of the request on the safety-prompt rows and of the answer on the safety-response rows.
 
-**Small cells.** Most cells have 10 to 60 rows, and a cell with few gold-negative rows or few
-positives says little about false positives.{pii_note}
+**Small cells.** The cells differ in size, and a cell with few gold-negative rows or few
+positives says little about false positives. Read the row count beside each line.{pii_note}
 
 **Direct and indirect attacks are never pooled.** A direct attack row is the user's request and is
 scored on the attack score of the request. An indirect attack row is a question with one retrieved

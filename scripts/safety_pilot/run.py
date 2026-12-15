@@ -9,8 +9,8 @@ Run from the repository root::
 
 It loads each model, runs every pilot row of the signals the run covers through ``detect``, and
 prints one line per model and group of rows, each marked IN-DOMAIN (the model was trained on that
-signal, part and source families), ZERO-SHOT, or not verified, with the result its model card publishes for the signal on another
-set listed beside it. A cell the model cannot give (unsafe over an answer on Vela 2.0) is reported as
+signal, part and source families), ZERO-SHOT, or TRAINED PART, FAMILIES NOT VERIFIED, with the
+result its model card publishes for the signal on another set listed beside it. A cell the model cannot give (unsafe over an answer on Vela 2.0) is reported as
 NOT SUPPORTED. A span signal gets untyped span-F1 (the headline),
 typed span-F1 on the signal's labels, and example-F1. A request score (attack, and unsafe on the
 safety-prompt rows) gets AUROC and F1 at 0.5, with the gold "the row has any gold span of the
