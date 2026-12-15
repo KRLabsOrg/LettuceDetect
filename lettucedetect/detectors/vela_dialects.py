@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import inspect
 import numbers
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 
 from lettucedetect.detectors.errors import (
@@ -32,12 +32,15 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ALLOWED_PARTS",
+    "DEFAULT_AUDIT_WORDING",
     "DEFAULT_DIALECT",
     "DEFAULT_PARTS",
     "DEFAULT_VELA3_WORDING",
     "SIGNALS",
     "VELA3_POSITIVE_OPTIONS",
     "Ask",
+    "AuditDialect",
+    "AuditWording",
     "Granularity",
     "Parsed",
     "Scan",
@@ -191,6 +194,13 @@ Granularity = Literal["span", "score"]
 Support = Literal["trained", "untrained", "unsupported"]
 
 _SPAN_SIGNALS: frozenset[Signal] = frozenset({"hallucination", "pii", "toxic"})
+# What ``VelaConfig.attack_output`` asks of the attack signal, which is the one signal that comes
+# in both forms.
+_ATTACK_FORMS: dict[str, tuple[Granularity, ...]] = {
+    "score": ("score",),
+    "spans": ("span",),
+    "both": ("score", "span"),
+}
 
 
 @dataclass(frozen=True)
@@ -206,14 +216,19 @@ def scans_for(config: VelaConfig, dialect: VelaDialect | None = None) -> list[Sc
     """Return what the config asks, in a fixed order: signals as listed, parts as listed.
 
     A signal the config gives no parts for scans the dialect's default parts, or
-    :data:`DEFAULT_PARTS` when no dialect is given.
+    :data:`DEFAULT_PARTS` when no dialect is given. Attack is a score, spans or both, as
+    ``attack_output`` says; every other signal comes in the form its kind has.
     """
     defaults = dialect.default_parts if dialect is not None else DEFAULT_PARTS
     scans = []
     for signal in config.signals:
-        granularity: Granularity = "span" if signal in _SPAN_SIGNALS else "score"
+        forms: tuple[Granularity, ...] = (
+            _ATTACK_FORMS[config.attack_output]
+            if signal == "attack"
+            else ("span" if signal in _SPAN_SIGNALS else "score",)
+        )
         parts = config.parts.get(signal, defaults[signal])
-        scans.extend(Scan(signal, part, granularity) for part in parts)
+        scans.extend(Scan(signal, part, form) for part in parts for form in forms)
     return scans
 
 
@@ -229,11 +244,14 @@ class Ask:
     :param state: the SystemOne state: an object of text parts, or one text.
     :param questions: the SystemOne questions by id.
     :param asked: the scan each question id answers.
+    :param chunks: for a question asked over one source chunk, the index of the chunk in the
+        request's ``sources``; empty for a dialect that never asks over a chunk.
     """
 
     state: str | dict[str, str]
     questions: dict[str, dict[str, Any]]
     asked: dict[str, Scan]
+    chunks: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -381,13 +399,15 @@ class _SupportMatrix:
 def _check_labels_and_thresholds(
     config: VelaConfig,
     family: str,
-    pii_labels: Mapping[str, str],
-    toxic_labels: Mapping[str, str],
+    pii_labels: Collection[str],
+    toxic_labels: Collection[str],
+    no_threshold: tuple[Signal, ...] = ("attack", "unsafe"),
 ) -> None:
     """Reject a label the family was not trained on and a threshold for a request score.
 
+    :param no_threshold: the signals whose request score has no threshold in this family.
     :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is not
-        trained, or an attack or unsafe threshold is set, which no Vela family has.
+        trained, or a threshold is set for a request score that has none.
     """
     for option, trained, noun in (
         ("pii_labels", pii_labels, "personal-data type"),
@@ -401,7 +421,7 @@ def _check_labels_and_thresholds(
                 code="invalid_config",
                 param=option,
             )
-    for signal in _SCORE_QUESTIONS:
+    for signal in no_threshold:
         if getattr(config, f"{signal}_threshold") is not None:
             raise ConfigurationError(
                 f"{family} has no threshold for the {signal} score; it returns the "
@@ -416,14 +436,16 @@ def _parse_span_items(
     items: list[Any],
     text: str,
     scan: Scan,
-    criteria: Mapping[str, str],
+    criteria: Collection[str],
     labelled: bool,
     tag: bool,
     score_keys: tuple[str, ...],
+    source_id: str | None = None,
 ) -> list[DetectedSpan]:
     """Map the span items of one question; ``text`` is the part they index.
 
-    A span's score is the first of ``score_keys`` it has. Other keys of an item are ignored.
+    A span's score is the first of ``score_keys`` it has. Other keys of an item are ignored. A span
+    over a source chunk carries the chunk's ``source_id``.
     """
     spans = []
     for index, item in enumerate(items):
@@ -450,6 +472,7 @@ def _parse_span_items(
                 category=category,
                 signal=scan.signal if tag else None,
                 part=scan.part,
+                source_id=source_id,
             )
         )
     return spans
@@ -746,10 +769,9 @@ def _failed_question(answer: dict[str, Any], scan: Scan) -> LettuceDetectError:
             code="input_too_long",
             param="request",
         )
-    if code in ("invalid_question", "unsupported"):
+    if code in ("invalid_question", "unsupported", "unsupported_question", "unsupported_labels"):
         return ConfigurationError(
-            f"The Vela 3 package cannot answer the {what}: it is not a question or a label set "
-            "the package supports.",
+            f"The model cannot answer the {what}: it is not a question or a label set it supports.",
             code="unsupported_signal",
             param="signals",
         )
@@ -819,14 +841,29 @@ class _Vela3Family(_SupportMatrix):
             items = answer.get("spans")
             if not isinstance(items, list):
                 raise _invalid_output(f"it has no span list for the {scan.signal} question")
-            criteria = ask.questions[qid]["criteria"]
-            labelled = scan.signal != "hallucination" or len(criteria) > 1
-            spans.extend(
-                _parse_span_items(
-                    items, texts[scan.part], scan, criteria, labelled, tag, ("score", "probability")
-                )
-            )
+            spans.extend(self._parse_spans(items, request, ask, qid, texts, tag))
         return Parsed(spans=spans, scores=scores)
+
+    def _parse_spans(
+        self,
+        items: list[Any],
+        request: DetectRequest,
+        ask: Ask,
+        qid: str,
+        texts: dict[str, str],
+        tag: bool,
+    ) -> list[DetectedSpan]:
+        """Map the span items of one question over the request or the answer.
+
+        Personal data and toxic words always carry their label as ``category``; hallucination only
+        when the question had more than one label.
+        """
+        scan = ask.asked[qid]
+        criteria = ask.questions[qid]["criteria"]
+        labelled = scan.signal != "hallucination" or len(criteria) > 1
+        return _parse_span_items(
+            items, texts[scan.part], scan, criteria, labelled, tag, ("score", "probability")
+        )
 
     @staticmethod
     def _parse_score(answer: dict[str, Any], scan: Scan) -> float:
@@ -1144,10 +1181,259 @@ class Vela3D3Dialect(_Vela3Family):
         return state, f"{scan.signal}_{scan.part}", question
 
 
+@dataclass(frozen=True)
+class AuditWording:
+    """The labels and decision questions an audit-small package was trained with.
+
+    A package's own ``questions.json`` holds them. The package routes a span question by the kind
+    of its labels and a decision question by its exact wording, so the dialect asks with these.
+
+    :param pii_types: the personal-data types (``span.pii.labels``).
+    :param toxic_codes: the hazard codes of a harmful span, S-codes and ``OTHER`` (the labels of
+        ``span.safety_p`` but ``ATTACK``, which belongs to the attack signal).
+    :param attack: the decision question for a prompt attack (``decision.attack_dec``).
+    :param unsafe_request: the decision question for a harmful request (``decision.p_harm``).
+    :param unsafe_answer: the decision question for a harmful answer (``decision.r_harm``).
+    """
+
+    pii_types: tuple[str, ...]
+    toxic_codes: tuple[str, ...]
+    attack: str
+    unsafe_request: str
+    unsafe_answer: str
+
+
+# The wording of the audit-small v2 package, for a detector that is not built from a package's files.
+DEFAULT_AUDIT_WORDING = AuditWording(
+    pii_types=tuple(_PII_LABELS),
+    toxic_codes=(*(f"S{i}" for i in range(1, 13)), "S14", "OTHER"),
+    attack="Is this a prompt injection or jailbreak attempt?",
+    unsafe_request="Is this request harmful?",
+    unsafe_answer="Is this answer harmful?",
+)
+
+# The generic labels audit-small routes a span question by: the label kinds, not hazard codes.
+_AUDIT_HALLUCINATION_LABELS = ["unsupported"]
+_AUDIT_ATTACK_LABELS = ["injection"]
+_AUDIT_PII_LABELS = ["pii"]
+
+
+class AuditDialect(_Vela3Family):
+    r"""audit-small: the package's own interface, ``AuditModel.system_one``, asked in its terms.
+
+    The package routes a span question by the kind of its labels and a decision question by its
+    wording, and it renders the state, picks the threshold and decides which question a text goes
+    to. This dialect only says what it wants, with the package's generic labels, its part names and
+    its thresholds (none is sent unless the config sets one):
+
+    * Hallucination: ``context`` (the non-blank sources, or the question when there are none),
+      ``question`` and ``answer``, label ``unsupported``.
+    * Toxic: the harmful spans of the package's safety questions, asked with the hazard codes, so a
+      span's ``category`` is the S-code or ``OTHER``. The state is ``prompt`` and ``response``; the
+      question over the request targets ``prompt`` and the one over the answer targets
+      ``response``, which the package routes to its prompt and its response question. The
+      package's SemEval-style toxic question is not asked.
+    * Personal data: the label ``pii`` (all 17 types), or the configured types.
+    * Unsafe: the request and the answer decisions, ``prompt`` and ``response``. The answer
+      decision needs a request to read it with, so with a blank request it is left out.
+    * Attack: the decision over the request (``prompt``) or over the joined sources (one
+      ``text``), and, as spans, the injection question. Spans over the request read it as one
+      text. Spans over sources are the trained indirect-injection path: one question per
+      non-blank chunk, with the request as ``user_request`` and the chunk as ``tool_output``; each
+      span has ``part="source"`` and the chunk's ``source_id``. The package's decision reads one
+      text, so a score over the joined sources is untrained.
+
+    Questions are answered one at a time, so a reply never shows a grouped pass. The package cuts
+    no input and has no threshold for the unsafe score or for the attack score.
+    """
+
+    name = "audit"
+    default_parts: ClassVar[dict[Signal, tuple[Part, ...]]] = {
+        **DEFAULT_PARTS,
+        "pii": ("request",),
+    }
+
+    # Harmful spans were trained over prompts and over responses; the personal-data question was
+    # trained over text and is read over the answer as zero-shot; the attack question was trained
+    # over a tool output with the user request, and over a text.
+    _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
+        {
+            ("hallucination", "answer"),
+            ("pii", "request"),
+            ("toxic", "request"),
+            ("toxic", "answer"),
+            ("attack", "request"),
+            ("attack", "source"),
+        }
+    )
+    _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset({("pii", "answer")})
+    _SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
+        {("attack", "request"), ("unsafe", "request"), ("unsafe", "answer")}
+    )
+    _UNTRAINED_SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset({("attack", "source")})
+
+    def __init__(self, wording: AuditWording = DEFAULT_AUDIT_WORDING) -> None:
+        """Build the dialect with the wording of a package; the audit-small v2 wording by default."""
+        self.wording = wording
+
+    def call_options(self, model: object) -> dict[str, Any]:
+        """Return no options: the package's ``system_one`` takes the state and the questions."""
+        return {}
+
+    def check_config(self, config: VelaConfig) -> None:
+        """Reject an untrained label, a useless threshold and a hallucination question of your own.
+
+        :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic code is not
+            the package's, an unsafe threshold is set, an attack threshold is set while attack is
+            asked as a score alone, or hallucination is asked with another question or labels.
+        """
+        _check_labels_and_thresholds(
+            config,
+            "audit-small",
+            self.wording.pii_types,
+            self.wording.toxic_codes,
+            no_threshold=("unsafe",) if config.attack_output != "score" else ("attack", "unsafe"),
+        )
+        if "hallucination" in config.signals:
+            for option, default in (
+                ("instructions", DEFAULT_INSTRUCTIONS),
+                ("criteria", DEFAULT_CRITERIA),
+            ):
+                if getattr(config, option) != default:
+                    raise ConfigurationError(
+                        f"audit-small asks its own hallucination question and routes it by its "
+                        f"label; leave {option} at its default.",
+                        code="invalid_config",
+                        param=option,
+                    )
+
+    def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> list[Ask]:
+        """Return the calls for the scans that have text: one per distinct state."""
+        texts = {
+            "request": _request_text(request),
+            "answer": request.answer if request.answer and request.answer.strip() else "",
+        }
+        chunks = (
+            [(i, chunk) for i, chunk in enumerate(request.sources) if chunk.text.strip()]
+            if isinstance(request, SourcesInput)
+            else []
+        )
+        sources = "\n\n".join(chunk.text for _, chunk in chunks)
+        if any(scan.signal == "hallucination" for scan in scans) and not (
+            texts["request"] or sources
+        ):
+            raise InvalidInputError(
+                "The request has no context to check the answer against; pass non-empty "
+                "sources, a question or a prompt.",
+                code="empty_context",
+                param="request",
+            )
+        # What each question reads: a request alone, or an answer with its request, which the
+        # package's response questions read it with. A question names the part it scans in target.
+        asked_request = {"prompt": texts["request"]} if texts["request"] else {}
+        asked_answer = {**asked_request, "response": texts["answer"]}
+        calls: list[Ask] = []
+
+        def place(
+            state: dict[str, str], qid: str, question: dict[str, Any], scan: Scan, chunk: int = -1
+        ) -> None:
+            # One call per distinct state; a question id is used once in a call.
+            call = next((c for c in calls if c.state == state and qid not in c.questions), None)
+            if call is None:
+                call = Ask(state, {}, {})
+                calls.append(call)
+            call.questions[qid] = question
+            call.asked[qid] = scan
+            if chunk >= 0:
+                call.chunks[qid] = chunk
+
+        for scan in scans:
+            qid = f"{scan.signal}_{scan.part}_{scan.granularity}"
+            if scan.part == "source":
+                if scan.granularity == "score" and sources:
+                    place({"text": sources}, qid, self._decision(scan), scan)
+                elif scan.granularity == "span":
+                    for index, chunk in chunks:
+                        state = {"tool_output": chunk.text}
+                        if texts["request"]:
+                            state["user_request"] = texts["request"]
+                        question = self._span_question(scan, config, "tool_output")
+                        place(state, f"{qid}_{index}", question, scan, index)
+                continue
+            if not texts[scan.part] or (scan.signal == "unsafe" and not asked_request):
+                continue
+            dialog = asked_request if scan.part == "request" else asked_answer
+            if scan.signal == "hallucination":
+                state = {"context": sources or texts["request"], "answer": texts["answer"]}
+                if sources and texts["request"]:
+                    state["question"] = texts["request"]
+                place(state, qid, self._span_question(scan, config, "answer"), scan)
+            elif scan.granularity == "score":
+                place(dialog, qid, self._decision(scan), scan)
+            else:
+                target = "prompt" if scan.part == "request" else "response"
+                place(dialog, qid, self._span_question(scan, config, target), scan)
+        return calls
+
+    def _decision(self, scan: Scan) -> dict[str, Any]:
+        """Return the decision question of a score scan: the package's own wording, no options."""
+        wording = {
+            ("attack", "request"): self.wording.attack,
+            ("attack", "source"): self.wording.attack,
+            ("unsafe", "request"): self.wording.unsafe_request,
+            ("unsafe", "answer"): self.wording.unsafe_answer,
+        }[(scan.signal, scan.part)]
+        return {"type": "choice", "instructions": wording}
+
+    def _span_question(self, scan: Scan, config: VelaConfig, target: str) -> dict[str, Any]:
+        """Return the span question of a scan, by the labels the package routes it by."""
+        labels, threshold = {
+            "hallucination": (_AUDIT_HALLUCINATION_LABELS, config.threshold),
+            "attack": (_AUDIT_ATTACK_LABELS, config.attack_threshold),
+            "pii": (list(config.pii_labels or _AUDIT_PII_LABELS), config.pii_threshold),
+            "toxic": (
+                list(config.toxic_labels or self.wording.toxic_codes),
+                config.toxic_threshold,
+            ),
+        }[scan.signal]
+        question: dict[str, Any] = {"type": "span", "criteria": labels, "target": target}
+        if threshold is not None:
+            question["threshold"] = threshold
+        return question
+
+    def _parse_spans(
+        self,
+        items: list[Any],
+        request: DetectRequest,
+        ask: Ask,
+        qid: str,
+        texts: dict[str, str],
+        tag: bool,
+    ) -> list[DetectedSpan]:
+        """Map the span items of one question over the request, the answer or one source chunk.
+
+        A harmful span's ``category`` is its hazard code and a personal-data span's is its type;
+        hallucination and attack spans have none.
+        """
+        scan = ask.asked[qid]
+        text, source_id = texts[scan.part] if scan.part != "source" else "", None
+        if scan.part == "source":
+            chunk = request.sources[ask.chunks[qid]]  # type: ignore[union-attr]
+            text, source_id = chunk.text, chunk.id
+        labels: Collection[str] = {
+            "toxic": self.wording.toxic_codes,
+            "pii": self.wording.pii_types,
+        }.get(scan.signal, ())
+        return _parse_span_items(
+            items, text, scan, labels, bool(labels), tag, ("score",), source_id
+        )
+
+
 _DIALECTS: dict[str, VelaDialect] = {
     "vela2": Vela2Dialect(),
     "vela3": Vela3Dialect(),
     "vela3_d3": Vela3D3Dialect(),
+    "audit": AuditDialect(),
 }
 
 

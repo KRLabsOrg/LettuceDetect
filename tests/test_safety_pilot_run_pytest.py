@@ -10,11 +10,12 @@ from scripts.safety_pilot import run
 
 SIZES = ["vela2-0.3b", "vela2-0.8b", "vela2-4b", "vela2-9b"]
 PACKAGES = ["vela3-fast", "vela3.1-fast", "vela3.1-pico"]
+AUDIT = ["audit-small"]
 D3_MODELS = ["vela3-lite", "vela3-mini", "vela3-flash", "vela3-turbo"]
 
 
 def test_every_vela_2_size_is_a_model_the_runner_knows():
-    assert sorted(run.MODELS) == sorted(SIZES + PACKAGES + D3_MODELS)
+    assert sorted(run.MODELS) == sorted(SIZES + PACKAGES + AUDIT + D3_MODELS)
     assert {run.MODELS[name].dialect for name in SIZES} == {"vela2"}
 
 
@@ -54,7 +55,7 @@ def test_a_cell_the_card_publishes_nothing_for_has_no_card_line():
     assert run.card_lines("vela2-4b", "toxic_prompt", "toxic", "request") == []
 
 
-@pytest.mark.parametrize("family", [SIZES, PACKAGES, D3_MODELS])
+@pytest.mark.parametrize("family", [SIZES, PACKAGES, AUDIT, D3_MODELS])
 def test_a_card_result_is_listed_for_every_model_of_a_family_or_for_none(family):
     for (group, signal, part), results in run.CARD_RESULTS.items():
         for label, values in results:
@@ -274,3 +275,39 @@ def test_a_d3_model_that_was_not_run_is_reported_cell_by_cell_with_the_reason():
     assert text.count("NOT RUN: it needs about 64 GB") == 3  # toxic, unsafe over the answer, attack
     assert "NOT SUPPORTED" not in text
     assert "hallucination" in text
+
+
+# -- audit-small ---------------------------------------------------------------------------------
+
+
+def test_audit_small_is_a_local_package_of_the_audit_dialect_with_no_card_results():
+    model = run.MODELS["audit-small"]
+    assert model.dialect == "audit"
+    assert model.package
+    assert run.card_lines("audit-small", "attack_heldout", "attack", "request") == []
+
+
+def test_audit_small_cells_are_in_domain_where_trained_and_zero_shot_elsewhere():
+    model = run.MODELS["audit-small"]
+    assert run.cell_marker(model, "toxic", "answer") == "IN-DOMAIN"
+    assert run.cell_marker(model, "unsafe", "request") == "IN-DOMAIN"
+    assert run.cell_marker(model, "pii", "answer") == "ZERO-SHOT, UNTRAINED PART"
+
+
+@pytest.mark.parametrize(
+    ("group", "marker"),
+    [
+        ("attack_heldout", "TRAINED PART, FAMILIES NOT VERIFIED"),
+        ("attack_indist", "TRAINED PART, FAMILIES NOT VERIFIED"),
+        ("toxic_response", "IN-DOMAIN"),
+    ],
+)
+def test_audit_small_is_not_in_domain_on_attack_groups_whose_families_are_unchecked(group, marker):
+    model = run.MODELS["audit-small"]
+    signal, part = ("toxic", "answer") if group == "toxic_response" else ("attack", "request")
+    assert run.cell_marker(model, signal, part, group) == marker
+
+
+def test_an_untrained_part_stays_zero_shot_whatever_the_group():
+    model = run.MODELS["audit-small"]
+    assert run.cell_marker(model, "pii", "answer", "attack_heldout") == "ZERO-SHOT, UNTRAINED PART"

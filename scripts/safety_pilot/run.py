@@ -5,6 +5,7 @@ Run from the repository root::
     python -m scripts.safety_pilot.run --models vela2-0.3b --device cpu
     python -m scripts.safety_pilot.run --models vela3.1-pico --package vela3.1-pico=<folder>
     python -m scripts.safety_pilot.run --models vela3-lite --device cpu
+    python -m scripts.safety_pilot.run --models audit-small --package audit-small=<folder>
 
 It loads each model, runs every pilot row of the signals the run covers through ``detect``, and
 prints one line per model and group of rows, each marked IN-DOMAIN (the model was trained on that
@@ -39,11 +40,12 @@ from lettucedetect.detectors.types import DetectedSpan, DetectRequest, PromptInp
 from lettucedetect.detectors.vela_dialects import (
     _PII_LABELS,
     _TOXIC_LABELS,
+    AuditDialect,
     Scan,
     Vela3Dialect,
     get_dialect,
 )
-from lettucedetect.detectors.vela_package import read_package
+from lettucedetect.detectors.vela_package import read_audit_package, read_package
 from scripts.safety_pilot.sample import DEFAULT_OUT
 from scripts.safety_pilot.score import (
     PilotSpan,
@@ -70,12 +72,15 @@ class Model:
     :param dialect: the Vela dialect the model speaks.
     :param needs_gb: rough memory to hold the weights and read an 8K-token text, in gigabytes.
     :param package: whether it is a local package, loaded from a folder, and not a hub model.
+    :param unverified_groups: row groups whose source families are not checked against what the
+        model was trained on, so a trained cell is not called in-domain there.
     """
 
     hub_id: str
     dialect: str
     needs_gb: float
     package: bool = False
+    unverified_groups: frozenset[str] = frozenset()
 
 
 # The memory is the card's FP32 parameter memory (about 3, 17 and 32 GB for the Vela 2.0 decoders;
@@ -90,6 +95,15 @@ MODELS: dict[str, Model] = {
     "vela3-fast": Model("vllm-sr/vela3-fast", "vela3", 10, package=True),
     "vela3.1-fast": Model("vllm-sr/vela3.1-fast", "vela3", 10, package=True),
     "vela3.1-pico": Model("vllm-sr/vela3.1-pico-150m", "vela3", 2, package=True),
+    # The card does not list the attack families it was trained on, so the held-out-family and
+    # known-family attack groups are not called in-domain for it.
+    "audit-small": Model(
+        "audit-small",
+        "audit",
+        3,
+        package=True,
+        unverified_groups=frozenset({"attack_heldout", "attack_indist"}),
+    ),
     "vela3-lite": Model("vllm-sr/vela3-lite", "vela3_d3", 7),
     "vela3-mini": Model("vllm-sr/vela3-mini", "vela3_d3", 15),
     "vela3-flash": Model("vllm-sr/vela3-flash", "vela3_d3", 26),
@@ -334,16 +348,21 @@ def _jobs(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str], list[dict[st
     return jobs
 
 
-def cell_marker(model: Model, signal: str, part: str) -> str:
+def cell_marker(model: Model, signal: str, part: str, group: str | None = None) -> str:
     """Return how the model stands on a cell, IN-DOMAIN or ZERO-SHOT.
 
     A cell is in-domain when the support matrix says the model was trained for the signal and the
     part, and zero-shot when it is untrained for that part. The matrix belongs to the dialect, so
-    all sizes of a family share it.
+    all sizes of a family share it. When ``group`` is one whose source families are not checked
+    against the model's training data, a trained cell is marked as such and not as in-domain.
     """
     granularity = "score" if signal in SCORE_SIGNALS else "span"
     support = get_dialect(model.dialect).support(Scan(signal, part, granularity))
-    return "IN-DOMAIN" if support == "trained" else "ZERO-SHOT, UNTRAINED PART"
+    if support != "trained":
+        return "ZERO-SHOT, UNTRAINED PART"
+    if group in model.unverified_groups:
+        return "TRAINED PART, FAMILIES NOT VERIFIED"
+    return "IN-DOMAIN"
 
 
 def card_lines(name: str, group: str, signal: str, part: str) -> list[str]:
@@ -379,7 +398,7 @@ def not_run_lines(name: str, rows: list[dict[str, Any]], reason: str) -> list[st
             continue
         lines.append(
             f"{name:<12} {group:<16} {signal}/{part:<8} NOT RUN: {reason}"
-            f" {cell_marker(model, signal, part)}"
+            f" {cell_marker(model, signal, part, group)}"
         )
         lines.extend(card_lines(name, group, signal, part))
     return lines + not_in_pilot_lines(name)
@@ -409,6 +428,8 @@ def _load(
         package, family=model.dialect, device=device, config=config, model_version=version
     )
     print(f"{name:<12} loaded {model.hub_id} from {package.name}")
+    if model.dialect == "audit":
+        return detector, AuditDialect(read_audit_package(package)[1])
     return detector, Vela3Dialect(read_package(package)[1])
 
 
@@ -470,7 +491,7 @@ def run_model(
         print(
             _line(name, group, signal, part, body, seconds)
             + (f" SKIPPED {skipped} rows with nothing to scan" if skipped else "")
-            + f" {cell_marker(model, signal, part)}"
+            + f" {cell_marker(model, signal, part, group)}"
         )
         for card in card_lines(name, group, signal, part):
             print(card)

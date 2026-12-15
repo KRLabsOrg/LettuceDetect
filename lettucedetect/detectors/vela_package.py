@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.util
 import json
 import sys
 import threading
@@ -23,14 +24,15 @@ from typing import Any
 from lettucedetect.detectors.errors import ConfigurationError
 from lettucedetect.detectors.vela_dialects import (
     VELA3_POSITIVE_OPTIONS,
+    AuditWording,
     SpanSchema,
     Vela3Wording,
 )
 
-__all__ = ["LOCAL_FAMILIES", "load_runtime", "read_package"]
+__all__ = ["LOCAL_FAMILIES", "load_audit", "load_runtime", "read_audit_package", "read_package"]
 
 # The families a local package can belong to, which name the dialect that talks to them.
-LOCAL_FAMILIES = ("vela3",)
+LOCAL_FAMILIES = ("vela3", "audit")
 
 # The Python files of a package that import each other by bare module name.
 _BARE_MODULES = ("vela3_encoder", "vela3_schema", "ub_d3_common", "render31", "pico_schema")
@@ -42,6 +44,12 @@ _ROUTER_IDS = {
     "unsafe_request": ("p_harm", VELA3_POSITIVE_OPTIONS[("unsafe", "request")]),
     "unsafe_answer": ("r_harm", VELA3_POSITIVE_OPTIONS[("unsafe", "answer")]),
 }
+
+# What an audit-small package needs: its public interface, its runtime and its wording.
+_AUDIT_FILES = ("inference.py", "vela3_encoder.py", "questions.json", "thresholds.json")
+_AUDIT_MODULE = "lettucedetect_audit_small_inference"
+# The decision questions of ``questions.json`` the audit dialect asks, with the option that is a score.
+_AUDIT_DECISIONS = {"attack_dec": "jailbreak", "p_harm": "unsafe", "r_harm": "unsafe response"}
 
 _load_lock = threading.Lock()
 
@@ -132,10 +140,10 @@ def read_package(folder: Path) -> tuple[str, Vela3Wording]:
     )
 
 
-def _refuse_a_second_package(folder: Path) -> None:
+def _refuse_a_second_package(folder: Path, modules: tuple[str, ...] = _BARE_MODULES) -> None:
     """Raise if a module a package imports by bare name was loaded from another folder."""
     here = folder.resolve()
-    for name in _BARE_MODULES:
+    for name in modules:
         file = getattr(sys.modules.get(name), "__file__", None)
         if file and Path(file).parent.resolve() != here:
             raise ConfigurationError(
@@ -170,3 +178,106 @@ def load_runtime(folder: Path, device: object | None = None) -> Any:  # noqa: AN
         finally:
             with contextlib.suppress(ValueError):
                 sys.path.remove(str(folder))
+
+
+def _audit_decision(decisions: dict[str, Any], key: str) -> str:
+    """Return the text of the decision question ``key`` of ``questions.json``."""
+    entry = decisions.get(key)
+    options = entry.get("options") if isinstance(entry, dict) else None
+    text = entry.get("text") if isinstance(entry, dict) else None
+    if not (
+        isinstance(text, str)
+        and text
+        and isinstance(options, dict)
+        and _AUDIT_DECISIONS[key] in options
+    ):
+        raise _not_a_package(
+            f"questions.json has no decision {key!r} with the option {_AUDIT_DECISIONS[key]!r}"
+        )
+    return text
+
+
+def _audit_labels(questions: dict[str, Any], key: str) -> tuple[str, ...]:
+    """Return the label names of ``span.<key>`` of ``questions.json``."""
+    span = questions.get("span")
+    entry = span.get(key) if isinstance(span, dict) else None
+    labels = entry.get("labels") if isinstance(entry, dict) else None
+    if not (isinstance(labels, dict) and labels and all(isinstance(k, str) for k in labels)):
+        raise _not_a_package(f"questions.json has no span.{key} with labels")
+    return tuple(labels)
+
+
+def read_audit_package(folder: Path) -> tuple[str, AuditWording]:
+    """Return the name and the wording of the audit-small package in ``folder``.
+
+    :param folder: the package folder.
+    :return: the package's name (``questions.json``) and the labels and decision questions its
+        own files hold.
+    :raises ConfigurationError: (``model_load_failed``) ``folder`` is not a folder, a file is
+        missing or unreadable, or the files lack a label set or a decision question.
+    """
+    if not folder.is_dir():
+        raise _not_a_package("it is not a folder")
+    for name in _AUDIT_FILES:
+        if not (folder / name).is_file():
+            raise _not_a_package(f"{name} is missing")
+    questions = _read_json(folder, "questions.json")
+    name = questions.get("name")
+    decisions = questions.get("decision")
+    if not isinstance(name, str) or not name:
+        raise _not_a_package("questions.json has no name")
+    if not isinstance(decisions, dict):
+        raise _not_a_package("questions.json has no decisions")
+    toxic = tuple(code for code in _audit_labels(questions, "safety_p") if code != "ATTACK")
+    return name, AuditWording(
+        pii_types=_audit_labels(questions, "pii"),
+        toxic_codes=toxic,
+        attack=_audit_decision(decisions, "attack_dec"),
+        unsafe_request=_audit_decision(decisions, "p_harm"),
+        unsafe_answer=_audit_decision(decisions, "r_harm"),
+    )
+
+
+def load_audit(folder: Path, device: object | None = None) -> Any:  # noqa: ANN401
+    """Load the package's ``inference.AuditModel`` from ``folder``.
+
+    The package's ``inference.py`` is run from its file under a private module name, so a module of
+    yours called ``inference`` is neither used nor shadowed. This runs the package's own Python
+    code.
+
+    :param folder: the package folder.
+    :param device: passed to the package as text; its own default (CUDA if there is one, else
+        CPU) when ``None``.
+    :raises ConfigurationError: (``invalid_config``) another package's modules are loaded.
+    :raises ImportError: the package's code imports something that is not installed.
+    :raises OSError: a file of the package cannot be read.
+    """
+    here = folder.resolve()
+    with _load_lock:
+        _refuse_a_second_package(folder)
+        loaded = sys.modules.get(_AUDIT_MODULE)
+        if loaded is not None and Path(loaded.__file__).parent.resolve() != here:
+            raise ConfigurationError(
+                "Another audit-small package is already loaded in this process, and two packages "
+                "cannot share one. Load the other in its own process.",
+                code="invalid_config",
+                param="path",
+            )
+        spec = importlib.util.spec_from_file_location(_AUDIT_MODULE, here / "inference.py")
+        if spec is None or spec.loader is None:
+            raise _not_a_package("inference.py cannot be loaded")
+        # The package puts its own folder on the import path; take it off again unless it was there.
+        was_on_path = str(here) in sys.path or str(folder) in sys.path
+        try:
+            if loaded is None:
+                loaded = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(loaded)
+                sys.modules[_AUDIT_MODULE] = loaded
+            return loaded.AuditModel.from_pretrained(
+                str(here), **({} if device is None else {"device": str(device)})
+            )
+        finally:
+            if not was_on_path:
+                for entry in (str(here), str(folder)):
+                    while entry in sys.path:
+                        sys.path.remove(entry)

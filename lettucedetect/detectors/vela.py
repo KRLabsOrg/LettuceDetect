@@ -10,7 +10,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import transformers
@@ -48,12 +48,19 @@ from lettucedetect.detectors.vela_dialects import (
     DEFAULT_DIALECT,
     DEFAULT_INSTRUCTIONS,
     Ask,
+    AuditDialect,
     Vela3Dialect,
     VelaDialect,
     get_dialect,
     scans_for,
 )
-from lettucedetect.detectors.vela_package import LOCAL_FAMILIES, load_runtime, read_package
+from lettucedetect.detectors.vela_package import (
+    LOCAL_FAMILIES,
+    load_audit,
+    load_runtime,
+    read_audit_package,
+    read_package,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +172,10 @@ def _check_safety_options(config: VelaConfig) -> None:
                     f"{', '.join(ALLOWED_PARTS[signal])}.{hint}",
                     "parts",
                 )
+    if config.attack_output != "score" and "attack" not in asked:
+        raise _invalid_option(
+            "VelaConfig.attack_output is set but 'attack' is not in signals.", "attack_output"
+        )
     for signal in ("pii", "toxic", "attack", "unsafe"):
         for option in (f"{signal}_threshold", f"{signal}_labels"):
             if getattr(config, option, None) is not None and signal not in asked:
@@ -206,8 +217,13 @@ class VelaConfig(BaseModel):
     :param pii_threshold: probability above which a personal-data span is returned. ``None`` uses
         the model's calibrated threshold.
     :param toxic_threshold: the same for toxic spans.
-    :param attack_threshold: the same for the attack score, on a model that has one. Vela 2.0 has
-        none, so setting it there raises ``ConfigurationError``.
+    :param attack_threshold: the same for the attack score, on a model that has one, or for attack
+        spans. Vela 2.0 has no score threshold, so setting it there raises ``ConfigurationError``;
+        where attack is asked as spans too, it applies to the spans only.
+    :param attack_output: how attack is asked: ``"score"`` (the default), ``"spans"`` or
+        ``"both"``. Spans are the injected instructions themselves; over sources, one span list
+        per chunk. A model that has no attack spans rejects ``"spans"`` and ``"both"`` when the
+        detector is built.
     :param unsafe_threshold: the same for the unsafe score; Vela 2.0 has none either.
     :param pii_labels: the personal-data types to ask, a subset of what the model was trained on.
         ``None`` asks all of them.
@@ -238,6 +254,7 @@ class VelaConfig(BaseModel):
     unsafe_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     pii_labels: tuple[str, ...] | None = Field(default=None, min_length=1)
     toxic_labels: tuple[str, ...] | None = Field(default=None, min_length=1)
+    attack_output: Literal["score", "spans", "both"] = "score"
     allow_untrained: bool = False
     split_span_questions: bool = False
 
@@ -455,7 +472,8 @@ class VelaDetector(BaseDetector):
             resolved commit is used and this is only the fallback.
         :param dialect: the model family's dialect: ``"vela2"`` (Vela 2.0) or ``"vela3_d3"``
             (Vela 3 lite, mini, flash and turbo, which are built on the d3 decision models).
-            ``"vela3"`` is refused: a Vela 3 package loads with :meth:`from_local_package`.
+            ``"vela3"`` and ``"audit"`` are refused: a package loads with
+            :meth:`from_local_package`.
             A ``vela3_d3`` model downloads its base model, at a revision it pins itself, when it
             loads: 1.7 GB (lite), 9.1 GB (mini), 16.8 GB (flash) or 52.2 GB (turbo). It needs
             ``transformers>=5.17``. It places that base model on ``device`` itself.
@@ -464,9 +482,9 @@ class VelaDetector(BaseDetector):
             (``model_load_failed``) a local model could not be loaded.
         :raises UpstreamError: (``model_load_failed``) a hub model could not be loaded.
         """
-        if dialect == "vela3":
+        if dialect in ("vela3", "audit"):
             raise ConfigurationError(
-                "A Vela 3 package is a folder with its own code; load it with "
+                "A Vela 3 or audit-small package is a folder with its own code; load it with "
                 "VelaDetector.from_local_package.",
                 code="invalid_config",
                 param="dialect",
@@ -542,6 +560,12 @@ class VelaDetector(BaseDetector):
             ``base_url`` is not an ``http://`` or ``https://`` URL, or ``timeout`` is not positive;
             (``unsupported_signal``) the server cannot answer a question of the request.
         """
+        if dialect == "audit":
+            raise ConfigurationError(
+                "audit-small has no server; load its folder with VelaDetector.from_local_package.",
+                code="invalid_config",
+                param="dialect",
+            )
         # Fail on a bad name or an option the model cannot honour before building a client.
         _classify(get_dialect(dialect), config or VelaConfig())
         client = SystemOneClient(base_url, model=model, api_key=api_key, timeout=timeout)
@@ -563,7 +587,7 @@ class VelaDetector(BaseDetector):
         config: VelaConfig | None = None,
         model_version: str | None = None,
     ) -> VelaDetector:
-        """Load a local Vela 3 package (Vela 3 fast, Vela 3.1 fast, Vela 3.1 pico) and build the detector.
+        """Load a local package (Vela 3 fast, Vela 3.1 fast, Vela 3.1 pico, audit-small) and build the detector.
 
         The package is a folder you already hold, for example one downloaded with
         ``hf download``. Nothing is downloaded, and this method reads nothing from the
@@ -572,7 +596,9 @@ class VelaDetector(BaseDetector):
         package's own Python code runs in your process**, so load a copy you have reviewed and pin
         it to a commit you know; nothing here checks the files. The question wording and the label
         descriptions the detector asks with are read from the package's own
-        ``vela3_config.json`` and ``router_questions.json``.
+        ``vela3_config.json`` and ``router_questions.json``. An audit-small package is called
+        through its own ``inference.AuditModel``, with its labels and decision questions read from
+        its ``questions.json``; it routes, renders and picks thresholds itself.
 
         One package fits one process: the package files import each other by names that are the
         same in every package, so a second, different package would run on the first one's
@@ -580,8 +606,8 @@ class VelaDetector(BaseDetector):
         which is how to run another package. Loading the same package again is allowed.
 
         :param path: the package folder.
-        :param family: the family of the package, which names its dialect; ``"vela3"`` is the only
-            one.
+        :param family: the family of the package, which names its dialect: ``"vela3"`` or
+            ``"audit"`` (audit-small).
         :param device: device for the package; CUDA when available, else CPU, when ``None``.
         :param config: options, ``VelaConfig()`` when ``None``.
         :param model_version: version reported in ``usage``; the package has no commit to read.
@@ -599,14 +625,19 @@ class VelaDetector(BaseDetector):
                 param="family",
             )
         folder = Path(path)
-        name, wording = read_package(folder)
-        dialect = Vela3Dialect(wording)
+        dialect: VelaDialect
+        if family == "audit":
+            name, audit_wording = read_audit_package(folder)
+            dialect = AuditDialect(audit_wording)
+        else:
+            name, wording = read_package(folder)
+            dialect = Vela3Dialect(wording)
         # Fail on an option the family cannot honour before the package's code runs.
         _classify(dialect, config or VelaConfig())
         _require_runtime(_MIN_TRANSFORMERS_PACKAGE, name)
         started = time.perf_counter()
         try:
-            model = load_runtime(folder, device)
+            model = (load_audit if family == "audit" else load_runtime)(folder, device)
         except ImportError as exc:
             raise _missing_dependency("a package its model code imports") from exc
         except OSError as exc:
