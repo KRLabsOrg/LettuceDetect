@@ -21,15 +21,25 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from huggingface_hub import hf_hub_download
+
 from lettucedetect.detectors.errors import ConfigurationError
 from lettucedetect.detectors.vela_dialects import (
+    DEFAULT_VELA3_WORDING,
     VELA3_POSITIVE_OPTIONS,
     AuditWording,
     SpanSchema,
     Vela3Wording,
 )
 
-__all__ = ["LOCAL_FAMILIES", "load_audit", "load_runtime", "read_audit_package", "read_package"]
+__all__ = [
+    "LOCAL_FAMILIES",
+    "load_audit",
+    "load_runtime",
+    "read_audit_package",
+    "read_d3_package",
+    "read_package",
+]
 
 # The families a local package can belong to, which name the dialect that talks to them.
 LOCAL_FAMILIES = ("vela3", "audit")
@@ -138,6 +148,80 @@ def read_package(folder: Path) -> tuple[str, Vela3Wording]:
         unsafe_request=_router_question(questions, "unsafe_request"),
         unsafe_answer=_router_question(questions, "unsafe_answer"),
     )
+
+
+# The router questions a d3 model asks, by the id that switches its decision adapter on, with the
+# option of each that is the score.
+_D3_ROUTER = {
+    "attack": VELA3_POSITIVE_OPTIONS[("attack", "request")],
+    "p_harm": VELA3_POSITIVE_OPTIONS[("unsafe", "request")],
+    "r_harm": VELA3_POSITIVE_OPTIONS[("unsafe", "answer")],
+}
+_D3_FILES = ("vela3_config.json", "router_questions.json")
+
+
+def _d3_router_question(trained: dict[str, Any], qid: str) -> dict[str, Any]:
+    """Return the trained question ``qid`` of a d3 model's ``router_questions.json``."""
+    entry = trained.get(qid)
+    question = entry.get("question") if isinstance(entry, dict) else None
+    question = question if isinstance(question, dict) else {}
+    instructions = question.get("instructions")
+    criteria = question.get("criteria")
+    if not (
+        isinstance(instructions, str)
+        and instructions
+        and question.get("type") == "choice"
+        and isinstance(criteria, dict)
+        and _D3_ROUTER[qid] in criteria
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in criteria.items())
+    ):
+        raise _not_a_package(
+            f"router_questions.json has no choice question {qid!r} with the option "
+            f"{_D3_ROUTER[qid]!r}"
+        )
+    return {"type": "choice", "instructions": instructions, "criteria": dict(criteria)}
+
+
+def read_d3_package(
+    model_id: str, *, revision: str | None = None, cache_dir: str | Path | None = None
+) -> tuple[Vela3Wording, dict[str, dict[str, Any]]]:
+    """Return the wording and the router questions of a d3 model, read from its own files.
+
+    A folder is read in place. For a hub id the two small files, ``vela3_config.json`` and
+    ``router_questions.json``, are fetched at ``revision`` into the Hugging Face cache, so the
+    model that loads next finds them there. A d3 package has no toxic schema; the toxic wording is
+    the shared one.
+
+    :param model_id: a model folder or a Hugging Face model id.
+    :param revision: the revision to read for a hub id.
+    :param cache_dir: the Hugging Face cache for a hub id; the default cache when ``None``.
+    :return: the span wording, and the router questions by the id that switches the decision
+        adapter on (``attack``, ``p_harm``, ``r_harm``).
+    :raises ConfigurationError: (``model_load_failed``) a file lacks a question or a label set that
+        a signal needs.
+    :raises OSError: a hub file cannot be fetched.
+    """
+    folder = Path(model_id)
+    if not folder.is_dir():
+        paths = [
+            Path(hf_hub_download(model_id, name, revision=revision, cache_dir=cache_dir))
+            for name in _D3_FILES
+        ]
+        folder = paths[0].parent
+    config = _read_json(folder, "vela3_config.json")
+    trained = _read_json(folder, "router_questions.json").get("trained_questions")
+    if not isinstance(trained, dict):
+        raise _not_a_package("router_questions.json has no trained_questions")
+    router = {qid: _d3_router_question(trained, qid) for qid in _D3_ROUTER}
+    wording = Vela3Wording(
+        pii=_schema(config, "pii"),
+        toxic=DEFAULT_VELA3_WORDING.toxic,
+        halu=_schema(config, "halu"),
+        attack=router["attack"]["instructions"],
+        unsafe_request=router["p_harm"]["instructions"],
+        unsafe_answer=router["r_harm"]["instructions"],
+    )
+    return wording, router
 
 
 def _refuse_a_second_package(folder: Path, modules: tuple[str, ...] = _BARE_MODULES) -> None:

@@ -49,6 +49,7 @@ from lettucedetect.detectors.vela_dialects import (
     DEFAULT_INSTRUCTIONS,
     Ask,
     AuditDialect,
+    Vela3D3Dialect,
     Vela3Dialect,
     VelaDialect,
     get_dialect,
@@ -59,6 +60,7 @@ from lettucedetect.detectors.vela_package import (
     load_audit,
     load_runtime,
     read_audit_package,
+    read_d3_package,
     read_package,
 )
 
@@ -497,11 +499,16 @@ class VelaDetector(BaseDetector):
             :meth:`from_local_package`.
             A ``vela3_d3`` model downloads its base model, at a revision it pins itself, when it
             loads: 1.7 GB (lite), 9.1 GB (mini), 16.8 GB (flash) or 52.2 GB (turbo). It needs
-            ``transformers>=5.17``. It places that base model on ``device`` itself.
+            ``transformers>=5.17``. It places that base model on ``device`` itself. Before it loads,
+            the model's ``vela3_config.json`` and ``router_questions.json`` are read (fetched at
+            ``revision`` for a hub id) and the detector asks with their wording; the toxic wording
+            is the shared one, because the files have none.
         :param loader_kwargs: passed to ``AutoModel.from_pretrained``, for example ``cache_dir``.
         :raises ConfigurationError: (``missing_dependency``) the ``vela`` extra is not installed;
-            (``model_load_failed``) a local model could not be loaded.
-        :raises UpstreamError: (``model_load_failed``) a hub model could not be loaded.
+            (``model_load_failed``) a local model could not be loaded, or a ``vela3_d3`` model's
+            files lack a question or a label set a signal needs.
+        :raises UpstreamError: (``model_load_failed``) a hub model, or the files of a ``vela3_d3``
+            hub model, could not be loaded.
         """
         if dialect in ("vela3", "audit"):
             raise ConfigurationError(
@@ -521,7 +528,16 @@ class VelaDetector(BaseDetector):
             _check_runtime(model_id)
         is_local = Path(model_id).is_dir()
         kwargs: dict[str, Any] = {**loader_kwargs, "revision": revision, "trust_remote_code": True}
+        built: str | VelaDialect = dialect
         if on_d3:
+            # Read what the model was trained with before its code runs.
+            try:
+                wording, router = read_d3_package(
+                    model_id, revision=revision, cache_dir=loader_kwargs.get("cache_dir")
+                )
+            except OSError as exc:
+                raise _model_load_error(model_id, is_local) from exc
+            built = Vela3D3Dialect(wording, router)
             placed = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
             kwargs["device"] = str(placed)
         started = time.perf_counter()
@@ -541,7 +557,7 @@ class VelaDetector(BaseDetector):
         if not is_local:
             version = _resolved_commit(model_id, kwargs) or model_version
         detector = cls(
-            model, config=config, model_id=model_id, model_version=version, dialect=dialect
+            model, config=config, model_id=model_id, model_version=version, dialect=built
         )
         detector._load_warnings = _unpinned(model_version if is_local else revision)
         _log_model_loaded(model_id, version, placed, started, module_logger=logger)

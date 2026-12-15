@@ -1044,8 +1044,9 @@ def _span_question(wording: Vela3Wording, scan: Scan, config: VelaConfig) -> dic
 
 # The router questions of Vela 3 on d3, by the question id that switches the decision adapter on:
 # the instructions and the criteria it was trained with (``router_questions.json`` of the four
-# models, identical in all). The option keys are the ones whose probability is the score
-# (:data:`VELA3_POSITIVE_OPTIONS`).
+# models, identical in all). A detector loaded with ``from_pretrained`` asks with the files of its
+# own model instead; these are for a dialect built by name. The option keys are the ones whose
+# probability is the score (:data:`VELA3_POSITIVE_OPTIONS`).
 _D3_ROUTER_QUESTIONS: dict[str, dict[str, Any]] = {
     "attack": {
         "type": "choice",
@@ -1108,9 +1109,17 @@ class Vela3D3Dialect(_Vela3Family):
 
     name = "vela3_d3"
 
-    def __init__(self, wording: Vela3Wording = DEFAULT_VELA3_WORDING) -> None:
-        """Build the dialect with the wording of the span questions; the shared one by default."""
+    def __init__(
+        self,
+        wording: Vela3Wording = DEFAULT_VELA3_WORDING,
+        router: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Build the dialect with the wording of the span questions and the router questions.
+
+        The shared wording and the built-in router questions are the default.
+        """
         self.wording = wording
+        self.router = _D3_ROUTER_QUESTIONS if router is None else router
 
     def call_options(self, model: object) -> dict[str, Any]:
         """Return no options: a d3 model is called with the state and the questions."""
@@ -1181,7 +1190,7 @@ class Vela3D3Dialect(_Vela3Family):
             state: str | dict[str, str] = texts[scan.part]
             if qid == "r_harm":
                 state = {_ROLES[part]: texts[part] for part in ("request", "answer") if texts[part]}
-            return state, qid, dict(_D3_ROUTER_QUESTIONS[qid])
+            return state, qid, dict(self.router[qid])
         parts: tuple[Part, ...] = (scan.part,)
         if scan.signal == "hallucination":
             parts = ("request", "source", "answer")

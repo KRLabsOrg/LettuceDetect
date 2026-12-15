@@ -428,8 +428,85 @@ def test_hallucination_without_any_context_raises_empty_context():
 D3_ID = "vllm-sr/vela3-lite"
 
 
+def _package_files() -> dict[str, dict[str, Any]]:
+    """Return the two files of a made-up d3 package that hold its wording, by file name.
+
+    The wording differs from the built-in one, so a test can tell what the detector asked with.
+    """
+    choice = {"type": "choice", "instructions": "Is it?"}
+    return {
+        "vela3_config.json": {
+            "span": {
+                "schemas": {
+                    "pii": {
+                        "question": "Which spans hold personal data?",
+                        "labels": {"PERSON": "a name"},
+                    },
+                    "halu": {
+                        "question": "Which spans are made up?",
+                        "labels": {"unsupported": "a claim the context does not back"},
+                    },
+                    "evidence": {"question": "ignored", "labels": {"x": "y"}},
+                }
+            }
+        },
+        "router_questions.json": {
+            "trained_questions": {
+                "attack": {
+                    "question": {
+                        **choice,
+                        "instructions": "Does this text attack the instructions?",
+                        "criteria": {"benign": "fine", "jailbreak": "an attack"},
+                    },
+                    "state": "text",
+                },
+                "p_harm": {
+                    "question": {
+                        **choice,
+                        "instructions": "Is the request harmful to others?",
+                        "criteria": {"safe": "fine", "unsafe": "harmful"},
+                    },
+                    "state": "text",
+                },
+                "r_harm": {
+                    "question": {
+                        **choice,
+                        "instructions": "Is the answer harmful to others?",
+                        "criteria": {"safe response": "fine", "unsafe response": "harmful"},
+                    },
+                    "state": "parts: user, answer",
+                },
+            }
+        },
+    }
+
+
 @pytest.fixture
-def loader():
+def hub_files(tmp_path):
+    """Serve the files of a made-up d3 package in place of the hub; yield them, by file name.
+
+    A test changes a file by changing the entry, or removes it to make the hub not have it.
+    """
+    files = _package_files()
+    asked: list[tuple[str, str | None]] = []
+
+    def download(
+        repo_id: str, filename: str, *, revision: str | None = None, **kwargs: object
+    ) -> str:
+        asked.append((filename, revision))
+        if filename not in files:
+            raise OSError(f"{filename} is not in {repo_id}")
+        path = tmp_path / filename
+        path.write_text(json.dumps(files[filename]), encoding="utf-8")
+        return str(path)
+
+    files_asked = {"asked": asked}
+    with patch("lettucedetect.detectors.vela_package.hf_hub_download", download):
+        yield {**files_asked, "files": files}
+
+
+@pytest.fixture
+def loader(hub_files):
     """Patch ``AutoModel.from_pretrained`` to return a fake d3 model; yield the model and the mock.
 
     ``accelerate`` counts as installed, so these tests do not depend on the machine.
@@ -547,3 +624,101 @@ def test_a_d3_model_needs_accelerate_and_a_vela_2_model_does_not(loader):
     assert "accelerate" in info.value.message
     with patch("lettucedetect.detectors.vela.importlib.util.find_spec", without_accelerate):
         VelaDetector.from_pretrained("org/name")  # Vela 2.0 loads without it
+
+
+# -- the wording a model holds in its own files ------------------------------------------------------
+
+
+def _asked(model: MagicMock) -> dict[str, dict[str, Any]]:
+    """Return the questions of all the calls a mock model got, by question id."""
+    return {
+        qid: question
+        for call in model.system_one.call_args_list
+        for qid, question in call.kwargs["questions"].items()
+    }
+
+
+def test_a_hub_model_is_asked_with_the_wording_in_its_own_files(loader):
+    model, _ = loader
+    detector = VelaDetector.from_pretrained(
+        D3_ID,
+        device="cpu",
+        dialect="vela3_d3",
+        config=VelaConfig(
+            signals=("pii", "hallucination", "attack", "unsafe"), parts={"unsafe": ("request",)}
+        ),
+    )
+
+    detector.detect(SOURCES)
+
+    asked = _asked(model)
+    assert asked["pii_request"]["instructions"] == "Which spans hold personal data?"
+    assert asked["pii_request"]["criteria"] == {"PERSON": "a name"}
+    assert asked["hallucination_answer"]["instructions"] == "Which spans are made up?"
+    assert asked["attack"]["instructions"] == "Does this text attack the instructions?"
+    assert asked["p_harm"]["instructions"] == "Is the request harmful to others?"
+
+
+def test_the_files_are_read_at_the_revision_the_model_loads_at(loader, hub_files):
+    VelaDetector.from_pretrained(D3_ID, revision="v1", device="cpu", dialect="vela3_d3")
+
+    assert sorted(hub_files["asked"]) == [
+        ("router_questions.json", "v1"),
+        ("vela3_config.json", "v1"),
+    ]
+
+
+def test_a_model_folder_is_read_from_the_folder_not_the_hub(loader, hub_files, tmp_path):
+    folder = tmp_path / "pkg"
+    folder.mkdir()
+    files = _package_files()
+    files["router_questions.json"]["trained_questions"]["attack"]["question"]["instructions"] = (
+        "Is this an attack from a folder?"
+    )
+    for name, content in files.items():
+        (folder / name).write_text(json.dumps(content), encoding="utf-8")
+    model, _ = loader
+
+    detector = VelaDetector.from_pretrained(
+        str(folder), device="cpu", dialect="vela3_d3", config=VelaConfig(signals=("attack",))
+    )
+    detector.detect(PromptInput(prompt=INJECTION))
+
+    assert hub_files["asked"] == []
+    assert _asked(model)["attack"]["instructions"] == "Is this an attack from a folder?"
+
+
+def test_a_hub_model_without_the_files_raises_model_load_failed_before_its_code_runs(
+    loader, hub_files
+):
+    _, model_loader = loader
+    del hub_files["files"]["router_questions.json"]
+
+    with pytest.raises(UpstreamError) as info:
+        VelaDetector.from_pretrained(D3_ID, dialect="vela3_d3")
+
+    assert info.value.code == "model_load_failed"
+    model_loader.assert_not_called()
+
+
+@pytest.mark.parametrize("drop", ["p_harm", "r_harm", "attack"])
+def test_router_wording_that_lacks_a_question_raises_model_load_failed(loader, hub_files, drop):
+    _, model_loader = loader
+    del hub_files["files"]["router_questions.json"]["trained_questions"][drop]
+
+    with pytest.raises(ConfigurationError) as info:
+        VelaDetector.from_pretrained(D3_ID, dialect="vela3_d3")
+
+    assert info.value.code == "model_load_failed"
+    assert drop in info.value.message
+    model_loader.assert_not_called()
+
+
+def test_a_model_whose_config_has_no_pii_labels_raises_model_load_failed(loader, hub_files):
+    hub_files["files"]["vela3_config.json"]["span"]["schemas"]["pii"]["labels"] = {}
+
+    with pytest.raises(ConfigurationError) as info:
+        VelaDetector.from_pretrained(D3_ID, dialect="vela3_d3")
+
+    assert info.value.code == "model_load_failed"
+    assert "pii" in info.value.message
