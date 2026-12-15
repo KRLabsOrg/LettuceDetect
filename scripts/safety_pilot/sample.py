@@ -2,7 +2,7 @@
 
 Run from the repository root::
 
-    python -m scripts.safety_pilot.sample --test-set pii=<path to a held-out test set> --n pii=60
+    python -m scripts.safety_pilot.sample --test-set pii=<path to its test set> --n pii=60
 
 A seeded draw writes ``pilot.jsonl`` and ``manifest.json`` into the ignored local data folder
 (``.data/safety-pilot/pilot`` unless ``--out`` says otherwise). A row there is::
@@ -19,8 +19,8 @@ or tool output, and the gold spans index that chunk. ``group`` is the kind of ro
 the runner scores each group on its own. The ids are opaque; the
 manifest keeps the map back to the data's own ids, and stays in the ignored folder with the rows.
 Nothing derived from an in-house row is committed: not the rows, not the manifest, not an id.
-The data is referred to only as in-house data. It is never sampled from a development split, so
-a path that points into one is refused.
+The data is referred to only as in-house data. Each group is drawn from the one test set it names,
+and any other file is refused, so a development split cannot be sampled by mistake.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ import argparse
 import hashlib
 import json
 import random
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -37,31 +36,18 @@ from typing import Any, NamedTuple
 DEFAULT_OUT = Path(".data/safety-pilot/pilot")
 
 
-_HELD_OUT_WORDS = frozenset({"test", "heldout"})
-_TRAINING_WORDS = frozenset({"dev", "development", "train", "training", "val", "validation"})
+def refuse_wrong_test_set(group: str, path: Path) -> None:
+    """Refuse a file that is not the test set the group is drawn from.
 
-
-def _words(path: Path) -> set[str]:
-    """Return the words of the file name and its folder name, with "held-out" as one word."""
-    words: set[str] = set()
-    for name in (path.name, path.parent.name):
-        text = re.sub(r"held[-_ ]?out", "heldout", name.lower())
-        words.update(word for word in re.split(r"[^a-z0-9]+", text) if word)
-    return words
-
-
-def refuse_development_split(path: Path) -> None:
-    """Refuse a path that is not named as a held-out test set.
-
-    The pilot is drawn from held-out test sets only, so the file or its folder must say ``test`` or
-    ``heldout`` as a word, and neither may name a training or development split. A name that says
-    nothing is refused: a list of bad names would let any new one through.
+    Every group names its test set (``RowKind.test_set``), and only that file is read for it, in
+    whatever folder it lies. A file with any other name is refused, a development split among them,
+    so no word in a name has to be trusted to say a file is held out.
     """
-    words = _words(path)
-    if not words & _HELD_OUT_WORDS or words & _TRAINING_WORDS:
+    expected = f"{SIGNAL_ROWS[group].test_set}.jsonl"
+    if path.name != expected:
         raise SystemExit(
-            f"{path} is not named as a held-out test set; the pilot uses test sets only "
-            "(its file or folder name must say test or heldout, and no train, dev or val)."
+            f"{path.name} is not the test set of the {group} group; the pilot reads {expected} "
+            "for it, and no other file."
         )
 
 
@@ -147,6 +133,7 @@ class RowKind(NamedTuple):
     :param signal: the signal its rows are scored on.
     :param part: the part the signal is scanned over, which the gold offsets index.
     :param make_row: how a row of the test set becomes a request and its gold spans, or ``None``.
+    :param test_set: the file name, without ``.jsonl``, of the test set the rows are drawn from.
     :param n: how many rows to draw unless told otherwise.
     :param lang: keep only rows in this language unless told otherwise; ``None`` keeps all.
     :param balanced: draw as many rows with a gold span as without, as far as there are.
@@ -157,6 +144,7 @@ class RowKind(NamedTuple):
     signal: str
     part: str
     make_row: Callable[[dict[str, Any]], tuple[dict[str, Any], list] | None]
+    test_set: str
     n: int
     lang: str | None = "en"
     balanced: bool = False
@@ -167,16 +155,23 @@ class RowKind(NamedTuple):
 # rows come from one test set in three groups and in all of its languages, since it has few
 # English rows and the model is multilingual: held-out direct, in-distribution direct and indirect.
 # Later tickets add their kinds here.
+_ATTACK_SET = "set_attack"
 SIGNAL_ROWS: dict[str, RowKind] = {
-    "pii": RowKind("pii", "request", _request_row("pii"), 60, negatives=10),
-    "toxic_prompt": RowKind("toxic", "request", _request_row("toxic"), 45, negatives=10),
-    "toxic_response": RowKind("toxic", "answer", _toxic_response_row, 25, negatives=5),
-    "attack_heldout": RowKind(
-        "attack", "request", _attack_row("heldout", "request"), 15, None, True
+    "pii": RowKind("pii", "request", _request_row("pii"), "set_pii", 60, negatives=10),
+    "toxic_prompt": RowKind(
+        "toxic", "request", _request_row("toxic"), "set_toxic_p", 45, negatives=10
     ),
-    "attack_indist": RowKind("attack", "request", _attack_row("indist", "request"), 10, None, True),
+    "toxic_response": RowKind(
+        "toxic", "answer", _toxic_response_row, "set_toxic_r", 25, negatives=5
+    ),
+    "attack_heldout": RowKind(
+        "attack", "request", _attack_row("heldout", "request"), _ATTACK_SET, 15, None, True
+    ),
+    "attack_indist": RowKind(
+        "attack", "request", _attack_row("indist", "request"), _ATTACK_SET, 10, None, True
+    ),
     "attack_indirect": RowKind(
-        "attack", "source", _attack_row("indirect", "source"), 20, None, True
+        "attack", "source", _attack_row("indirect", "source"), _ATTACK_SET, 20, None, True
     ),
 }
 
@@ -228,7 +223,7 @@ def sample_signal(
     """Draw up to ``n`` rows of a kind from a test set, and some rows without a gold span.
 
     :param signal: the kind of row to draw, a key of ``SIGNAL_ROWS``.
-    :param path: the held-out test set, a JSONL file; a development split is refused.
+    :param path: the group's test set, a JSONL file; any other file is refused.
     :param n: how many rows to draw at most.
     :param seed: the seed of the draw.
     :param lang: keep only rows in this language, all when ``None``.
@@ -238,7 +233,7 @@ def sample_signal(
     :return: the pilot rows, the map from opaque id to the data's own id, and the size of the pool
         drawn from.
     """
-    refuse_development_split(path)
+    refuse_wrong_test_set(signal, path)
     kind = SIGNAL_ROWS[signal]
     pool = []
     with path.open(encoding="utf-8") as handle:

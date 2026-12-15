@@ -10,39 +10,52 @@ import pytest
 from scripts.safety_pilot import sample
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "pii_test.jsonl",
-        "test.jsonl",
-        "pii-heldout.jsonl",
-        "held_out_pii.jsonl",
-        "test/pii.jsonl",
-        "heldout/pii.jsonl",
-    ],
-)
-def test_a_test_set_is_accepted(path):
-    sample.refuse_development_split(Path(path))
+def _named(group: str) -> Path:
+    """Return a path to the test set the group is drawn from, in some folder."""
+    return Path("anywhere") / "else" / f"{sample.SIGNAL_ROWS[group].test_set}.jsonl"
+
+
+@pytest.mark.parametrize("group", sorted(sample.SIGNAL_ROWS))
+def test_the_named_test_set_of_a_group_is_accepted_wherever_it_lies(group):
+    sample.refuse_wrong_test_set(group, _named(group))
 
 
 @pytest.mark.parametrize(
-    "path",
+    "name",
     [
         "dev.jsonl",
-        "val.jsonl",
-        "validation.jsonl",
         "train.jsonl",
-        "pii.jsonl",  # nothing says it is held out
-        "latest.jsonl",  # contains "test" but is not a test split
-        "dev_test.jsonl",  # a name that says both is refused
-        "validation/pii_test.jsonl",
-        "dev/pii.jsonl",
-        "devset.jsonl",
+        "eval.jsonl",
+        "pii_test.jsonl",  # a test-like name is no longer enough: the group names its set
+        "latest.jsonl",
     ],
 )
-def test_a_split_that_is_not_named_a_test_set_is_refused(path):
-    with pytest.raises(SystemExit):
-        sample.refuse_development_split(Path(path))
+def test_a_file_that_is_not_the_test_set_of_the_group_is_refused(name):
+    with pytest.raises(SystemExit, match="test set"):
+        sample.refuse_wrong_test_set("pii", Path(name))
+
+
+def test_the_test_set_of_another_group_is_refused():
+    with pytest.raises(SystemExit, match="test set"):
+        sample.refuse_wrong_test_set("pii", _named("toxic_prompt"))
+
+
+def test_the_three_attack_groups_read_one_test_set():
+    assert len({sample.SIGNAL_ROWS[g].test_set for g in sample.SIGNAL_ROWS if "attack" in g}) == 1
+
+
+def test_the_other_groups_each_have_a_test_set_of_their_own():
+    others = [sample.SIGNAL_ROWS[g].test_set for g in sample.SIGNAL_ROWS if "attack" not in g]
+
+    assert len(set(others)) == len(others)
+
+
+def test_a_group_is_refused_before_any_row_is_read(tmp_path):
+    path = tmp_path / "dev.jsonl"
+    path.write_text("not json at all\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="test set"):
+        sample.sample_signal("pii", path, 5, 0, "en", 8000)
 
 
 # -- the rows it draws --------------------------------------------------------------------------
@@ -50,7 +63,7 @@ def test_a_split_that_is_not_named_a_test_set_is_refused(path):
 
 def _test_set(tmp_path: Path, positives: int, negatives: int) -> Path:
     """Write a made-up test set of personal-data rows, some with a gold span and some without."""
-    path = tmp_path / "pii_test.jsonl"
+    path = tmp_path / f"{sample.SIGNAL_ROWS['pii'].test_set}.jsonl"
     rows = [
         {"id": f"p{i}", "text": f"Call Tom Baker at row {i}.", "spans": [[5, 14, "PERSON"]]}
         for i in range(positives)
