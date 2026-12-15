@@ -666,7 +666,8 @@ class VelaDetector(BaseDetector):
         One package fits one process: the package files import each other by names that are the
         same in every package, so a second, different package would run on the first one's
         modules. It is refused with a ``ConfigurationError`` that points to :meth:`from_server`,
-        which is how to run another package. Loading the same package again is allowed.
+        which is how to run another Vela 3 package; audit-small has no server, so its error says
+        to load it in its own process. Loading the same package again is allowed.
 
         :param path: the package folder.
         :param family: the family of the package, which names its dialect: ``"vela3"`` or

@@ -614,6 +614,23 @@ def test_a_second_package_in_one_process_is_refused(tmp_path):
     assert info.value.code == "invalid_config"
 
 
+def test_audit_small_after_a_vela3_package_points_to_its_own_process_not_a_server(
+    tmp_path, monkeypatch
+):
+    other = tmp_path / "vela3-fast"
+    other.mkdir()
+    loaded = type(sys)("vela3_encoder")
+    loaded.__file__ = str(other / "vela3_encoder.py")
+    monkeypatch.setitem(sys.modules, "vela3_encoder", loaded)
+
+    with pytest.raises(ConfigurationError) as info:
+        VelaDetector.from_local_package(_make_audit_package(tmp_path), family="audit")
+
+    assert info.value.code == "invalid_config"
+    assert "from_server" not in str(info.value)
+    assert "own process" in str(info.value)
+
+
 @pytest.mark.parametrize(
     "broken", [{"decision": {}}, {"span": {"pii": {"labels": {}}}}, {"name": ""}]
 )

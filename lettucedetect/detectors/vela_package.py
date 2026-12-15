@@ -229,16 +229,24 @@ def read_d3_package(
     return wording, router
 
 
-def _refuse_a_second_package(folder: Path, modules: tuple[str, ...] = _BARE_MODULES) -> None:
-    """Raise if a module a package imports by bare name was loaded from another folder."""
+_SERVE_IT = "Serve this package and call it with VelaDetector.from_server instead."
+_OWN_PROCESS = "audit-small has no server: load it in its own process instead."
+
+
+def _refuse_a_second_package(
+    folder: Path, way_out: str = _SERVE_IT, modules: tuple[str, ...] = _BARE_MODULES
+) -> None:
+    """Raise if a module a package imports by bare name was loaded from another folder.
+
+    :param way_out: the sentence that tells the caller how to run both packages.
+    """
     here = folder.resolve()
     for name in modules:
         file = getattr(sys.modules.get(name), "__file__", None)
         if file and Path(file).parent.resolve() != here:
             raise ConfigurationError(
                 "Another Vela package is already loaded in this process, and two packages cannot "
-                "share one: their modules have the same names. Serve this package and call it "
-                "with VelaDetector.from_server instead.",
+                f"share one: their modules have the same names. {way_out}",
                 code="invalid_config",
                 param="path",
             )
@@ -343,7 +351,7 @@ def load_audit(folder: Path, device: object | None = None) -> Any:  # noqa: ANN4
     """
     here = folder.resolve()
     with _load_lock:
-        _refuse_a_second_package(folder)
+        _refuse_a_second_package(folder, _OWN_PROCESS)
         loaded = sys.modules.get(_AUDIT_MODULE)
         if loaded is not None and (
             loaded.__file__ is None or Path(loaded.__file__).parent.resolve() != here
