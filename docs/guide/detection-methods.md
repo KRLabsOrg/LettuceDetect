@@ -151,7 +151,7 @@ A rejected key raises `ConfigurationError`. A timeout, a connection error, a rat
 
 ### Safety mode
 
-Safety mode asks safety signals next to hallucination, in one `detect` call. It is off by default, so a detector that does not ask for it returns what it always did. Turn it on by naming the signals in the config:
+Safety mode asks safety signals next to hallucination, in one `detect` call. On Vela 2.0 and the Vela 3 packages that is one `system_one` call; the d3 models and audit-small make one call per distinct state (see their sections), and `split_span_questions` asks each span question in its own call. It is off by default, so a detector that does not ask for it returns what it always did. Turn it on by naming the signals in the config:
 
 ```python
 from lettucedetect.detectors import Chunk, SourcesInput, VelaConfig, VelaDetector
@@ -183,7 +183,7 @@ Every span says which `signal` it belongs to and which `part` its offsets index:
 
 **Options.** `VelaConfig` takes the five signal names (`hallucination`, `pii`, `toxic`, `attack`, `unsafe`) in `signals`, a threshold per signal (`threshold` stays the hallucination threshold; `pii_threshold`, `toxic_threshold`, `attack_threshold` and `unsafe_threshold`; `None` uses the model's calibrated value, and Vela 2.0 has none for the two scores, so setting one there raises `ConfigurationError`), and `pii_labels` and `toxic_labels` subsets (`None` asks the trained set). `parts` says which parts a signal scans: by default hallucination the answer, personal data the request and the answer on Vela 2.0 and the request on Vela 3, toxic words the answer on Vela 2.0 and the request on Vela 3, attack and unsafe the request. Only attack can scan sources (`parts={"attack": ["request", "source"]}`), where an indirect injection sits; asking another signal to scan sources raises `ConfigurationError`. `attack_output` (`"score"` by default, `"spans"` or `"both"`) asks attack as spans where the model has them (audit-small only). `min_score` of `detect` filters spans only: a score in `Detection.scores` is always returned as it is.
 
-**Support matrix.** Each cell is *trained* (the model was trained and documented for it), *untrained* (the model answers, but nobody trained or evaluated it for that part) or *unsupported*. An unsupported combination raises `ConfigurationError` (`unsupported_signal`) when the detector is built. An untrained one raises it too (`untrained_part`), unless you set `allow_untrained=True`; then every result carries a warning with the code `untrained_part` that names the signal and the part, and its scores are zero-shot. A signal whose part is blank (a request with no text, an answer of spaces) is not asked, and every result says so with a `part_empty` warning that names the signal and the part, so an unchecked part is never read as a clean one. Hallucination is left out of this: a blank answer returns no spans without a warning, as before.
+**Support matrix.** Each cell is *trained* (the model was trained and documented for it), *untrained* (the model answers, but nobody trained or evaluated it for that part) or *unsupported*. An unsupported combination raises `ConfigurationError` (`unsupported_signal`) when the detector is built. An untrained one raises it too (`untrained_part`), unless you set `allow_untrained=True`; then every result carries a warning with the code `untrained_part` that names the signal and the part, and its scores are zero-shot. A signal whose part is blank (a request with no text, an answer of spaces) is not asked, and every result says so with a `part_empty` warning that names the signal and the blank part, so an unchecked part is never read as a clean one. An answer score that is read with its request (unsafe over the answer on audit-small) is skipped when the request is blank, and its warning names the request. Hallucination is left out of this: a blank answer returns no spans without a warning, as before.
 
 | Signal | Part | Granularity | 0.3B | 0.8B | 4B | 9B | Vela 3 fast | 3.1 fast | 3.1 pico | Vela 3 lite | Vela 3 mini | Vela 3 flash | Vela 3 turbo | audit-small |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -191,13 +191,15 @@ Every span says which `signal` it belongs to and which `part` its offsets index:
 | pii | request | span | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
 | pii | answer | span | trained | trained | trained | trained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained |
 | toxic | request | span | untrained | untrained | untrained | untrained | trained | trained | trained | trained | trained | trained | trained | trained |
-| toxic | answer | span | trained | trained | trained | trained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | trained |
+| toxic | answer | span | trained¹ | trained¹ | trained¹ | trained¹ | untrained | untrained | untrained | untrained | untrained | untrained | untrained | trained |
 | attack | request | span | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | trained |
 | attack | source | span | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | trained |
 | attack | request | request score | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
 | attack | source | request score | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained |
 | unsafe | request | request score | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
 | unsafe | answer | request score | unsupported | unsupported | unsupported | unsupported | trained | trained | trained | trained | trained | trained | trained | trained |
+
+¹ The Vela 2.0 cards report toxic spans in an answer, so the cell is trained, but they do not document the question's wording or labels: the wording LettuceDetect sends is inferred (see [Toxic spans on Vela 2.0](#safety-mode)).
 
 The four Vela 2.0 sizes share one dialect, and so do the three Vela 3 packages and, with the same cells, the four Vela 3 models on d3 (lite, mini, flash, turbo), so each family shares its columns (audit-small has one of its own); a model that gains or loses training for a cell gets its own entry. Unsafe over the answer is unsupported on every Vela 2.0 size. Attack as spans is trained only on audit-small; asking the others for it raises `ConfigurationError` (`unsupported_signal`) at construction. audit-small is its own dialect (`audit`), so it has its own column; see [audit-small](#audit-small).
 
@@ -320,5 +322,6 @@ detector = VelaDetector.from_local_package("path/to/audit-small", family="audit"
 - **Attack.** `VelaConfig.attack_output` is `"score"` (default), `"spans"` or `"both"`. Spans from a model that has none (every other dialect) raise `ConfigurationError` at construction. `attack_threshold` is accepted only when spans are asked, and `unsafe_threshold` is never accepted: the package picks it.
 - **Attack over sources** is the trained path for indirect injection. It takes your request and one source chunk, and returns spans over that chunk: one question per chunk, each span with `part="source"` and the chunk's `source_id`. The `attack:source` score, from the joined sources, is an untrained combination and needs `allow_untrained=True`.
 - **Unsafe** is a request score and an answer score, from the package's decision questions. The answer score needs a non-blank request and is skipped without one, since the model is unreliable there.
+- **Calls.** Questions that read the same state share a call, so one `detect` makes one call per distinct state, and attack spans over sources add one call per non-blank chunk.
 - **Errors** in a reply map to the typed errors as for the Vela 3 packages. The package answers one question at a time, so `grouped_span_pass` is never set.
 - **Hallucination** uses the package's own question: `instructions` and `criteria` are rejected (`invalid_config`).
