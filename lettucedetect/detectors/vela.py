@@ -704,6 +704,10 @@ class VelaDetector(BaseDetector):
         if isinstance(request, SourcesInput):
             units["sources"] = len(request.sources)
             units["source_chars"] = sum(len(chunk.text) for chunk in request.sources)
+            # The question is sent only when a signal scans the request, so a hallucination-only
+            # call keeps the units it always had. A prompt is counted as ``source_chars``.
+            if request.question and any(scan.part == "request" for scan in self._scans):
+                units["question_chars"] = len(request.question)
         else:
             units["source_chars"] = len(request.prompt)
         asks = self._dialect.ask(request, self._scans, self.config)

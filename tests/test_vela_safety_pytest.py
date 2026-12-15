@@ -233,6 +233,21 @@ def test_hallucination_without_an_answer_is_a_configuration_error():
     assert info.value.code == "answer_required"
 
 
+def test_usage_counts_the_question_when_a_signal_scans_the_request():
+    result = _detector(signals=("pii",)).detect(SOURCES)
+
+    units = result.usage[0].units
+    assert units["question_chars"] == len(QUESTION)
+    assert units["answer_chars"] == len(ANSWER)
+    assert units["source_chars"] == len("The parcel ships on Friday.")
+
+
+def test_usage_leaves_the_question_out_when_no_signal_scans_the_request():
+    result = _detector(signals=("pii",), parts={"pii": ("answer",)}).detect(SOURCES)
+
+    assert "question_chars" not in result.usage[0].units
+
+
 def test_a_blank_answer_is_not_scanned_but_the_request_still_is():
     model = FakeSafetyVela()
     request = SourcesInput(sources=[], question=QUESTION, answer="  ")
@@ -499,6 +514,25 @@ def test_a_blank_request_has_no_score_and_raises_no_error():
     result = _detector(signals=("attack",)).detect(PromptInput(prompt="   "))
 
     assert result.scores == {}
+
+
+@pytest.mark.parametrize("error", ["unsupported", "invalid_question", "input_too_long"])
+def test_a_failed_vela2_question_is_always_an_invalid_model_output(error):
+    # Vela 2.0 has no per-question error entry (its card and code never emit one), so an entry
+    # that a Vela 3 reply would map to a typed error is not read here. The gap is documented.
+    class FailingModel:
+        def system_one(self, state, questions):
+            answers = {
+                qid: {"type": "span", "error": error, "message": "failed"} for qid in questions
+            }
+            return {"answers": answers, "spans": {}, "usage": {"input_tokens": 1}}
+
+    detector = VelaDetector(FailingModel(), config=VelaConfig(signals=("pii",)), model_id="fake")
+
+    with pytest.raises(UpstreamError) as info:
+        detector.detect(SOURCES)
+
+    assert info.value.code == "invalid_model_output"
 
 
 @pytest.mark.parametrize("reply", [{"answers": {}}, {"answers": {"attack": {"noul": 1.5}}}])
