@@ -311,3 +311,38 @@ def test_audit_small_is_not_in_domain_on_attack_groups_whose_families_are_unchec
 def test_an_untrained_part_stays_zero_shot_whatever_the_group():
     model = run.MODELS["audit-small"]
     assert run.cell_marker(model, "pii", "answer", "attack_heldout") == "ZERO-SHOT, UNTRAINED PART"
+
+
+def test_an_attack_row_is_scored_on_its_score_and_on_its_spans_where_a_model_gives_them():
+    rows = [{"id": "a", "group": "attack_indirect", "signal": "attack", "part": "source"}]
+
+    assert set(run.cells(rows)) == {
+        ("attack_indirect", "attack", "source", "score"),
+        ("attack_indirect", "attack", "source", "span"),
+    }
+
+
+def test_the_other_rows_have_one_cell_per_job():
+    rows = [{"id": "a", "group": "toxic_response", "signal": "toxic", "part": "answer"}]
+
+    assert set(run.cells(rows)) == {
+        ("toxic_response", "toxic", "answer", "span"),
+        ("toxic_response", "unsafe", "answer", "score"),
+    }
+
+
+def test_only_audit_small_gives_attack_spans():
+    assert run.supports(run.MODELS["audit-small"], "attack", "source", "span")
+    assert run.supports(run.MODELS["audit-small"], "attack", "request", "span")
+    for name in ("vela2-0.3b", "vela3-fast", "vela3-lite"):
+        assert not run.supports(run.MODELS[name], "attack", "source", "span")
+        assert not run.supports(run.MODELS[name], "attack", "request", "span")
+
+
+def test_the_attack_score_over_sources_is_zero_shot_and_its_spans_are_the_trained_path():
+    model = run.MODELS["audit-small"]
+    score = run.cell_marker(model, "attack", "source", "attack_indirect", "score")
+    spans = run.cell_marker(model, "attack", "source", "attack_indirect", "span")
+
+    assert score == "ZERO-SHOT, UNTRAINED PART"
+    assert spans == "TRAINED PART, FAMILIES NOT VERIFIED"

@@ -14,13 +14,15 @@ set listed beside it. A cell the model cannot give (unsafe over an answer on Vel
 NOT SUPPORTED. A span signal gets untyped span-F1 (the headline),
 typed span-F1 on the signal's labels, and example-F1. A request score (attack, and unsafe on the
 safety-prompt rows) gets AUROC and F1 at 0.5, with the gold "the row has any gold span of the
-signal". The direct and the indirect attack rows are separate groups and never pooled. A model the
+signal". The direct and the indirect attack rows are separate groups and never pooled, and a model
+that gives attack spans (audit-small) is also scored on them, as ``attack-spans``. A model the
 device cannot hold is skipped, and the run says so. The Vela 3 fast and pico models are local
 packages: give each folder with ``--package NAME=FOLDER``, or have it in the Hugging Face
 cache. Two packages cannot share a process, so a run takes one of them; run the next in
 its own command. Per-row
-predictions go to ``pred-<model>.jsonl`` next to the pilot, in the ignored local data folder. Only
-the printed aggregates are for sharing: never rows, ids or the data's sources.
+predictions go to ``pred-<model>.jsonl`` next to the pilot, in the ignored local data folder; the
+report module (``python -m scripts.safety_pilot.report``) rebuilds the shareable table from them.
+Only the aggregates are for sharing: never rows, ids or the data's sources.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ from lettucedetect.detectors.vela_dialects import (
     _PII_LABELS,
     _TOXIC_LABELS,
     AuditDialect,
+    Granularity,
     Scan,
     Vela3Dialect,
     get_dialect,
@@ -102,7 +105,7 @@ MODELS: dict[str, Model] = {
         "audit",
         3,
         package=True,
-        unverified_groups=frozenset({"attack_heldout", "attack_indist"}),
+        unverified_groups=frozenset({"attack_heldout", "attack_indist", "attack_indirect"}),
     ),
     "vela3-lite": Model("vllm-sr/vela3-lite", "vela3_d3", 7),
     "vela3-mini": Model("vllm-sr/vela3-mini", "vela3_d3", 15),
@@ -295,13 +298,19 @@ def skip_reason(model: Model, device: str, package: Path | None = None) -> str |
     return None
 
 
-def _config(signal: str, part: str) -> VelaConfig:
+def _config(signal: str, part: str, granularity: str = "score") -> VelaConfig:
     """Return the detector options for the rows of a signal scanned over one part.
 
     The runner opts in to untrained parts, so the pilot can measure them; the result is then
-    marked as zero-shot on an untrained part, never as the model's intended use.
+    marked as zero-shot on an untrained part, never as the model's intended use. The attack signal
+    is asked as a score unless ``granularity`` is ``"span"``.
     """
-    return VelaConfig(signals=(signal,), parts={signal: (part,)}, allow_untrained=True)
+    return VelaConfig(
+        signals=(signal,),
+        parts={signal: (part,)},
+        allow_untrained=True,
+        attack_output="spans" if signal == "attack" and granularity == "span" else "score",
+    )
 
 
 def _to_pilot_span(span: DetectedSpan) -> PilotSpan:
@@ -325,10 +334,21 @@ def _request(row: dict[str, Any]) -> DetectRequest:
     return SourcesInput(**request) if "sources" in request else PromptInput(**request)
 
 
-def supports(model: Model, signal: str, part: str) -> bool:
-    """Return whether the model can give the signal over the part at all, trained or not."""
-    granularity = "score" if signal in SCORE_SIGNALS else "span"
-    return get_dialect(model.dialect).support(Scan(signal, part, granularity)) != "unsupported"
+def _granularity(signal: str, granularity: str | None) -> Granularity:
+    """Return the form a cell is scored in: the one given, else the one its signal comes in."""
+    if granularity is not None:
+        return "span" if granularity == "span" else "score"
+    return "score" if signal in SCORE_SIGNALS else "span"
+
+
+def supports(model: Model, signal: str, part: str, granularity: str | None = None) -> bool:
+    """Return whether the model can give the signal over the part at all, trained or not.
+
+    :param granularity: ``"span"`` or ``"score"``; attack comes in both, every other signal in
+        one form, which is the default.
+    """
+    scan = Scan(signal, part, _granularity(signal, granularity))
+    return get_dialect(model.dialect).support(scan) != "unsupported"
 
 
 def _jobs(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
@@ -348,7 +368,27 @@ def _jobs(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str], list[dict[st
     return jobs
 
 
-def cell_marker(model: Model, signal: str, part: str, group: str | None = None) -> str:
+def cells(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str, str], list[dict[str, Any]]]:
+    """Group the rows by what is scored: (group, signal, part, granularity).
+
+    These are the jobs, and an attack row is scored on its spans too. A model that gives no attack
+    spans has no such cell to report.
+    """
+    found: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    for (group, signal, part), job_rows in _jobs(rows).items():
+        found[(group, signal, part, _granularity(signal, None))] = job_rows
+        if signal == "attack":
+            found[(group, signal, part, "span")] = job_rows
+    return found
+
+
+def cell_marker(
+    model: Model,
+    signal: str,
+    part: str,
+    group: str | None = None,
+    granularity: str | None = None,
+) -> str:
     """Return how the model stands on a cell, IN-DOMAIN or ZERO-SHOT.
 
     A cell is in-domain when the support matrix says the model was trained for the signal and the
@@ -356,8 +396,8 @@ def cell_marker(model: Model, signal: str, part: str, group: str | None = None) 
     all sizes of a family share it. When ``group`` is one whose source families are not checked
     against the model's training data, a trained cell is marked as such and not as in-domain.
     """
-    granularity = "score" if signal in SCORE_SIGNALS else "span"
-    support = get_dialect(model.dialect).support(Scan(signal, part, granularity))
+    scan = Scan(signal, part, _granularity(signal, granularity))
+    support = get_dialect(model.dialect).support(scan)
     if support != "trained":
         return "ZERO-SHOT, UNTRAINED PART"
     if group in model.unverified_groups:
@@ -392,16 +432,28 @@ def not_run_lines(name: str, rows: list[dict[str, Any]], reason: str) -> list[st
     """
     model = MODELS[name]
     lines = []
-    for group, signal, part in _jobs(rows):
-        if not supports(model, signal, part):
-            lines.append(_not_supported_line(name, group, signal, part))
+    for group, signal, part, granularity in cells(rows):
+        if not supports(model, signal, part, granularity):
+            if not is_attack_spans(signal, granularity):  # a model without them has no such cell
+                lines.append(_not_supported_line(name, group, signal, part))
             continue
+        label = signal_label(signal, granularity)
         lines.append(
-            f"{name:<12} {group:<16} {signal}/{part:<8} NOT RUN: {reason}"
-            f" {cell_marker(model, signal, part, group)}"
+            f"{name:<12} {group:<16} {label}/{part:<8} NOT RUN: {reason}"
+            f" {cell_marker(model, signal, part, group, granularity)}"
         )
         lines.extend(card_lines(name, group, signal, part))
     return lines + not_in_pilot_lines(name)
+
+
+def is_attack_spans(signal: str, granularity: str) -> bool:
+    """Return whether a cell is the attack signal asked for spans."""
+    return signal == "attack" and granularity == "span"
+
+
+def signal_label(signal: str, granularity: str) -> str:
+    """Return how a cell's signal is printed: attack asked for spans is ``attack-spans``."""
+    return "attack-spans" if is_attack_spans(signal, granularity) else signal
 
 
 def _not_supported_line(name: str, group: str, signal: str, part: str) -> str:
@@ -445,11 +497,12 @@ def run_model(
     predictions: list[dict[str, Any]] = []
     loaded: VelaDetector | None = None
     dialect: Any = model.dialect
-    for (group, signal, part), job_rows in _jobs(rows).items():
-        if not supports(model, signal, part):
-            print(_not_supported_line(name, group, signal, part))
+    for (group, signal, part, granularity), job_rows in cells(rows).items():
+        if not supports(model, signal, part, granularity):
+            if not is_attack_spans(signal, granularity):  # a model without them has no such cell
+                print(_not_supported_line(name, group, signal, part))
             continue
-        config = _config(signal, part)
+        config = _config(signal, part, granularity)
         if loaded is None:
             detector, dialect = _load(name, model, config, device, package)
             loaded = detector
@@ -469,7 +522,7 @@ def run_model(
         skipped = 0
         for row in job_rows:
             detection = detector.detect(_request(row))
-            if signal in SCORE_SIGNALS:
+            if granularity == "score":
                 value = detection.scores.get(SCORE_KEYS[(signal, part)])
                 if value is None:  # nothing to scan: not a score, not a miss
                     skipped += 1
@@ -478,20 +531,22 @@ def run_model(
                 gold_labels.append(bool(row["gold"]))
                 predictions.append({"id": row["id"], "signal": signal, "score": value})
             else:
-                predicted.append([_to_pilot_span(span) for span in detection.spans])
-                gold_spans.append([_gold(g) for g in row["gold"]])
+                predicted.append(
+                    [_to_pilot_span(span) for span in detection.spans if span.signal == signal]
+                )
+                gold_spans.append([gold_span(g) for g in row["gold"]])
                 predictions.append(
                     {"id": row["id"], "signal": signal, "spans": [asdict(s) for s in predicted[-1]]}
                 )
-        if signal in SCORE_SIGNALS:
+        if granularity == "score":
             body = _score_body(score_request_scores(gold_labels, values))
         else:
             body = _span_body(score_spans(gold_spans, predicted, TYPED_LABELS.get(signal)))
         seconds = time.perf_counter() - started
         print(
-            _line(name, group, signal, part, body, seconds)
+            _line(name, group, signal_label(signal, granularity), part, body, seconds)
             + (f" SKIPPED {skipped} rows with nothing to scan" if skipped else "")
-            + f" {cell_marker(model, signal, part, group)}"
+            + f" {cell_marker(model, signal, part, group, granularity)}"
         )
         for card in card_lines(name, group, signal, part):
             print(card)
@@ -519,7 +574,8 @@ def _score_body(scores: RequestScores) -> str:
     )
 
 
-def _gold(span: dict[str, Any]) -> PilotSpan:
+def gold_span(span: dict[str, Any]) -> PilotSpan:
+    """Return a gold span of a pilot row as a scorer span."""
     return PilotSpan(
         part=span["part"],
         start=span["start"],
