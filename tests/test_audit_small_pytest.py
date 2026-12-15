@@ -385,6 +385,9 @@ def test_an_unsafe_answer_score_needs_a_request_to_read_it_with():
     )
 
     assert detection.scores == {}
+    [warning] = [w for w in detection.warnings if w.code == "part_empty"]
+    assert "The request has no text" in (warning.message or "")
+    assert "unsafe" in (warning.message or "")
 
 
 def test_an_unsafe_threshold_is_rejected():

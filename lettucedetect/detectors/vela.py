@@ -313,17 +313,31 @@ _UNPINNED_REVISION = ResultWarning(
 _PART_EMPTY = "The {part} has no text to scan, so the {signal} signal was not checked over it."
 
 
-def _empty_part_warnings(scans: list[Scan], asks: list[Ask]) -> list[ResultWarning]:
+def _empty_part_warnings(
+    scans: list[Scan], asks: list[Ask], request: DetectRequest
+) -> list[ResultWarning]:
     """Return a ``part_empty`` warning for each scan no question was asked for.
 
-    A scan is dropped when the part it reads is blank, and the result would then look like a clean
-    one. Hallucination is left out: a blank answer has nothing to hallucinate, and its result stays
-    what it was before the safety signals.
+    A scan is dropped when the part it reads is blank, or when the request that a model reads an
+    answer with is blank, and the result would then look like a clean one. The warning names the
+    blank part. Hallucination is left out: a blank answer has nothing to hallucinate, and its result
+    stays what it was before the safety signals.
     """
+    if isinstance(request, SourcesInput):
+        texts = {
+            "request": request.question or "",
+            "source": "".join(chunk.text for chunk in request.sources),
+        }
+    else:
+        texts = {"request": request.prompt, "source": ""}
+    texts["answer"] = request.answer or ""
     asked = {scan for ask in asks for scan in ask.asked.values()}
     return [
         ResultWarning(
-            code="part_empty", message=_PART_EMPTY.format(part=scan.part, signal=scan.signal)
+            code="part_empty",
+            message=_PART_EMPTY.format(
+                part=scan.part if not texts[scan.part].strip() else "request", signal=scan.signal
+            ),
         )
         for scan in scans
         if scan.signal != "hallucination" and scan not in asked
@@ -778,7 +792,7 @@ class VelaDetector(BaseDetector):
         else:
             units["source_chars"] = len(request.prompt)
         asks = self._dialect.ask(request, self._scans, self.config)
-        empty = _empty_part_warnings(self._scans, asks)
+        empty = _empty_part_warnings(self._scans, asks, request)
         if not asks:
             # Vela rejects an empty part, and there is nothing to flag in a blank one.
             logger.debug("detect skipped: there is no text to scan")
