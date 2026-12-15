@@ -152,15 +152,6 @@ def test_text_cannot_close_the_script_that_carries_it() -> None:
     assert json.loads(payload)["rows"][0]["parts"][0]["text"] == "</script><b>boom</b>"
 
 
-def test_the_page_is_written_only_into_an_ignored_data_folder(tmp_path: Path) -> None:
-    folder = tmp_path / ".data" / "run"
-    folder.mkdir(parents=True)
-    out = compare.write(build(), folder / "compare.html")
-    assert out.read_text(encoding="utf-8").startswith("<!DOCTYPE html>")
-    with pytest.raises(SystemExit, match="in-house"):
-        compare.write(build(), tmp_path / "compare.html")
-
-
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 
 
@@ -195,6 +186,40 @@ def test_the_page_is_written_in_a_data_folder_that_git_ignores(tmp_path: Path) -
 def test_a_page_that_is_not_ignored_by_name_is_refused_even_inside_data(tmp_path: Path) -> None:
     # A .gitignore that lets the folder through leaves the page committable.
     folder = _repo(tmp_path, ignore="*.log")
+
+    with pytest.raises(SystemExit, match="not ignored by git"):
+        compare.write(build(), folder / "compare.html")
+
+
+@needs_git
+def test_the_page_is_written_only_into_an_ignored_data_folder(tmp_path: Path) -> None:
+    folder = _repo(tmp_path, ignore=".data")
+    out = compare.write(build(), folder / "compare.html")
+    assert out.read_text(encoding="utf-8").startswith("<!DOCTYPE html>")
+    with pytest.raises(SystemExit, match="in-house"):
+        compare.write(build(), tmp_path / "compare.html")
+
+
+def test_the_page_is_refused_where_git_cannot_say_it_is_ignored(tmp_path: Path) -> None:
+    # Not a repository: nothing says the page cannot be committed later, so it is not written.
+    folder = tmp_path / ".data" / "run"
+    folder.mkdir(parents=True)
+
+    with pytest.raises(SystemExit, match="not ignored by git"):
+        compare.write(build(), folder / "compare.html")
+
+    assert not (folder / "compare.html").exists()
+
+
+def test_the_page_is_refused_on_a_machine_without_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_git(*_args: object, **_kwargs: object) -> None:
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(compare.subprocess, "run", no_git)
+    folder = tmp_path / ".data" / "run"
+    folder.mkdir(parents=True)
 
     with pytest.raises(SystemExit, match="not ignored by git"):
         compare.write(build(), folder / "compare.html")

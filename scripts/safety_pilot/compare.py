@@ -167,11 +167,12 @@ def build_html(data: Mapping[str, Any]) -> str:
     return TEMPLATE.read_text(encoding="utf-8").replace("__DATA__", payload)
 
 
-def _git_does_not_ignore(path: Path) -> bool:
-    """Return whether ``path`` is in a git repository that does not ignore it.
+def _git_ignores(path: Path) -> bool:
+    """Return whether git says it ignores ``path``.
 
-    A folder that is not in a repository, or a machine without git, has nothing to commit the page
-    to, so that is not a refusal.
+    Anything else is a no: git reports the path as not ignored, the folder is not in a repository,
+    or git cannot be run. The page holds row text, so a page git has not been seen to ignore is
+    not written.
     """
     try:
         found = subprocess.run(  # noqa: S603 (fixed command, the path is passed as an argument)
@@ -182,24 +183,25 @@ def _git_does_not_ignore(path: Path) -> bool:
         )
     except OSError:
         return False
-    return found.returncode == 1
+    return found.returncode == 0
 
 
 def write(data: Mapping[str, Any], out: Path) -> Path:
-    """Write the page to ``out``: inside a ``.data`` folder, and where git ignores it.
+    """Write the page to ``out``: inside a ``.data`` folder, and where git says it ignores it.
 
     The page holds row text, so it must never be committable: a path outside ``.data`` is refused,
-    and so is a path in a repository whose ``.gitignore`` does not cover it.
+    and so is a path git does not report as ignored (a repository whose ``.gitignore`` does not
+    cover it, a folder outside any repository, or a machine without git).
     """
     if ".data" not in out.resolve().parts:
         raise SystemExit(
             f"{out} is not inside a .data folder. The page holds the text of in-house rows, "
             "so it is written only into the ignored local data folder."
         )
-    if _git_does_not_ignore(out.resolve()):
+    if not _git_ignores(out.resolve()):
         raise SystemExit(
-            f"{out} is not ignored by git. The page holds the text of in-house rows: ignore "
-            "the .data folder in .gitignore before writing it."
+            f"{out} is not ignored by git, or git could not say. The page holds the text of "
+            "in-house rows: ignore the .data folder in .gitignore of the repository first."
         )
     out.write_text(build_html(data), encoding="utf-8")
     return out
