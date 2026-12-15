@@ -6,6 +6,7 @@ All text and replies here are made up. Nothing is recorded from a real model.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -17,6 +18,7 @@ from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError
 from lettucedetect.detectors.types import Chunk, Detection, PromptInput, SourcesInput
 from lettucedetect.detectors.vela_client import SystemOneClient
 from lettucedetect.detectors.vela_dialects import Ask, Parsed, Scan, Vela2Dialect, score_key
+from tests.detector_contract import DetectorContract
 
 QUESTION = "Hi, I'm Tom Baker (tom.baker@example.com). When does the parcel ship?"
 ANSWER = "Dear Tom Baker, the parcel ships on Monday."
@@ -100,6 +102,33 @@ class FakeSafetyVela:
 
 def _detector(model: FakeSafetyVela | None = None, **config: Any) -> VelaDetector:  # noqa: ANN401
     return VelaDetector(model or FakeSafetyVela(), config=VelaConfig(**config), model_id="fake")
+
+
+class _CallbackVela(FakeSafetyVela):
+    """The fake with the ``on_call`` hook the detector contract needs."""
+
+    def __init__(self, on_call: Callable[[], None] | None = None) -> None:
+        """Keep the hook; the contract calls it once per model call."""
+        super().__init__()
+        self.on_call = on_call
+
+    def system_one(self, state: dict[str, str], questions: dict[str, dict[str, Any]]) -> dict:
+        """Run the hook, then answer like the fake does."""
+        if self.on_call:
+            self.on_call()
+        return super().system_one(state, questions)
+
+
+class TestSafetyConfigurationContract(DetectorContract):
+    """The shared detector contract holds with hallucination and personal data asked together."""
+
+    sources_request = SOURCES
+    prompt_request = PromptInput(prompt="Ships on Friday from the Berlin depot.", answer=ANSWER)
+
+    def make_detector(self, on_call=None):  # noqa: D102
+        return _detector(
+            _CallbackVela(on_call), signals=("hallucination", "pii"), parts={"pii": ("answer",)}
+        )
 
 
 def _part_text(request: SourcesInput | PromptInput, part: str) -> str:
