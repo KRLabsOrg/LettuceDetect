@@ -110,7 +110,7 @@ class FakeAudit:
         }
 
 
-def _detector(model: object | None = None, **config: object) -> VelaDetector:
+def _detector(model: object | None = None, **config: Any) -> VelaDetector:  # noqa: ANN401
     return VelaDetector(
         model or FakeAudit(), config=VelaConfig(**config), model_id="fake", dialect="audit"
     )

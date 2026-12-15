@@ -182,7 +182,7 @@ def test_source_id_goes_with_the_source_part_and_nothing_else(fields):
 
 def test_a_span_part_must_be_request_answer_or_source():
     with pytest.raises(ValidationError):
-        DetectedSpan(start=0, end=3, text="The", score=0.5, part="context")
+        DetectedSpan(start=0, end=3, text="The", score=0.5, part="context")  # ty: ignore[invalid-argument-type]
 
 
 def test_a_detection_has_no_scores_unless_asked():

@@ -11,7 +11,7 @@ import inspect
 import numbers
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeGuard
 
 from lettucedetect.detectors.errors import (
     ConfigurationError,
@@ -287,12 +287,12 @@ def _invalid_output(message: str) -> UpstreamError:
     )
 
 
-def _is_int(value: object) -> bool:
+def _is_int(value: object) -> TypeGuard[int]:
     """Whether ``value`` is an integer (NumPy integers included) and not a bool."""
     return isinstance(value, numbers.Integral) and not isinstance(value, bool)
 
 
-def _is_number(value: object) -> bool:
+def _is_number(value: object) -> TypeGuard[float]:
     """Whether ``value`` is a real number (NumPy floats included) and not a bool."""
     return isinstance(value, numbers.Real) and not isinstance(value, bool)
 
@@ -300,11 +300,20 @@ def _is_number(value: object) -> bool:
 class VelaDialect(Protocol):
     """What the detector needs from a model family."""
 
-    name: str
-    default_parts: dict[Signal, tuple[Part, ...]]
-    """The parts each signal scans unless the config says otherwise."""
-    truncates_input: bool
-    """Whether the model cuts an input that does not fit, so a full token count may mean a cut."""
+    @property
+    def name(self) -> str:
+        """The dialect's name, as ``get_dialect`` knows it."""
+        ...
+
+    @property
+    def default_parts(self) -> Mapping[Signal, tuple[Part, ...]]:
+        """The parts each signal scans unless the config says otherwise."""
+        ...
+
+    @property
+    def truncates_input(self) -> bool:
+        """Whether the model cuts an input that does not fit, so a full token count may mean a cut."""
+        ...
 
     def call_options(self, model: object) -> dict[str, Any]:
         """Return the extra keyword arguments to call the model's ``system_one`` with.
@@ -936,7 +945,7 @@ class Vela3Dialect(_Vela3Family):
         which reads the questions together. Switched off, each question is asked alone.
         """
         try:
-            parameters = inspect.signature(model.system_one).parameters  # type: ignore[attr-defined]
+            parameters = inspect.signature(getattr(model, "system_one")).parameters
         except (AttributeError, TypeError, ValueError):
             return {}
         return {"one_pass": False} if "one_pass" in parameters else {}
@@ -1417,8 +1426,8 @@ class AuditDialect(_Vela3Family):
         """
         scan = ask.asked[qid]
         text, source_id = texts[scan.part] if scan.part != "source" else "", None
-        if scan.part == "source":
-            chunk = request.sources[ask.chunks[qid]]  # type: ignore[union-attr]
+        if scan.part == "source" and isinstance(request, SourcesInput):
+            chunk = request.sources[ask.chunks[qid]]
             text, source_id = chunk.text, chunk.id
         labels: Collection[str] = {
             "toxic": self.wording.toxic_codes,

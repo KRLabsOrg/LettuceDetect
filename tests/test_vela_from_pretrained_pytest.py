@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import socket
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -89,7 +90,7 @@ def test_hub_id_follows_the_requested_revision(loader, offline_cache):
 
 
 def test_callers_version_is_the_fallback_when_nothing_is_cached(loader, offline_cache):
-    kwargs = {"cache_dir": str(offline_cache)}
+    kwargs: dict[str, Any] = {"cache_dir": str(offline_cache)}
     assert VelaDetector.from_pretrained("other/model", **kwargs).model_version is None
     assert (
         VelaDetector.from_pretrained("other/model", model_version="v7", **kwargs).model_version
@@ -252,6 +253,7 @@ def test_real_vela_03b_flags_the_unsupported_day():
     result = detector.detect(request, min_score=0.5)
     assert any("Monday" in span.text for span in result.spans)
     for span in result.spans:
+        assert request.answer is not None
         assert request.answer[span.start : span.end] == span.text
     usage = result.usage[0]
     assert (usage.model_id, usage.model_version) == (VELA_03B, VELA_03B_REVISION)

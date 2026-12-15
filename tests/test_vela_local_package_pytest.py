@@ -283,7 +283,7 @@ def test_the_same_package_can_be_loaded_again(tmp_path):
 def test_a_package_whose_modules_are_already_loaded_from_elsewhere_is_refused(tmp_path):
     other = make_package(tmp_path / "other")
     sys.path.insert(0, str(other))
-    import vela3_encoder  # noqa: F401
+    import vela3_encoder  # noqa: F401  # ty: ignore[import-not-found]
 
     with pytest.raises(ConfigurationError) as info:
         VelaDetector.from_local_package(make_package(tmp_path / "mine"), family="vela3")

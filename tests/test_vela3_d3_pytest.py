@@ -110,7 +110,7 @@ class FakeD3:
         }
 
 
-def _detector(model: object | None = None, **config: object) -> VelaDetector:
+def _detector(model: object | None = None, **config: Any) -> VelaDetector:  # noqa: ANN401
     return VelaDetector(
         model or FakeD3(), config=VelaConfig(**config), model_id="fake", dialect="vela3_d3"
     )
@@ -237,7 +237,7 @@ def test_attack_over_sources_sends_a_state_with_only_the_source_text_in_its_own_
     assert [set(questions) for _, questions in model.calls] == [{"attack"}, {"attack"}]
     assert result.scores == {"attack": pytest.approx(0.05), "attack:source": pytest.approx(0.9)}
     assert [w.code for w in result.warnings] == ["untrained_part"]
-    assert "source" in result.warnings[0].message
+    assert "source" in (result.warnings[0].message or "")
 
 
 def test_the_input_tokens_of_the_calls_that_report_them_are_summed():
@@ -439,7 +439,7 @@ def loader():
     model_loader = MagicMock(return_value=model)
     real = importlib.util.find_spec
 
-    def find_spec(name: str, *args: object) -> object:
+    def find_spec(name: str, *args: Any) -> object:  # noqa: ANN401
         return object() if name == "accelerate" else real(name, *args)
 
     with (
@@ -524,7 +524,7 @@ def test_a_loader_that_cannot_find_the_model_raises_model_load_failed(loader):
 def test_a_d3_model_needs_accelerate_and_a_vela_2_model_does_not(loader):
     real = importlib.util.find_spec
 
-    def without_accelerate(name: str, *args: object) -> object:
+    def without_accelerate(name: str, *args: Any) -> object:  # noqa: ANN401
         return None if name == "accelerate" else real(name, *args)
 
     with (

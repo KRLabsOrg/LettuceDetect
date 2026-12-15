@@ -98,7 +98,7 @@ class FakeSafetyVela:
         raise ValueError(f"the fake model has no answer for {instructions!r}")
 
 
-def _detector(model: FakeSafetyVela | None = None, **config: object) -> VelaDetector:
+def _detector(model: FakeSafetyVela | None = None, **config: Any) -> VelaDetector:  # noqa: ANN401
     return VelaDetector(model or FakeSafetyVela(), config=VelaConfig(**config), model_id="fake")
 
 
@@ -382,7 +382,7 @@ def test_with_the_opt_in_every_result_carries_an_untrained_part_warning(score_di
 
     assert result.scores == {"attack": 0.1, "attack:source": 0.9}
     [warning] = [w for w in result.warnings if w.code == "untrained_part"]
-    assert "attack" in warning.message and "source" in warning.message
+    assert "attack" in (warning.message or "") and "source" in (warning.message or "")
     # The warning is on every result, also one where nothing was scanned over the source.
     no_sources = detector.detect(SourcesInput(sources=[], question=QUESTION))
     assert [w.code for w in no_sources.warnings] == ["untrained_part"]
@@ -486,7 +486,8 @@ def test_vela_2_has_no_threshold_for_a_request_score(option):
     signal = option.split("_")[0]
 
     with pytest.raises(ConfigurationError) as info:
-        _detector(signals=(signal,), **{option: 0.5})
+        config: dict[str, Any] = {"signals": (signal,), option: 0.5}
+        _detector(**config)
 
     assert info.value.code == "invalid_config"
     assert info.value.param == option
@@ -547,7 +548,7 @@ def test_every_result_carries_the_untrained_part_warning_when_sources_are_scanne
     for request in (_document_request("A note."), _document_request(), PromptInput(prompt="Hi")):
         [warning] = detector.detect(request).warnings
         assert warning.code == "untrained_part"
-        assert "attack" in warning.message and "source" in warning.message
+        assert "attack" in (warning.message or "") and "source" in (warning.message or "")
 
 
 @pytest.mark.parametrize(
@@ -661,7 +662,7 @@ def test_with_the_opt_in_toxic_over_the_request_carries_an_untrained_part_warnin
 
     [warning] = result.warnings
     assert warning.code == "untrained_part"
-    assert "toxic" in warning.message and "request" in warning.message
+    assert "toxic" in (warning.message or "") and "request" in (warning.message or "")
 
 
 def test_a_toxic_label_outside_the_asked_ones_in_a_reply_is_an_invalid_model_output():

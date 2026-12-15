@@ -35,10 +35,17 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from lettucedetect.detectors import VelaConfig, VelaDetector
-from lettucedetect.detectors.types import DetectedSpan, DetectRequest, PromptInput, SourcesInput
+from lettucedetect.detectors.types import (
+    DetectedSpan,
+    DetectRequest,
+    Part,
+    PromptInput,
+    Signal,
+    SourcesInput,
+)
 from lettucedetect.detectors.vela_dialects import (
     _PII_LABELS,
     _TOXIC_LABELS,
@@ -305,9 +312,10 @@ def _config(signal: str, part: str, granularity: str = "score") -> VelaConfig:
     marked as zero-shot on an untrained part, never as the model's intended use. The attack signal
     is asked as a score unless ``granularity`` is ``"span"``.
     """
+    signal_, part_ = cast(Signal, signal), cast(Part, part)
     return VelaConfig(
-        signals=(signal,),
-        parts={signal: (part,)},
+        signals=(signal_,),
+        parts={signal_: (part_,)},
         allow_untrained=True,
         attack_output="spans" if signal == "attack" and granularity == "span" else "score",
     )
@@ -341,13 +349,18 @@ def _granularity(signal: str, granularity: str | None) -> Granularity:
     return "score" if signal in SCORE_SIGNALS else "span"
 
 
+def _scan(signal: str, part: str, granularity: str | None) -> Scan:
+    """Return the scan of a pilot cell; the pilot's signals and parts are the detector's own."""
+    return Scan(cast(Signal, signal), cast(Part, part), _granularity(signal, granularity))
+
+
 def supports(model: Model, signal: str, part: str, granularity: str | None = None) -> bool:
     """Return whether the model can give the signal over the part at all, trained or not.
 
     :param granularity: ``"span"`` or ``"score"``; attack comes in both, every other signal in
         one form, which is the default.
     """
-    scan = Scan(signal, part, _granularity(signal, granularity))
+    scan = _scan(signal, part, granularity)
     return get_dialect(model.dialect).support(scan) != "unsupported"
 
 
@@ -396,7 +409,7 @@ def cell_marker(
     all sizes of a family share it. When ``group`` is one whose source families are not checked
     against the model's training data, a trained cell is marked as such and not as in-domain.
     """
-    scan = Scan(signal, part, _granularity(signal, granularity))
+    scan = _scan(signal, part, granularity)
     support = get_dialect(model.dialect).support(scan)
     if support != "trained":
         return "ZERO-SHOT, UNTRAINED PART"

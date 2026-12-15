@@ -77,7 +77,7 @@ def serve(monkeypatch):
     real_client = httpx.Client
 
     def serving(served: ServedVela3) -> ServedVela3:
-        def build(**kwargs: object) -> httpx.Client:
+        def build(**kwargs: Any) -> httpx.Client:  # noqa: ANN401
             return real_client(**kwargs, transport=httpx.MockTransport(served))
 
         monkeypatch.setattr(vela_client.httpx, "Client", build)
@@ -86,7 +86,7 @@ def serve(monkeypatch):
     return serving
 
 
-def _detector(**config: object) -> VelaDetector:
+def _detector(**config: Any) -> VelaDetector:  # noqa: ANN401
     return VelaDetector.from_server(
         BASE_URL, model=MODEL, dialect="vela3", config=VelaConfig(**config)
     )
@@ -197,7 +197,7 @@ def test_span_questions_answered_in_one_pass_add_the_grouped_span_pass_warning(s
 
     assert _codes(result) == ["grouped_span_pass"]
     assert result.spans  # the result is still returned
-    assert "split_span_questions" in result.warnings[0].message
+    assert "split_span_questions" in (result.warnings[0].message or "")
 
 
 def test_a_single_span_question_is_not_a_grouped_pass(serve):
@@ -311,5 +311,5 @@ def test_a_failed_split_call_raises_its_typed_error_and_no_result(serve):
 
 def test_the_option_must_be_a_boolean():
     with pytest.raises(ConfigurationError) as info:
-        VelaConfig(split_span_questions=[])
+        VelaConfig(split_span_questions=[])  # ty: ignore[invalid-argument-type]
     assert info.value.param == "split_span_questions"

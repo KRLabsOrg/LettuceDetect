@@ -57,11 +57,13 @@ def _deprecated_predict(replacement: str) -> Callable[[_F], _F]:
     """
 
     def decorate(method: _F) -> _F:
+        named: Any = method
+
         @functools.wraps(method)
         def guard(self: BaseDetector, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             depth = getattr(_legacy_calls, "depth", 0)
             if not depth and id(self) not in getattr(_bridging, "detectors", ()):
-                name = f"{type(self).__qualname__}.{method.__name__}"
+                name = f"{type(self).__qualname__}.{named.__name__}"
                 _warn(_message(name, replacement), 2)
             _legacy_calls.depth = depth + 1
             try:
@@ -69,7 +71,7 @@ def _deprecated_predict(replacement: str) -> Callable[[_F], _F]:
             finally:
                 _legacy_calls.depth = depth
 
-        setattr(guard, "__deprecated__", _message(method.__qualname__, replacement))
+        setattr(guard, "__deprecated__", _message(named.__qualname__, replacement))
         return cast(_F, guard)
 
     return decorate
@@ -436,6 +438,13 @@ class BaseDetector(ABC):
                 code="prompt_input_not_supported",
                 param="request",
             )
+        answer = request.answer
+        if answer is None:
+            raise ConfigurationError(
+                "This detector checks an answer for hallucination; pass a request with an answer.",
+                code="answer_required",
+                param="request",
+            )
         if not hasattr(_bridging, "detectors"):
             _bridging.detectors = set()
         _bridging.detectors.add(id(self))
@@ -443,15 +452,13 @@ class BaseDetector(ABC):
             if isinstance(request, SourcesInput):
                 raw = self.predict(
                     [chunk.text for chunk in request.sources],
-                    request.answer,
+                    answer,
                     request.question,
                     "spans",
                     min_confidence=0.0,
                 )
             else:
-                raw = self.predict_prompt(
-                    request.prompt, request.answer, "spans", min_confidence=0.0
-                )
+                raw = self.predict_prompt(request.prompt, answer, "spans", min_confidence=0.0)
         finally:
             _bridging.detectors.discard(id(self))
         spans = []

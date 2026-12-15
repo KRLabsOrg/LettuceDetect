@@ -256,7 +256,9 @@ def load_audit(folder: Path, device: object | None = None) -> Any:  # noqa: ANN4
     with _load_lock:
         _refuse_a_second_package(folder)
         loaded = sys.modules.get(_AUDIT_MODULE)
-        if loaded is not None and Path(loaded.__file__).parent.resolve() != here:
+        if loaded is not None and (
+            loaded.__file__ is None or Path(loaded.__file__).parent.resolve() != here
+        ):
             raise ConfigurationError(
                 "Another audit-small package is already loaded in this process, and two packages "
                 "cannot share one. Load the other in its own process.",

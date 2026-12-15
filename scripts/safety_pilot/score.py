@@ -75,7 +75,7 @@ def _characters(
     return {
         (span.part, span.source_id, index, span.label if typed else None)
         for span in spans
-        if not typed or span.label in typed_labels
+        if typed_labels is None or span.label in typed_labels
         for index in range(span.start, span.end)
     }
 

@@ -108,7 +108,7 @@ class FakeVela3:
         }
 
 
-def _detector(model: object | None = None, **config: object) -> VelaDetector:
+def _detector(model: object | None = None, **config: Any) -> VelaDetector:  # noqa: ANN401
     return VelaDetector(
         model or FakeVela3(), config=VelaConfig(**config), model_id="fake", dialect="vela3"
     )
@@ -413,7 +413,8 @@ def test_with_the_opt_in_the_sources_are_the_context_part_and_scored_under_their
     assert sorted(q["over"] for q in questions) == ["context", "user"]
     assert result.scores == {"attack": ATTACK_CLEAN, "attack:source": ATTACK_FOUND}
     assert [w.code for w in result.warnings] == ["untrained_part"]
-    assert "attack" in result.warnings[0].message and "source" in result.warnings[0].message
+    message = result.warnings[0].message or ""
+    assert "attack" in message and "source" in message
 
 
 def test_the_source_score_is_absent_when_there_is_nothing_to_scan():
@@ -471,7 +472,7 @@ def test_unsafe_over_the_answer_is_unsupported_on_vela_2_but_not_on_vela_3():
 # -- a failed question inside a reply --------------------------------------------------------
 
 
-def _failing(wording: str, answer: dict[str, Any], **config: object) -> VelaDetector:
+def _failing(wording: str, answer: dict[str, Any], **config: Any) -> VelaDetector:  # noqa: ANN401
     return _detector(FakeVela3({wording: answer}), **config)
 
 

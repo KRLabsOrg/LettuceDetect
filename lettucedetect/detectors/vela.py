@@ -499,10 +499,10 @@ class VelaDetector(BaseDetector):
         else:
             _check_runtime(model_id)
         is_local = Path(model_id).is_dir()
-        kwargs = {**loader_kwargs, "revision": revision, "trust_remote_code": True}
+        kwargs: dict[str, Any] = {**loader_kwargs, "revision": revision, "trust_remote_code": True}
         if on_d3:
-            device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-            kwargs["device"] = str(device)
+            placed = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+            kwargs["device"] = str(placed)
         started = time.perf_counter()
         try:
             model = AutoModel.from_pretrained(model_id, **kwargs)
@@ -513,7 +513,7 @@ class VelaDetector(BaseDetector):
         if on_d3:
             model.eval()
         else:
-            device, _ = _finish_load(model, device, None, None, None)
+            placed, _ = _finish_load(model, device, None, None, None)
             # Vela builds its inference engine on first use; build it now so a call does not.
             getattr(model, "vela2_engine", None)
         version = model_version
@@ -522,7 +522,7 @@ class VelaDetector(BaseDetector):
         detector = cls(
             model, config=config, model_id=model_id, model_version=version, dialect=dialect
         )
-        _log_model_loaded(model_id, version, device, started, module_logger=logger)
+        _log_model_loaded(model_id, version, placed, started, module_logger=logger)
         return detector
 
     @classmethod
@@ -789,7 +789,9 @@ class VelaDetector(BaseDetector):
         rest = {qid: q for qid, q in ask.questions.items() if q.get("type") != "span"}
         return [*spans, *([rest] if rest else [])]
 
-    def _system_one(self, state: dict[str, str], questions: dict[str, dict[str, Any]]) -> dict:
+    def _system_one(
+        self, state: str | dict[str, str], questions: dict[str, dict[str, Any]]
+    ) -> dict:
         """Call the model once and return its reply object.
 
         :raises InvalidInputError: (``input_too_long``) the input does not fit the model's window.
