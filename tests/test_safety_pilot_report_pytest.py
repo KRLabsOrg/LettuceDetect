@@ -89,7 +89,9 @@ def test_a_request_score_cell_gives_auroc_and_f1_with_positives_counted_from_gol
     line = line_of(build(), "vela2-0.3b", "attack_heldout")
     assert "| 2 |" in line
     assert "1.000" in line  # AUROC: the gold-span row scores above the one with none
-    assert "IN-DOMAIN" in line
+    # The held-out attack families are unseen by the model, so the number is a zero-shot one.
+    assert "ZERO-SHOT, FAMILIES HELD OUT" in line
+    assert "IN-DOMAIN" not in line
 
 
 def test_the_unsafe_score_of_a_toxic_row_has_gold_that_the_row_has_any_toxic_span():

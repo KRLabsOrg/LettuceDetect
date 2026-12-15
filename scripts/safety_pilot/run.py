@@ -9,7 +9,7 @@ Run from the repository root::
 
 It loads each model, runs every pilot row of the signals the run covers through ``detect``, and
 prints one line per model and group of rows, each marked IN-DOMAIN (the model was trained on that
-signal and part) or ZERO-SHOT, with the result its model card publishes for the signal on another
+signal, part and source families), ZERO-SHOT, or not verified, with the result its model card publishes for the signal on another
 set listed beside it. A cell the model cannot give (unsafe over an answer on Vela 2.0) is reported as
 NOT SUPPORTED. A span signal gets untyped span-F1 (the headline),
 typed span-F1 on the signal's labels, and example-F1. A request score (attack, and unsafe on the
@@ -33,7 +33,8 @@ import os
 import re
 import sys
 import time
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
@@ -82,15 +83,32 @@ class Model:
     :param dialect: the Vela dialect the model speaks.
     :param needs_gb: rough memory to hold the weights and read an 8K-token text, in gigabytes.
     :param package: whether it is a local package, loaded from a folder, and not a hub model.
-    :param unverified_groups: row groups whose source families are not checked against what the
-        model was trained on, so a trained cell is not called in-domain there.
+    :param standing: how the model stands on the source families of each row group, by group:
+        ``IN_DOMAIN`` (checked against what the model was trained on, and trained on them) or
+        ``ZERO_SHOT`` (checked, and held out of its training). A group that is not listed is
+        unverified, never in-domain: a new group has to be checked before it can be called that.
     """
 
     hub_id: str
     dialect: str
     needs_gb: float
     package: bool = False
-    unverified_groups: frozenset[str] = frozenset()
+    standing: Mapping[str, str] = field(default_factory=dict)
+
+
+IN_DOMAIN = "in-domain"
+ZERO_SHOT = "zero-shot"
+
+# The Vela cards publish an attack result on unseen families beside the trained ones, and the pilot's
+# held-out attack families are the unseen ones, so those rows are zero-shot for every Vela model.
+# The attack_indirect group is not listed: no card says which source families a model has seen.
+_VELA_STANDING: dict[str, str] = {
+    "pii": IN_DOMAIN,
+    "toxic_prompt": IN_DOMAIN,
+    "toxic_response": IN_DOMAIN,
+    "attack_indist": IN_DOMAIN,
+    "attack_heldout": ZERO_SHOT,
+}
 
 
 # The memory is the card's FP32 parameter memory (about 3, 17 and 32 GB for the Vela 2.0 decoders;
@@ -98,26 +116,30 @@ class Model:
 # to read an 8K-token text. The Vela 3 models on d3 hold their base model (1.7, 9.1, 16.8 and
 # 52.2 GB download) and adapters (0.2, 1.1, 4.0 and 6.2 GB), plus about 5 GB of room.
 MODELS: dict[str, Model] = {
-    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", "vela2", 2),
-    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", "vela2", 4),
-    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", "vela2", 20),
-    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", "vela2", 36),
-    "vela3-fast": Model("vllm-sr/vela3-fast", "vela3", 10, package=True),
-    "vela3.1-fast": Model("vllm-sr/vela3.1-fast", "vela3", 10, package=True),
-    "vela3.1-pico": Model("vllm-sr/vela3.1-pico-150m", "vela3", 2, package=True),
-    # The card does not list the attack families it was trained on, so the held-out-family and
-    # known-family attack groups are not called in-domain for it.
+    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", "vela2", 2, standing=_VELA_STANDING),
+    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", "vela2", 4, standing=_VELA_STANDING),
+    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", "vela2", 20, standing=_VELA_STANDING),
+    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", "vela2", 36, standing=_VELA_STANDING),
+    "vela3-fast": Model("vllm-sr/vela3-fast", "vela3", 10, package=True, standing=_VELA_STANDING),
+    "vela3.1-fast": Model(
+        "vllm-sr/vela3.1-fast", "vela3", 10, package=True, standing=_VELA_STANDING
+    ),
+    "vela3.1-pico": Model(
+        "vllm-sr/vela3.1-pico-150m", "vela3", 2, package=True, standing=_VELA_STANDING
+    ),
+    # The card does not list the attack families it was trained on, so no attack group is listed
+    # for it: none is called in-domain or zero-shot.
     "audit-small": Model(
         "audit-small",
         "audit",
         3,
         package=True,
-        unverified_groups=frozenset({"attack_heldout", "attack_indist", "attack_indirect"}),
+        standing={"toxic_prompt": IN_DOMAIN, "toxic_response": IN_DOMAIN},
     ),
-    "vela3-lite": Model("vllm-sr/vela3-lite", "vela3_d3", 7),
-    "vela3-mini": Model("vllm-sr/vela3-mini", "vela3_d3", 15),
-    "vela3-flash": Model("vllm-sr/vela3-flash", "vela3_d3", 26),
-    "vela3-turbo": Model("vllm-sr/vela3-turbo", "vela3_d3", 64),
+    "vela3-lite": Model("vllm-sr/vela3-lite", "vela3_d3", 7, standing=_VELA_STANDING),
+    "vela3-mini": Model("vllm-sr/vela3-mini", "vela3_d3", 15, standing=_VELA_STANDING),
+    "vela3-flash": Model("vllm-sr/vela3-flash", "vela3_d3", 26, standing=_VELA_STANDING),
+    "vela3-turbo": Model("vllm-sr/vela3-turbo", "vela3_d3", 64, standing=_VELA_STANDING),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another
@@ -402,20 +424,24 @@ def cell_marker(
     group: str | None = None,
     granularity: str | None = None,
 ) -> str:
-    """Return how the model stands on a cell, IN-DOMAIN or ZERO-SHOT.
+    """Return how the model stands on a cell: in-domain, zero-shot or not verified.
 
-    A cell is in-domain when the support matrix says the model was trained for the signal and the
-    part, and zero-shot when it is untrained for that part. The matrix belongs to the dialect, so
-    all sizes of a family share it. When ``group`` is one whose source families are not checked
-    against the model's training data, a trained cell is marked as such and not as in-domain.
+    The support matrix says whether the model was trained for the signal and the part; it belongs
+    to the dialect, so all sizes of a family share it. An untrained part is zero-shot. A trained
+    part is then judged by the families of the group (``Model.standing``): in-domain or zero-shot
+    where the table says so, and otherwise not verified. A cell with no group, or a group the
+    table does not list, is never marked in-domain.
     """
     scan = _scan(signal, part, granularity)
     support = get_dialect(model.dialect).support(scan)
     if support != "trained":
         return "ZERO-SHOT, UNTRAINED PART"
-    if group in model.unverified_groups:
-        return "TRAINED PART, FAMILIES NOT VERIFIED"
-    return "IN-DOMAIN"
+    standing = model.standing.get(group) if group is not None else None
+    if standing == IN_DOMAIN:
+        return "IN-DOMAIN"
+    if standing == ZERO_SHOT:
+        return "ZERO-SHOT, FAMILIES HELD OUT"
+    return "TRAINED PART, FAMILIES NOT VERIFIED"
 
 
 def card_lines(name: str, group: str, signal: str, part: str) -> list[str]:

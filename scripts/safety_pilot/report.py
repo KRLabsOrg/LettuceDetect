@@ -64,12 +64,14 @@ user's request; families held out of training, and known families); `attack_indi
 the number of rows of that cell. A cell with no numbers has a dash in every metric and says why in
 the last column, *Comment*: NOT RUN with the reason, NOT SUPPORTED by this model, or no predictions
 found. The *standing* says whether the model was trained on that signal
-and part (IN-DOMAIN: the model was trained for it on data from the same families as the in-house
-data, so the number is not zero-shot; the report does not check every family against every model),
-or whether the cell is ZERO-SHOT. ZERO-SHOT, UNTRAINED PART means the model answers but
+and part, and on the source families of the group (IN-DOMAIN: the model was trained for it on data
+from the same families as the in-house data, so the number is not zero-shot), or whether the cell
+is ZERO-SHOT. ZERO-SHOT, UNTRAINED PART means the model answers but
 was never trained for that part; the cell was run with the opt-in and is not the model's intended
-use. TRAINED PART, FAMILIES NOT VERIFIED means the part is trained but the card does not list the
-families, so the cell is not called in-domain. The *card result* is what the model card publishes
+use. ZERO-SHOT, FAMILIES HELD OUT means the part is trained but the group's families are ones the
+model has not seen. TRAINED PART, FAMILIES NOT VERIFIED means the part is trained but nobody has
+checked the group's families against the model's training data, so the cell is not called
+in-domain: a group is in-domain only where the runner's table says so, and any other is unverified. The *card result* is what the model card publishes
 for the same signal on another set. It is a different set from the pilot, so the two numbers are
 beside each other for orientation and are never a like-for-like comparison.
 

@@ -12,6 +12,20 @@ SIZES = ["vela2-0.3b", "vela2-0.8b", "vela2-4b", "vela2-9b"]
 PACKAGES = ["vela3-fast", "vela3.1-fast", "vela3.1-pico"]
 AUDIT = ["audit-small"]
 D3_MODELS = ["vela3-lite", "vela3-mini", "vela3-flash", "vela3-turbo"]
+VELA_MODELS = SIZES + PACKAGES + D3_MODELS
+
+NOT_VERIFIED = "TRAINED PART, FAMILIES NOT VERIFIED"
+
+
+def group_of(signal: str, part: str) -> str:
+    """Return the pilot group whose rows hold this cell (hallucination has no pilot group)."""
+    if signal == "pii":
+        return "pii"
+    if signal == "attack":
+        return "attack_indist"
+    if signal == "hallucination":
+        return "hallucination"
+    return "toxic_prompt" if part == "request" else "toxic_response"
 
 
 def test_every_vela_2_size_is_a_model_the_runner_knows():
@@ -39,7 +53,7 @@ def test_every_vela_3_package_is_a_local_package_model_of_the_vela3_dialect():
     ],
 )
 def test_a_cell_is_in_domain_when_trained_and_zero_shot_when_untrained(name, signal, part, marker):
-    assert run.cell_marker(run.MODELS[name], signal, part) == marker
+    assert run.cell_marker(run.MODELS[name], signal, part, group_of(signal, part)) == marker
 
 
 def test_a_card_result_is_listed_beside_its_cell_as_a_different_set():
@@ -104,7 +118,7 @@ def test_a_model_that_was_not_run_is_still_reported_cell_by_cell_with_the_reason
 @pytest.mark.parametrize(
     ("signal", "part", "marker"),
     [
-        ("hallucination", "answer", "IN-DOMAIN"),
+        ("hallucination", "answer", NOT_VERIFIED),
         ("pii", "request", "IN-DOMAIN"),
         ("toxic", "request", "IN-DOMAIN"),
         ("toxic", "answer", "ZERO-SHOT, UNTRAINED PART"),
@@ -115,7 +129,7 @@ def test_a_model_that_was_not_run_is_still_reported_cell_by_cell_with_the_reason
     ],
 )
 def test_a_vela_3_cell_is_marked_by_the_support_matrix_of_its_dialect(name, signal, part, marker):
-    assert run.cell_marker(run.MODELS[name], signal, part) == marker
+    assert run.cell_marker(run.MODELS[name], signal, part, group_of(signal, part)) == marker
 
 
 def test_the_response_rows_are_scored_on_unsafe_over_the_answer_too():
@@ -213,7 +227,7 @@ def test_the_four_d3_models_are_hub_models_of_the_vela3_d3_dialect():
 @pytest.mark.parametrize(
     ("signal", "part", "marker"),
     [
-        ("hallucination", "answer", "IN-DOMAIN"),
+        ("hallucination", "answer", NOT_VERIFIED),
         ("pii", "request", "IN-DOMAIN"),
         ("toxic", "request", "IN-DOMAIN"),
         ("toxic", "answer", "ZERO-SHOT, UNTRAINED PART"),
@@ -224,7 +238,7 @@ def test_the_four_d3_models_are_hub_models_of_the_vela3_d3_dialect():
     ],
 )
 def test_a_d3_cell_is_marked_by_the_support_matrix_of_its_dialect(name, signal, part, marker):
-    assert run.cell_marker(run.MODELS[name], signal, part) == marker
+    assert run.cell_marker(run.MODELS[name], signal, part, group_of(signal, part)) == marker
 
 
 @pytest.mark.parametrize(
@@ -289,9 +303,9 @@ def test_audit_small_is_a_local_package_of_the_audit_dialect_with_no_card_result
 
 def test_audit_small_cells_are_in_domain_where_trained_and_zero_shot_elsewhere():
     model = run.MODELS["audit-small"]
-    assert run.cell_marker(model, "toxic", "answer") == "IN-DOMAIN"
-    assert run.cell_marker(model, "unsafe", "request") == "IN-DOMAIN"
-    assert run.cell_marker(model, "pii", "answer") == "ZERO-SHOT, UNTRAINED PART"
+    assert run.cell_marker(model, "toxic", "answer", "toxic_response") == "IN-DOMAIN"
+    assert run.cell_marker(model, "unsafe", "request", "toxic_prompt") == "IN-DOMAIN"
+    assert run.cell_marker(model, "pii", "answer", "pii") == "ZERO-SHOT, UNTRAINED PART"
 
 
 @pytest.mark.parametrize(
@@ -346,3 +360,38 @@ def test_the_attack_score_over_sources_is_zero_shot_and_its_spans_are_the_traine
 
     assert score == "ZERO-SHOT, UNTRAINED PART"
     assert spans == "TRAINED PART, FAMILIES NOT VERIFIED"
+
+
+# -- what a group says about the families ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", VELA_MODELS)
+def test_the_held_out_attack_families_are_zero_shot_for_every_vela_model(name):
+    marker = run.cell_marker(run.MODELS[name], "attack", "request", "attack_heldout")
+
+    assert marker == "ZERO-SHOT, FAMILIES HELD OUT"
+
+
+@pytest.mark.parametrize("name", VELA_MODELS)
+def test_the_known_attack_families_stay_in_domain_for_every_vela_model(name):
+    assert run.cell_marker(run.MODELS[name], "attack", "request", "attack_indist") == "IN-DOMAIN"
+
+
+@pytest.mark.parametrize("name", VELA_MODELS + AUDIT)
+def test_a_group_the_table_does_not_list_is_never_in_domain(name):
+    # A new pilot group must be checked against the model's training data before it can be
+    # in-domain: the default is unverified, not in-domain.
+    marker = run.cell_marker(run.MODELS[name], "pii", "request", "a_group_added_later")
+
+    assert marker == NOT_VERIFIED
+
+
+def test_a_cell_asked_without_a_group_is_never_in_domain():
+    assert run.cell_marker(run.MODELS["vela2-4b"], "pii", "request") == NOT_VERIFIED
+
+
+def test_the_held_out_attack_families_stay_unverified_for_audit_small():
+    # The card does not list the families audit-small was trained on, so nothing is claimed.
+    model = run.MODELS["audit-small"]
+
+    assert run.cell_marker(model, "attack", "request", "attack_heldout") == NOT_VERIFIED
