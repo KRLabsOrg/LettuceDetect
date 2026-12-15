@@ -1,5 +1,7 @@
 """Tests for the detect request and result types."""
 
+from __future__ import annotations
+
 import pytest
 from pydantic import TypeAdapter, ValidationError
 

@@ -1198,7 +1198,7 @@ class AuditWording:
     of its labels and a decision question by its exact wording, so the dialect asks with these.
 
     :param pii_types: the personal-data types (``span.pii.labels``).
-    :param toxic_codes: the hazard codes of a harmful span, S-codes and ``OTHER`` (the labels of
+    :param toxic_codes: the hazard codes of a toxic span, S-codes and ``OTHER`` (the labels of
         ``span.safety_p`` but ``ATTACK``, which belongs to the attack signal).
     :param attack: the decision question for a prompt attack (``decision.attack_dec``).
     :param unsafe_request: the decision question for a harmful request (``decision.p_harm``).
@@ -1237,7 +1237,7 @@ class AuditDialect(_Vela3Family):
 
     * Hallucination: ``context`` (the non-blank sources, or the question when there are none),
       ``question`` and ``answer``, label ``unsupported``.
-    * Toxic: the harmful spans of the package's safety questions, asked with the hazard codes, so a
+    * Toxic: the toxic spans of the package's safety questions, asked with the hazard codes, so a
       span's ``category`` is the S-code or ``OTHER``. The state is ``prompt`` and ``response``; the
       question over the request targets ``prompt`` and the one over the answer targets
       ``response``, which the package routes to its prompt and its response question. The
@@ -1262,7 +1262,7 @@ class AuditDialect(_Vela3Family):
         "pii": ("request",),
     }
 
-    # Harmful spans were trained over prompts and over responses; the personal-data question was
+    # Toxic spans were trained over prompts and over responses; the personal-data question was
     # trained over text and is read over the answer as zero-shot; the attack question was trained
     # over a tool output with the user request, and over a text.
     _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
@@ -1421,7 +1421,7 @@ class AuditDialect(_Vela3Family):
     ) -> list[DetectedSpan]:
         """Map the span items of one question over the request, the answer or one source chunk.
 
-        A harmful span's ``category`` is its hazard code and a personal-data span's is its type;
+        A toxic span's ``category`` is its hazard code and a personal-data span's is its type;
         hallucination and attack spans have none.
         """
         scan = ask.asked[qid]

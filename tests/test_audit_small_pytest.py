@@ -165,7 +165,7 @@ def test_hallucination_without_a_context_is_an_empty_context_error():
     assert info.value.code == "empty_context"
 
 
-# -- harmful spans are the toxic signal ----------------------------------------------------------
+# -- toxic spans are the toxic signal ----------------------------------------------------------
 
 
 def test_harmful_spans_are_toxic_spans_with_the_s_code_as_category():
