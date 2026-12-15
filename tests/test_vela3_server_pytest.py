@@ -202,6 +202,50 @@ def test_a_failed_question_that_is_not_an_unsupported_one_is_an_upstream_error(s
     assert SECRET not in str(info.value)
 
 
+@pytest.mark.parametrize(
+    "reason",
+    ["invalid output from the model", "label head returned nothing", "unknown failure"],
+)
+def test_a_model_fault_that_names_invalid_or_label_is_not_read_as_unsupported(serve, reason):
+    model = FakeVela3(
+        errors={PII_WORDING: {"type": "span", "error": "invalid_question", "message": reason}}
+    )
+    serve(ServedVela3(model))
+
+    with (
+        pytest.raises(UpstreamError) as info,
+        _detector(signals=("hallucination", "pii")) as d,
+    ):
+        d.detect(SOURCES)
+
+    assert info.value.code == "invalid_model_output"
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "unsupported question type",
+        "need criteria for this question",
+        "another type than trained",
+        "unknown label 'x'",
+        "this question is not supported",
+    ],
+)
+def test_the_package_reasons_for_an_unsupported_question_are_configuration_errors(serve, reason):
+    model = FakeVela3(
+        errors={PII_WORDING: {"type": "span", "error": "invalid_question", "message": reason}}
+    )
+    serve(ServedVela3(model))
+
+    with (
+        pytest.raises(ConfigurationError) as info,
+        _detector(signals=("hallucination", "pii")) as d,
+    ):
+        d.detect(SOURCES)
+
+    assert info.value.code == "unsupported_signal"
+
+
 # -- span questions answered in one pass ---------------------------------------------------------
 
 ALL_SPANS = ("hallucination", "pii", "toxic")

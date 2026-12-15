@@ -29,9 +29,11 @@ _TOO_LONG = "longer than the maximum model length"
 # The server lists only the package's message for a failed question, not its error code, so the
 # reasons that say the question or its labels are not supported are told apart by their words:
 # the package's own ("unsupported question type", "need criteria", "another type than trained")
-# and a label the model does not know.
+# and a label the model does not know ("unknown label"). Any other reason, even one that says
+# "invalid" or "label", is a fault of the model or the server.
 _UNSUPPORTED_REASON = re.compile(
-    r"unsupported|not supported|unknown|invalid|need criteria|another type|label", re.IGNORECASE
+    r"unsupported|not supported|need criteria|another type than trained|unknown label",
+    re.IGNORECASE,
 )
 
 
