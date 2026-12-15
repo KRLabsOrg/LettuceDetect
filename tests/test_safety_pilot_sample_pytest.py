@@ -108,6 +108,24 @@ def test_fewer_negatives_than_asked_draws_all_there_are_without_repeating_a_row(
     assert sum(1 for row in rows if not row["gold"]) == 2
 
 
+def test_a_shortfall_of_negatives_is_said_on_stderr(tmp_path, capsys):
+    path = _test_set(tmp_path, positives=10, negatives=2)
+
+    _draw(path, n=3, negatives=5)
+
+    err = capsys.readouterr().err
+    assert err.startswith("pii: asked for 5 rows without a gold span")
+    assert "fewer rows" in err
+
+
+def test_no_shortfall_note_when_all_the_negatives_asked_for_were_drawn(tmp_path, capsys):
+    path = _test_set(tmp_path, positives=10, negatives=10)
+
+    _draw(path, n=3, negatives=5)
+
+    assert capsys.readouterr().err == ""
+
+
 def test_the_same_seed_draws_the_same_rows(tmp_path):
     path = _test_set(tmp_path, positives=30, negatives=30)
 

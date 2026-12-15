@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import random
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -246,7 +247,15 @@ def sample_signal(
                 continue
             pool.append((str(row["id"]), *made))
     drawn = _draw(pool, n, seed, kind.balanced)
-    drawn += _draw_negatives(pool, drawn, kind.negatives if negatives is None else negatives, seed)
+    wanted = kind.negatives if negatives is None else negatives
+    extra = _draw_negatives(pool, drawn, wanted, seed)
+    if len(extra) < wanted:
+        print(
+            f"{signal}: asked for {wanted} rows without a gold span on top of the {len(drawn)} "
+            f"drawn, and the test set has only {len(extra)} more; the pilot holds fewer rows.",
+            file=sys.stderr,
+        )
+    drawn += extra
     rows, id_map = [], {}
     for source_id, request, gold in drawn:
         opaque = _opaque_id(signal, seed, source_id)
