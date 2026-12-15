@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from typing import Any
 
 import httpx
@@ -25,6 +26,13 @@ _PATH = "/v1/systemone"
 _SERVICE = "vela"
 # What the Vela 3 server's 422 says when a question's input is over its limit.
 _TOO_LONG = "longer than the maximum model length"
+# The server lists only the package's message for a failed question, not its error code, so the
+# reasons that say the question or its labels are not supported are told apart by their words:
+# the package's own ("unsupported question type", "need criteria", "another type than trained")
+# and a label the model does not know.
+_UNSUPPORTED_REASON = re.compile(
+    r"unsupported|not supported|unknown|invalid|need criteria|another type|label", re.IGNORECASE
+)
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -57,19 +65,23 @@ def _detail(response: httpx.Response) -> object:
 
 def _unprocessable_error(
     response: httpx.Response,
-) -> ConfigurationError | InvalidInputError | None:
+) -> ConfigurationError | InvalidInputError | UpstreamError | None:
     """Build the error for a 422 that the Vela 3 server (``vela3_server.py``) sends, if it is one.
 
     The server answers a question over its input limit with a string detail that says the input is
     "longer than the maximum model length", and any other failed question with
     ``{"invalid_questions": {"<question id>": "<reason>"}}``. The reasons are the package's own
-    messages and may quote the input, so they are read here and never repeated.
+    messages and may quote the input, so they are read here and never repeated. A reason that says
+    the question or its labels are not supported is a :class:`ConfigurationError`; any other
+    reason is a fault of the server or the model, an :class:`UpstreamError`
+    (``invalid_model_output``), as for a failed question of a local package.
     """
     detail = _detail(response)
+    reasons: list[object] = []
     if isinstance(detail, str):
         too_long = _TOO_LONG in detail
     elif isinstance(detail, dict) and isinstance(detail.get("invalid_questions"), dict):
-        reasons = detail["invalid_questions"].values()
+        reasons = list(detail["invalid_questions"].values())
         too_long = any(isinstance(reason, str) and "longer than" in reason for reason in reasons)
     else:
         return None
@@ -79,14 +91,21 @@ def _unprocessable_error(
             code="input_too_long",
             param="request",
         )
-    if isinstance(detail, dict):
+    if not isinstance(detail, dict):
+        return None
+    if any(isinstance(reason, str) and _UNSUPPORTED_REASON.search(reason) for reason in reasons):
         return ConfigurationError(
             "The SystemOne server cannot answer a question of this request: it is not a "
             "question or a label set the model supports; check the signals and labels.",
             code="unsupported_signal",
             param="signals",
         )
-    return None
+    return UpstreamError(
+        "The SystemOne server failed a question of this request for a reason that is not an "
+        "unsupported question or label: it returned an unreadable reply.",
+        code="invalid_model_output",
+        service=_SERVICE,
+    )
 
 
 def _status_error(

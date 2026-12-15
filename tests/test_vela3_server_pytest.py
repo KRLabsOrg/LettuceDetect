@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from lettucedetect.detectors import VelaConfig, VelaDetector, vela_client
-from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError
+from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError, UpstreamError
 from tests.test_vela3_pytest import (
     ATTACK_WORDING,
     HALU_WORDING,
@@ -180,6 +180,28 @@ def test_an_invalid_question_that_says_it_is_too_long_raises_input_too_long(serv
     assert info.value.code == "input_too_long"
 
 
+def test_a_failed_question_that_is_not_an_unsupported_one_is_an_upstream_error(serve):
+    model = FakeVela3(
+        errors={
+            PII_WORDING: {
+                "type": "span",
+                "error": "invalid_question",
+                "message": f"{SECRET} internal failure",
+            }
+        }
+    )
+    serve(ServedVela3(model))
+
+    with (
+        pytest.raises(UpstreamError) as info,
+        _detector(signals=("hallucination", "pii")) as d,
+    ):
+        d.detect(SOURCES)
+
+    assert info.value.code == "invalid_model_output"
+    assert SECRET not in str(info.value)
+
+
 # -- span questions answered in one pass ---------------------------------------------------------
 
 ALL_SPANS = ("hallucination", "pii", "toxic")
@@ -295,7 +317,11 @@ def test_the_option_asks_one_call_when_there_are_only_decision_questions(serve):
 def test_a_failed_split_call_raises_its_typed_error_and_no_result(serve):
     model = FakeVela3(
         errors={
-            TOXIC_WORDING: {"type": "span", "error": "invalid_question", "message": SECRET},
+            TOXIC_WORDING: {
+                "type": "span",
+                "error": "invalid_question",
+                "message": f"unknown label {SECRET}",
+            },
         }
     )
     serve(ServedVela3(model))
@@ -307,6 +333,7 @@ def test_a_failed_split_call_raises_its_typed_error_and_no_result(serve):
         detector.detect(SOURCES)
 
     assert info.value.code == "unsupported_signal"
+    assert SECRET not in str(info.value)
 
 
 def test_the_option_must_be_a_boolean():
