@@ -98,21 +98,36 @@ def _transformers_version() -> str:
     return transformers.__version__
 
 
+def _unreadable_config(folder: Path) -> ConfigurationError:
+    """Build the error for a local model folder whose ``config.json`` cannot be read."""
+    return ConfigurationError(
+        f"The folder {folder.name!r} has no config.json that can be read as a JSON object, so it "
+        "is not a model folder; pass the folder the model was saved to.",
+        code="invalid_config",
+        param="model_id",
+    )
+
+
 def _is_decoder(model_id: str) -> bool:
     """Return whether the model is a Vela 2.0 decoder (0.8B, 4B, 9B) rather than the encoder.
 
     A local folder is told by the ``model_type`` of its ``config.json``, a hub id by its last path
     segment, which must read like Vela 2.0 0.8B, 4B or 9B (a mirror with another name is not
-    recognised: use a local folder for it). Anything else is taken for the encoder, and the model
+    recognised: use a local folder for it). Any other name is taken for the encoder, and the model
     loader reports what is wrong with it.
+
+    :raises ConfigurationError: (``invalid_config``) a local folder has no ``config.json`` that can
+        be read as a JSON object, so which model it holds cannot be told.
     """
     folder = Path(model_id)
     if folder.is_dir():
         try:
             config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        return isinstance(config, dict) and config.get("model_type") == _DECODER_MODEL_TYPE
+        except (OSError, ValueError) as exc:
+            raise _unreadable_config(folder) from exc
+        if not isinstance(config, dict):
+            raise _unreadable_config(folder)
+        return config.get("model_type") == _DECODER_MODEL_TYPE
     name = model_id.rstrip("/").rsplit("/", 1)[-1]
     return _DECODER_NAME.search(name) is not None
 
@@ -543,7 +558,8 @@ class VelaDetector(BaseDetector):
         :param loader_kwargs: passed to ``AutoModel.from_pretrained``, for example ``cache_dir``.
         :raises ConfigurationError: (``missing_dependency``) the ``vela`` extra is not installed;
             (``model_load_failed``) a local model could not be loaded, or a ``vela3_d3`` model's
-            files lack a question or a label set a signal needs.
+            files lack a question or a label set a signal needs; (``invalid_config``,
+            ``param="model_id"``) a local Vela 2.0 folder has no readable ``config.json``.
         :raises UpstreamError: (``model_load_failed``) a hub model, or the files of a ``vela3_d3``
             hub model, could not be loaded.
         """

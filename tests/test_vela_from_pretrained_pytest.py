@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import socket
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -108,6 +109,7 @@ def test_the_pinning_warning_says_what_to_do_and_never_quotes_the_request(loader
 
 
 def test_a_local_folder_is_pinned_by_the_version_the_caller_gives(loader, tmp_path):
+    _model_folder(tmp_path)
     unpinned = VelaDetector.from_pretrained(str(tmp_path), model_version="v1")
     pinned = VelaDetector.from_pretrained(str(tmp_path), model_version=SHA_V1)
 
@@ -144,6 +146,7 @@ def test_callers_version_is_the_fallback_when_nothing_is_cached(loader, offline_
 
 
 def test_local_path_uses_the_callers_version_and_no_cache_lookup(loader, tmp_path):
+    _model_folder(tmp_path)
     boom = MagicMock(side_effect=AssertionError("cache consulted"))
     with patch("lettucedetect.detectors.encoder.try_to_load_from_cache", boom):
         detector = VelaDetector.from_pretrained(str(tmp_path), model_version="2026-11")
@@ -179,6 +182,11 @@ def test_old_transformers_raises_missing_dependency(loader):
 # The transformers each Vela 2.0 size needs: the 0.3B encoder keeps 4.57, the decoders need 5.17.
 ENCODER_SIZES = ["vllm-sr/Vela-2.0-0.3B"]
 DECODER_SIZES = ["vllm-sr/Vela-2.0-0.8B", "vllm-sr/Vela-2.0-4B", "vllm-sr/Vela-2.0-9B"]
+
+
+def _model_folder(folder: Path) -> None:
+    """Make ``folder`` look like a saved encoder: a ``config.json`` naming its model type."""
+    (folder / "config.json").write_text('{"model_type": "vela2-unified"}')
 
 
 def _load_with_transformers(version: str, model_id: str) -> VelaDetector:
@@ -246,9 +254,23 @@ def test_an_encoder_in_a_local_folder_keeps_the_encoder_minimum(loader, tmp_path
     assert _load_with_transformers("4.57.0", str(tmp_path)).model_id == str(tmp_path)
 
 
-def test_an_unreadable_local_config_is_left_to_the_model_loader(loader, tmp_path):
-    (tmp_path / "config.json").write_text("not json")
-    assert _load_with_transformers("4.57.0", str(tmp_path)).model_id == str(tmp_path)
+@pytest.mark.parametrize("config", [None, "folder", "not json", "[]"])
+def test_a_local_folder_without_a_readable_config_is_refused_before_loading(
+    loader, tmp_path, config
+):
+    if config == "folder":
+        (tmp_path / "config.json").mkdir()  # there, but not a file that can be read
+    elif config is not None:
+        (tmp_path / "config.json").write_text(config)
+    _, model_loader = loader
+
+    with pytest.raises(ConfigurationError) as exc:
+        _load_with_transformers("5.17.0", str(tmp_path))
+
+    assert exc.value.code == "invalid_config"
+    assert exc.value.param == "model_id"
+    assert "config.json" in exc.value.message
+    model_loader.assert_not_called()
 
 
 def test_missing_runtime_package_raises_missing_dependency(loader):
@@ -280,6 +302,7 @@ def test_loader_failure_for_a_hub_id_is_an_upstream_error(loader):
 
 
 def test_loader_failure_for_a_local_path_is_a_configuration_error(loader, tmp_path):
+    _model_folder(tmp_path)
     _, model_loader = loader
     model_loader.side_effect = OSError("no weights")
     with pytest.raises(ConfigurationError) as exc:
