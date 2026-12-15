@@ -395,6 +395,28 @@ def test_an_old_transformers_is_a_missing_dependency_before_the_package_runs(tmp
     assert "vela3_encoder" not in sys.modules
 
 
+SHA = "c" * 40
+
+
+@pytest.mark.parametrize("version", [None, "v1", "c" * 7])
+def test_a_package_not_pinned_to_a_commit_says_so_in_every_result(tmp_path, version):
+    detector = VelaDetector.from_local_package(
+        make_package(tmp_path), family="vela3", model_version=version
+    )
+
+    codes = [w.code for w in detector.detect(PromptInput(prompt="Hi.", answer="Hello.")).warnings]
+    assert "unpinned_revision" in codes
+
+
+def test_a_package_the_caller_pins_to_a_commit_carries_no_pinning_warning(tmp_path):
+    detector = VelaDetector.from_local_package(
+        make_package(tmp_path), family="vela3", model_version=SHA
+    )
+
+    codes = [w.code for w in detector.detect(PromptInput(prompt="Hi.", answer="Hello.")).warnings]
+    assert "unpinned_revision" not in codes
+
+
 def test_the_loader_warns_that_the_packages_own_code_runs():
     doc = VelaDetector.from_local_package.__doc__ or ""
 

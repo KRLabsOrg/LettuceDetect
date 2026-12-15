@@ -76,6 +76,45 @@ def test_loads_with_trust_remote_code_and_revision_and_moves_the_model(loader):
     assert [s.text for s in detector.detect(REQUEST).spans] == ["Berlin"]
 
 
+def _codes(detector: VelaDetector) -> list[str]:
+    return [warning.code for warning in detector.detect(REQUEST).warnings]
+
+
+@pytest.mark.parametrize("revision", [None, "main", "v1", "a" * 7])
+def test_a_hub_model_not_pinned_to_a_commit_says_so_in_every_result(loader, revision):
+    detector = VelaDetector.from_pretrained("org/name", revision=revision)
+
+    assert "unpinned_revision" in _codes(detector)
+
+
+def test_a_hub_model_pinned_to_a_commit_carries_no_pinning_warning(loader):
+    detector = VelaDetector.from_pretrained("org/name", revision=SHA_V1)
+
+    assert "unpinned_revision" not in _codes(detector)
+
+
+def test_the_pinning_warning_says_what_to_do_and_never_quotes_the_request(loader):
+    detector = VelaDetector.from_pretrained("org/name", revision="main")
+
+    warning = next(w for w in detector.detect(REQUEST).warnings if w.code == "unpinned_revision")
+    assert "revision" in warning.message
+    assert SECRET_PROMPT not in warning.message
+
+
+def test_a_local_folder_is_pinned_by_the_version_the_caller_gives(loader, tmp_path):
+    unpinned = VelaDetector.from_pretrained(str(tmp_path), model_version="v1")
+    pinned = VelaDetector.from_pretrained(str(tmp_path), model_version=SHA_V1)
+
+    assert "unpinned_revision" in _codes(unpinned)
+    assert "unpinned_revision" not in _codes(pinned)
+
+
+def test_a_detector_built_from_a_loaded_model_has_nothing_to_pin():
+    detector = VelaDetector(FakeVela())
+
+    assert "unpinned_revision" not in _codes(detector)
+
+
 def test_hub_id_reports_the_resolved_commit(loader, offline_cache):
     detector = VelaDetector.from_pretrained("org/name", cache_dir=str(offline_cache))
     assert detector.model_version == SHA_MAIN

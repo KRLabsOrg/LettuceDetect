@@ -449,6 +449,16 @@ def loader():
         yield model, model_loader
 
 
+@pytest.mark.parametrize(("revision", "warned"), [(None, True), ("main", True), ("d" * 40, False)])
+def test_a_d3_model_is_pinned_only_by_a_commit(loader, revision, warned):
+    detector = VelaDetector.from_pretrained(
+        D3_ID, revision=revision, device="cpu", dialect="vela3_d3"
+    )
+
+    codes = [w.code for w in detector.detect(PromptInput(prompt="Hi.", answer="Hello.")).warnings]
+    assert ("unpinned_revision" in codes) is warned
+
+
 def test_the_dialect_is_chosen_at_load_time_and_the_model_loads_with_remote_code(loader):
     model, model_loader = loader
 

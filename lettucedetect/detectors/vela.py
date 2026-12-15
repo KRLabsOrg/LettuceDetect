@@ -297,6 +297,22 @@ _GROUPED_SPAN_PASS = ResultWarning(
 )
 
 
+_UNPINNED_REVISION = ResultWarning(
+    code="unpinned_revision",
+    message=(
+        "The model's own Python code runs in this process from a source that is not pinned to a "
+        "full commit, so it can change under you. Pin revision (or, for a local folder, "
+        "model_version) to a commit you have reviewed."
+    ),
+)
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def _unpinned(pin: str | None) -> tuple[ResultWarning, ...]:
+    """Return the ``unpinned_revision`` warning unless ``pin`` is a full commit hash."""
+    return () if pin is not None and _COMMIT.fullmatch(pin) else (_UNPINNED_REVISION,)
+
+
 def _classify(dialect: VelaDialect, config: VelaConfig) -> list[ResultWarning]:
     """Check what the config asks against the dialect's support matrix; return the warnings to carry.
 
@@ -427,6 +443,9 @@ class VelaDetector(BaseDetector):
         self.config = config if config is not None else VelaConfig()
         self._scans = scans_for(self.config, self._dialect)
         self._untrained = _classify(self._dialect, self.config)
+        # Set by the loaders that run a model's own code; a detector built from a model you
+        # loaded yourself has nothing to say about where it came from.
+        self._load_warnings: tuple[ResultWarning, ...] = ()
         self.model = model
         self.model_id = model_id
         self.model_version = model_version
@@ -462,7 +481,9 @@ class VelaDetector(BaseDetector):
 
         This is the one place where a model name becomes a model. It may download, unless the
         caller set ``HF_HUB_OFFLINE`` (this method neither reads nor sets it). The model's own
-        code runs with ``trust_remote_code=True``, so pin ``revision`` to a reviewed commit.
+        code runs with ``trust_remote_code=True``, so pin ``revision`` to a reviewed commit: a
+        revision that is not a full 40-character commit hash makes every result carry an
+        ``unpinned_revision`` warning. For a local folder, ``model_version`` is the pin.
 
         :param model_id: Hugging Face id or local directory.
         :param revision: branch, tag or commit of the model repository; pin a commit.
@@ -522,6 +543,7 @@ class VelaDetector(BaseDetector):
         detector = cls(
             model, config=config, model_id=model_id, model_version=version, dialect=dialect
         )
+        detector._load_warnings = _unpinned(model_version if is_local else revision)
         _log_model_loaded(model_id, version, placed, started, module_logger=logger)
         return detector
 
@@ -610,7 +632,9 @@ class VelaDetector(BaseDetector):
             ``"audit"`` (audit-small).
         :param device: device for the package; CUDA when available, else CPU, when ``None``.
         :param config: options, ``VelaConfig()`` when ``None``.
-        :param model_version: version reported in ``usage``; the package has no commit to read.
+        :param model_version: version reported in ``usage``; the package has no commit to read. Pass
+            the full commit hash you reviewed: without one, every result carries an
+            ``unpinned_revision`` warning.
         :raises ConfigurationError: (``invalid_config``, ``param="family"``) the family is
             unknown; (``invalid_config``) an option is not valid for the family, or another
             package is already loaded; (``untrained_part``, ``unsupported_signal``) the config asks
@@ -645,6 +669,7 @@ class VelaDetector(BaseDetector):
         detector = cls(
             model, config=config, model_id=name, model_version=model_version, dialect=dialect
         )
+        detector._load_warnings = _unpinned(model_version)
         loaded_on = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         _log_model_loaded(name, model_version, loaded_on, started, module_logger=logger)
         return detector
@@ -714,7 +739,9 @@ class VelaDetector(BaseDetector):
         if not asks:
             # Vela rejects an empty part, and there is nothing to flag in a blank one.
             logger.debug("detect skipped: there is no text to scan")
-            return Detection(usage=[self._usage(units)], warnings=list(self._untrained))
+            return Detection(
+                usage=[self._usage(units)], warnings=[*self._untrained, *self._load_warnings]
+            )
 
         requested = time.perf_counter()
         with self._scoring_lock if self._lock_calls else contextlib.nullcontext():
@@ -742,7 +769,7 @@ class VelaDetector(BaseDetector):
             scores.update(parsed.scores)
         counts = [self._dialect.input_tokens(each) for each in replies]
         input_tokens = None if all(n is None for n in counts) else sum(n or 0 for n in counts)
-        warnings: list[ResultWarning] = list(self._untrained)
+        warnings: list[ResultWarning] = [*self._untrained, *self._load_warnings]
         if any(self._dialect.grouped_span_pass(each) for each in replies):
             warnings.append(_GROUPED_SPAN_PASS)
         if input_tokens is not None:
