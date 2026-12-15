@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from scripts.safety_pilot import report, run
 
 # Made-up rows: one personal-data row, two heldout-attack rows (one with a gold span, one without)
@@ -246,3 +248,54 @@ def test_a_comment_column_ends_both_tables_and_holds_the_reason_a_cell_has_no_nu
     assert cells_of(spans)[4:8] == ["-", "-", "-", "-"]  # positives and the three metrics
     assert cells_of(unsupported)[-1] == "NOT SUPPORTED by this model"
     assert cells_of(unsupported)[4:7] == ["-", "-", "-"]
+
+
+# -- counts come from the rows, and the report is written into the local data folder ------------
+
+
+def _pii_rows(positives: int, negatives: int) -> list[dict]:
+    gold = [{"signal": "pii", "part": "request", "start": 0, "end": 3, "label": "PERSON"}]
+    return [
+        {"id": f"p{i}", "group": "pii", "signal": "pii", "part": "request", "gold": gold}
+        for i in range(positives)
+    ] + [
+        {"id": f"n{i}", "group": "pii", "signal": "pii", "part": "request", "gold": []}
+        for i in range(negatives)
+    ]
+
+
+def test_the_personal_data_counts_in_the_text_are_counted_from_the_rows():
+    text = report.build_report(_pii_rows(positives=5, negatives=2), {}, {}, names=["vela2-0.3b"])
+
+    assert "5 gold-positive rows of 7" in text
+
+
+def test_no_personal_data_count_is_written_when_the_pilot_has_no_such_rows():
+    text = report.build_report(ROWS[1:], {}, {}, names=["vela2-0.3b"])
+
+    assert "gold-positive rows of" not in text
+
+
+def test_the_source_of_the_report_holds_no_count_of_the_data():
+    assert "57" not in report.METHOD
+    assert "of 60" not in report.METHOD
+
+
+def test_the_report_is_written_into_the_pilot_folder_and_not_printed(tmp_path, capsys):
+    (tmp_path / "pilot.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in ROWS) + "\n", encoding="utf-8"
+    )
+
+    assert report.main(["--pilot", str(tmp_path)]) == 0
+
+    assert capsys.readouterr().out == ""
+    assert "4 span-labelled" in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
+def test_a_dash_as_the_output_prints_the_report(tmp_path, capsys):
+    (tmp_path / "pilot.jsonl").write_text(json.dumps(ROWS[0]) + "\n", encoding="utf-8")
+
+    assert report.main(["--pilot", str(tmp_path), "--out", "-"]) == 0
+
+    assert "1 span-labelled" in capsys.readouterr().out
+    assert not (tmp_path / "report.md").exists()

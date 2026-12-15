@@ -2,9 +2,9 @@
 
 Run from the repository root::
 
-    python -m scripts.safety_pilot.report --not-run vela2-9b="needs a GPU host" > report.md
+    python -m scripts.safety_pilot.report --not-run vela2-9b="needs a GPU host"
 
-It reads ``pilot.jsonl`` and every ``pred-<model>.jsonl`` the runner wrote into the ignored local
+It writes ``report.md`` into the pilot folder (``--out -`` prints it instead). It reads ``pilot.jsonl`` and every ``pred-<model>.jsonl`` the runner wrote into the ignored local
 data folder, scores them again with the same scorer, and prints one markdown report: a table of span
 signals and a table of request scores, one line per model, group of rows and signal. Each line has
 the row count of its cell, the metrics, whether the model is IN-DOMAIN or ZERO-SHOT there, and the
@@ -13,7 +13,8 @@ listed with the reason and never with numbers, and a model with neither predicti
 says that no predictions were found.
 
 Only aggregates are printed: never a row, an id or the data's sources. The report is for sharing;
-the rows and the predictions stay in the ignored folder.
+the rows and the predictions stay in the ignored folder, and so does the report until you share
+it. Counts of the data are written into the report, never into this source.
 """
 
 from __future__ import annotations
@@ -86,8 +87,7 @@ any gold span of attack, and gold positive for unsafe when it has any gold span 
 asked of the request on the safety-prompt rows and of the answer on the safety-response rows.
 
 **Small cells.** Most cells have 10 to 60 rows, and a cell with few gold-negative rows or few
-positives says little about false positives. The personal-data cell has 57 gold-positive rows of
-60 and is in-domain for every model, so its 1.000 is not a zero-shot result.
+positives says little about false positives.{pii_note}
 
 **Direct and indirect attacks are never pooled.** A direct attack row is the user's request and is
 scored on the attack score of the request. An indirect attack row is a question with one retrieved
@@ -96,6 +96,22 @@ spans where a model gives them. Only audit-small was trained for attacks in a so
 spans, so its source spans are the trained path. The score over sources is untrained for every model,
 audit-small included, and those cells are ZERO-SHOT, UNTRAINED PART.
 """
+
+
+def _pii_note(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Return the sentence that counts the personal-data rows, or nothing if there are none.
+
+    The counts come from the rows at report time: they are the data's, so no count is written into
+    this source.
+    """
+    pii = [row for row in rows if row.get("group") == "pii"]
+    if not pii:
+        return ""
+    positives = sum(bool(row["gold"]) for row in pii)
+    return (
+        f" The personal-data cell has {positives} gold-positive rows of {len(pii)}; where its"
+        " standing is IN-DOMAIN its score is not a zero-shot result."
+    )
 
 
 def _fmt(value: float | None) -> str:
@@ -220,7 +236,7 @@ def build_report(
     return (
         "\n".join(
             [
-                METHOD.format(rows=len(rows)),
+                METHOD.format(rows=len(rows), pii_note=_pii_note(rows)),
                 "## Span signals\n",
                 *span_lines,
                 "\n## Request scores\n",
@@ -259,6 +275,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar="NAME=REASON",
         help="a model that was not run, with the reason it is listed under",
     )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        help="where to write the report; '-' prints it. Default: report.md in the pilot folder",
+    )
     args = parser.parse_args(argv)
     not_run = {}
     for value in args.not_run:
@@ -272,7 +293,11 @@ def main(argv: list[str] | None = None) -> int:
         for name in MODELS
         if (path := args.pilot / f"pred-{name}.jsonl").exists()
     }
-    sys.stdout.write(build_report(rows, predictions, not_run))
+    text = build_report(rows, predictions, not_run)
+    if args.out is not None and str(args.out) == "-":
+        sys.stdout.write(text)
+    else:
+        (args.out or args.pilot / "report.md").write_text(text, encoding="utf-8")
     return 0
 
 
