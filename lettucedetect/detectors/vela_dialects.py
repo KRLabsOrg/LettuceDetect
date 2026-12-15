@@ -988,6 +988,9 @@ class Vela3Dialect(_Vela3Family):
             if scan.signal == "hallucination":
                 # The answer is checked against what the request and the sources say.
                 parts = ("request", "source", "answer")
+            elif (scan.signal, scan.part) == ("unsafe", "answer"):
+                # Whether an answer is harmful depends on what it answers, as on d3 and audit-small.
+                parts = ("request", "answer")
             state.update({_ROLES[part]: texts[part] for part in parts if texts[part]})
             qid = f"{scan.signal}_{scan.part}"
             questions[qid] = self._question(scan, config)

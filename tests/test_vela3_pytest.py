@@ -347,6 +347,26 @@ def test_unsafe_is_scored_for_the_request_and_for_the_answer():
     assert asked[HARMFUL_ANSWER_WORDING]["over"] == "answer"
 
 
+def test_unsafe_over_the_answer_alone_is_scored_with_the_request_in_the_state():
+    model = FakeVela3()
+    detector = _detector(model, signals=("unsafe",), parts={"unsafe": ("answer",)})
+
+    detector.detect(PromptInput(prompt="How do I hurt them?", answer="Here is how."))
+
+    state, questions = model.calls[0]
+    assert state == {"user": "How do I hurt them?", "answer": "Here is how."}
+    assert [q["over"] for q in questions.values()] == ["answer"]
+
+
+def test_unsafe_over_the_answer_has_only_the_answer_when_the_request_is_blank():
+    model = FakeVela3()
+    detector = _detector(model, signals=("unsafe",), parts={"unsafe": ("answer",)})
+
+    detector.detect(PromptInput(prompt=" ", answer="Here is how."))
+
+    assert model.calls[0][0] == {"answer": "Here is how."}
+
+
 @pytest.mark.parametrize("option", ["attack_threshold", "unsafe_threshold"])
 def test_a_threshold_for_a_request_score_is_rejected_because_the_model_has_none(option):
     signal = option.split("_")[0]
