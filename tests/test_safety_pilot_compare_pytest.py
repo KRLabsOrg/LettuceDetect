@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -157,3 +159,42 @@ def test_the_page_is_written_only_into_an_ignored_data_folder(tmp_path: Path) ->
     assert out.read_text(encoding="utf-8").startswith("<!DOCTYPE html>")
     with pytest.raises(SystemExit, match="in-house"):
         compare.write(build(), tmp_path / "compare.html")
+
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+
+
+def _repo(path: Path, ignore: str | None) -> Path:
+    """Make a git repository at ``path`` that ignores ``ignore`` (nothing when ``None``)."""
+    subprocess.run(["git", "init", "-q", str(path)], check=True)  # noqa: S603, S607
+    if ignore is not None:
+        (path / ".gitignore").write_text(ignore + "\n", encoding="utf-8")
+    folder = path / ".data" / "run"
+    folder.mkdir(parents=True)
+    return folder
+
+
+@needs_git
+def test_the_page_is_refused_in_a_data_folder_that_git_does_not_ignore(tmp_path: Path) -> None:
+    folder = _repo(tmp_path, ignore=None)
+
+    with pytest.raises(SystemExit, match="not ignored by git"):
+        compare.write(build(), folder / "compare.html")
+
+    assert not (folder / "compare.html").exists()
+
+
+@needs_git
+def test_the_page_is_written_in_a_data_folder_that_git_ignores(tmp_path: Path) -> None:
+    folder = _repo(tmp_path, ignore=".data")
+
+    assert compare.write(build(), folder / "compare.html").exists()
+
+
+@needs_git
+def test_a_page_that_is_not_ignored_by_name_is_refused_even_inside_data(tmp_path: Path) -> None:
+    # A .gitignore that lets the folder through leaves the page committable.
+    folder = _repo(tmp_path, ignore="*.log")
+
+    with pytest.raises(SystemExit, match="not ignored by git"):
+        compare.write(build(), folder / "compare.html")
