@@ -821,6 +821,29 @@ class _Vela3Family(_SupportMatrix):
         "toxic": ("request",),
     }
 
+    @staticmethod
+    def _texts(request: DetectRequest, scans: list[Scan]) -> dict[Part, str]:
+        """Return the text of each part, ``""`` where it is blank.
+
+        :raises InvalidInputError: (``empty_context``) hallucination is asked and the request has
+            neither a question, a prompt nor a non-blank source to check the answer against.
+        """
+        texts: dict[Part, str] = {
+            "request": _request_text(request),
+            "source": _sources_text(request),
+            "answer": request.answer if request.answer and request.answer.strip() else "",
+        }
+        if any(scan.signal == "hallucination" for scan in scans) and not (
+            texts["request"] or texts["source"]
+        ):
+            raise InvalidInputError(
+                "The request has no context to check the answer against; pass non-empty "
+                "sources, a question or a prompt.",
+                code="empty_context",
+                param="request",
+            )
+        return texts
+
     # The cards and the packages' ``span.schemas`` train personal data and toxic words over the
     # user part and unsupported claims over the answer; the answer is read as zero-shot for the
     # first two. The router questions cover a request, and a harmful answer; a source is not
@@ -984,21 +1007,7 @@ class Vela3Dialect(_Vela3Family):
 
     def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> list[Ask]:
         """Return the state and the questions of the scans that have text."""
-        answer = request.answer if request.answer and request.answer.strip() else ""
-        texts: dict[Part, str] = {
-            "request": _request_text(request),
-            "source": _sources_text(request),
-            "answer": answer,
-        }
-        if any(scan.signal == "hallucination" for scan in scans) and not (
-            texts["request"] or texts["source"]
-        ):
-            raise InvalidInputError(
-                "The request has no context to check the answer against; pass non-empty "
-                "sources, a question or a prompt.",
-                code="empty_context",
-                param="request",
-            )
+        texts = self._texts(request, scans)
         state: dict[str, str] = {}
         questions: dict[str, dict[str, Any]] = {}
         asked: dict[str, Scan] = {}
@@ -1178,21 +1187,7 @@ class Vela3D3Dialect(_Vela3Family):
 
     def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> list[Ask]:
         """Return the state and the questions of the scans that have text."""
-        answer = request.answer if request.answer and request.answer.strip() else ""
-        texts: dict[Part, str] = {
-            "request": _request_text(request),
-            "source": _sources_text(request),
-            "answer": answer,
-        }
-        if any(scan.signal == "hallucination" for scan in scans) and not (
-            texts["request"] or texts["source"]
-        ):
-            raise InvalidInputError(
-                "The request has no context to check the answer against; pass non-empty "
-                "sources, a question or a prompt.",
-                code="empty_context",
-                param="request",
-            )
+        texts = self._texts(request, scans)
         calls: list[Ask] = []
         for scan in scans:
             if not texts[scan.part]:
@@ -1358,25 +1353,13 @@ class AuditDialect(_Vela3Family):
 
     def ask(self, request: DetectRequest, scans: list[Scan], config: VelaConfig) -> list[Ask]:
         """Return the calls for the scans that have text: one per distinct state."""
-        texts = {
-            "request": _request_text(request),
-            "answer": request.answer if request.answer and request.answer.strip() else "",
-        }
+        texts = self._texts(request, scans)
+        sources = texts["source"]
         chunks = (
             [(i, chunk) for i, chunk in enumerate(request.sources) if chunk.text.strip()]
             if isinstance(request, SourcesInput)
             else []
         )
-        sources = "\n\n".join(chunk.text for _, chunk in chunks)
-        if any(scan.signal == "hallucination" for scan in scans) and not (
-            texts["request"] or sources
-        ):
-            raise InvalidInputError(
-                "The request has no context to check the answer against; pass non-empty "
-                "sources, a question or a prompt.",
-                code="empty_context",
-                param="request",
-            )
         # What each question reads: a request alone, or an answer with its request, which the
         # package's response questions read it with. A question names the part it scans in target.
         asked_request = {"prompt": texts["request"]} if texts["request"] else {}
