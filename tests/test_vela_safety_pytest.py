@@ -298,6 +298,32 @@ def test_nothing_to_scan_returns_an_empty_result_without_calling_the_model():
     assert empty.spans == [] and len(model.calls) == 1
 
 
+def test_a_scan_over_a_blank_part_is_dropped_with_a_part_empty_warning_that_names_it():
+    model = FakeSafetyVela()
+
+    result = _detector(model, signals=("pii",)).detect(PromptInput(prompt="  ", answer=" "))
+
+    warnings = [w for w in result.warnings if w.code == "part_empty"]
+    assert len(warnings) == 2  # the request and the answer, each named
+    assert all("pii" in (w.message or "") for w in warnings)
+    assert {
+        part for w in warnings for part in ("request", "answer") if part in (w.message or "")
+    } == {
+        "request",
+        "answer",
+    }
+
+
+def test_only_the_blank_part_is_named_when_the_other_part_was_scanned():
+    model = FakeSafetyVela()
+
+    result = _detector(model, signals=("pii",)).detect(PromptInput(prompt="  ", answer=ANSWER))
+
+    [warning] = [w for w in result.warnings if w.code == "part_empty"]
+    assert "request" in (warning.message or "") and "answer" not in (warning.message or "")
+    assert [span.part for span in result.spans] == ["answer"]
+
+
 def test_a_detector_that_checks_hallucination_rejects_a_request_without_an_answer():
     # The request alone is wrong here, so it is a bad call argument, not a configuration error.
     class Plain(BaseDetector):
@@ -431,7 +457,7 @@ def test_with_the_opt_in_every_result_carries_an_untrained_part_warning(score_di
     assert "attack" in (warning.message or "") and "source" in (warning.message or "")
     # The warning is on every result, also one where nothing was scanned over the source.
     no_sources = detector.detect(SourcesInput(sources=[], question=QUESTION))
-    assert [w.code for w in no_sources.warnings] == ["untrained_part"]
+    assert [w.code for w in no_sources.warnings] == ["untrained_part", "part_empty"]
 
 
 @pytest.mark.parametrize(
@@ -611,8 +637,7 @@ def test_every_result_carries_the_untrained_part_warning_when_sources_are_scanne
     detector = _source_detector()
 
     for request in (_document_request("A note."), _document_request(), PromptInput(prompt="Hi")):
-        [warning] = detector.detect(request).warnings
-        assert warning.code == "untrained_part"
+        [warning] = [w for w in detector.detect(request).warnings if w.code == "untrained_part"]
         assert "attack" in (warning.message or "") and "source" in (warning.message or "")
 
 

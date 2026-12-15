@@ -49,6 +49,7 @@ from lettucedetect.detectors.vela_dialects import (
     DEFAULT_INSTRUCTIONS,
     Ask,
     AuditDialect,
+    Scan,
     Vela3D3Dialect,
     Vela3Dialect,
     VelaDialect,
@@ -309,6 +310,26 @@ _UNPINNED_REVISION = ResultWarning(
         "model_version) to a commit you have reviewed."
     ),
 )
+_PART_EMPTY = "The {part} has no text to scan, so the {signal} signal was not checked over it."
+
+
+def _empty_part_warnings(scans: list[Scan], asks: list[Ask]) -> list[ResultWarning]:
+    """Return a ``part_empty`` warning for each scan no question was asked for.
+
+    A scan is dropped when the part it reads is blank, and the result would then look like a clean
+    one. Hallucination is left out: a blank answer has nothing to hallucinate, and its result stays
+    what it was before the safety signals.
+    """
+    asked = {scan for ask in asks for scan in ask.asked.values()}
+    return [
+        ResultWarning(
+            code="part_empty", message=_PART_EMPTY.format(part=scan.part, signal=scan.signal)
+        )
+        for scan in scans
+        if scan.signal != "hallucination" and scan not in asked
+    ]
+
+
 _COMMIT = re.compile(r"[0-9a-f]{40}", re.IGNORECASE)
 
 
@@ -756,11 +777,13 @@ class VelaDetector(BaseDetector):
         else:
             units["source_chars"] = len(request.prompt)
         asks = self._dialect.ask(request, self._scans, self.config)
+        empty = _empty_part_warnings(self._scans, asks)
         if not asks:
             # Vela rejects an empty part, and there is nothing to flag in a blank one.
             logger.debug("detect skipped: there is no text to scan")
             return Detection(
-                usage=[self._usage(units)], warnings=[*self._untrained, *self._load_warnings]
+                usage=[self._usage(units)],
+                warnings=[*self._untrained, *self._load_warnings, *empty],
             )
 
         requested = time.perf_counter()
@@ -789,7 +812,7 @@ class VelaDetector(BaseDetector):
             scores.update(parsed.scores)
         counts = [self._dialect.input_tokens(each) for each in replies]
         input_tokens = None if all(n is None for n in counts) else sum(n or 0 for n in counts)
-        warnings: list[ResultWarning] = [*self._untrained, *self._load_warnings]
+        warnings: list[ResultWarning] = [*self._untrained, *self._load_warnings, *empty]
         if any(self._dialect.grouped_span_pass(each) for each in replies):
             warnings.append(_GROUPED_SPAN_PASS)
         if input_tokens is not None:
