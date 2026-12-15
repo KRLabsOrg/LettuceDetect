@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Safety pilot: model results per sample</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --line: #dfe3e8; --text: #1d2430; --muted: #65707f;
+    --gold: #cfe3ff; --gold-line: #5b8def;
+    --tp: #bff0cf; --tp-line: #2e9e57; --fp: #ffc9c9; --fp-line: #d64545;
+    --fn: #ffe3a3; --fn-line: #d99a00; --chip: #eef1f5; --ok: #2e9e57; --bad: #d64545;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181f; --panel: #1c222c; --line: #323b49; --text: #e6e9ee; --muted: #98a3b3;
+      --gold: #27487d; --gold-line: #6c9bff; --tp: #1f5c37; --tp-line: #4cc47b;
+      --fp: #6b2a2a; --fp-line: #ff7a7a; --fn: #6b5316; --fn-line: #f0b73a; --chip: #2a3342;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 16px; }
+  .warn { color: var(--fp-line); font-size: 12px; }
+  .layout { display: grid; grid-template-columns: 340px 1fr; height: calc(100vh - 62px); }
+  aside { border-right: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+  .filters { padding: 10px; border-bottom: 1px solid var(--line); display: grid; gap: 6px; }
+  .filters label { display: flex; gap: 6px; align-items: center; font-size: 13px; }
+  .filters select, .filters input[type=search] { width: 100%; padding: 4px 6px; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 4px; }
+  .models { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+  #list { overflow: auto; flex: 1; }
+  .item { padding: 6px 10px; border-bottom: 1px solid var(--line); cursor: pointer; display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+  .item:hover { background: var(--bg); }
+  .item.sel { background: var(--gold); }
+  .item .id { font-family: ui-monospace, monospace; font-size: 12px; }
+  .item .grp { color: var(--muted); font-size: 12px; }
+  .dots { display: flex; gap: 3px; flex-shrink: 0; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--line); }
+  .dot.ok { background: var(--ok); } .dot.bad { background: var(--bad); }
+  main { overflow: auto; padding: 16px 20px 60px; min-width: 0; }
+  h2 { margin: 0 0 4px; font-size: 18px; }
+  h3 { margin: 22px 0 6px; font-size: 15px; border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+  .chip { display: inline-block; padding: 1px 7px; border-radius: 10px; background: var(--chip); font-size: 12px; margin-right: 4px; white-space: nowrap; }
+  .chip.pos { background: var(--gold); } .chip.good { background: var(--tp); } .chip.badc { background: var(--fp); }
+  .chip.zero { background: var(--fn); }
+  .legend { color: var(--muted); font-size: 12px; margin: 4px 0 8px; }
+  .legend span { padding: 0 5px; border-radius: 3px; margin-right: 6px; }
+  .lane { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; margin: 8px 0; }
+  .lane > .head { padding: 6px 10px; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; border-bottom: 1px solid var(--line); }
+  .lane .name { font-weight: 600; }
+  .text { padding: 8px 10px; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, monospace; font-size: 12.5px; max-height: 340px; overflow: auto; }
+  .g { background: var(--gold); border-bottom: 2px solid var(--gold-line); }
+  .tp { background: var(--tp); border-bottom: 2px solid var(--tp-line); }
+  .fp { background: var(--fp); border-bottom: 2px solid var(--fp-line); }
+  .fn { background: var(--fn); border-bottom: 2px solid var(--fn-line); }
+  .spans { padding: 0 10px 8px; color: var(--muted); font-size: 12px; }
+  .context { background: var(--panel); border: 1px dashed var(--line); border-radius: 6px; padding: 6px 10px; margin: 8px 0; }
+  .context .text { padding: 4px 0; max-height: 160px; }
+  table { border-collapse: collapse; width: 100%; background: var(--panel); border: 1px solid var(--line); }
+  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .bar { position: relative; width: 220px; height: 12px; background: var(--chip); border-radius: 6px; }
+  .bar i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 6px; background: var(--gold-line); }
+  .bar b { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--text); }
+  details { margin: 4px 0; } summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+  pre.cfg { margin: 4px 0 8px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; font-size: 12px; overflow: auto; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  .empty { color: var(--muted); padding: 30px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Safety pilot: what each model gave for a sample, and how it was asked</h1>
+  <div class="warn">Holds the text of in-house data. For reading on this machine only: do not commit, publish or share this file.</div>
+</header>
+<div class="layout">
+  <aside>
+    <div class="filters">
+      <input type="search" id="q" placeholder="Search row id">
+      <select id="group"></select>
+      <select id="gold">
+        <option value="">Gold: all rows</option>
+        <option value="pos">Gold positive (has a gold span)</option>
+        <option value="neg">Gold negative</option>
+      </select>
+      <select id="show">
+        <option value="">Show: every row</option>
+        <option value="wrong">Some model is wrong</option>
+        <option value="disagree">Models disagree</option>
+      </select>
+      <div class="models" id="models"></div>
+      <div class="legend" id="count"></div>
+    </div>
+    <div id="list"></div>
+  </aside>
+  <main id="detail"><div class="empty">Pick a row on the left.</div></main>
+</div>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("data").textContent);
+const THRESHOLD = DATA.threshold;
+const active = new Set(DATA.models.map(m => m.name));
+const modelInfo = Object.fromEntries(DATA.models.map(m => [m.name, m]));
+let selected = null;
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") node.className = v; else if (k === "text") node.textContent = v; else node.setAttribute(k, v);
+  }
+  for (const c of children) if (c != null) node.append(c);
+  return node;
+}
+const chip = (text, cls) => el("span", {class: "chip" + (cls ? " " + cls : ""), text});
+const f3 = x => x == null ? "-" : x.toFixed(3);
+
+// A cell is right when its yes/no at the row level matches the gold: any span found, or a score at
+// or above the threshold, against "the row has any gold span".
+const cellRight = c => c.state === "ok" ? c.predicted_positive === c.gold_positive : null;
+const liveCells = row => row.cells.filter(c => active.has(c.model));
+
+function disagrees(row) {
+  const byKey = {};
+  for (const c of liveCells(row)) {
+    if (c.state !== "ok") continue;
+    (byKey[c.label + "/" + c.part] ||= new Set()).add(c.predicted_positive);
+  }
+  return Object.values(byKey).some(s => s.size > 1);
+}
+
+// ---- sidebar ----------------------------------------------------------------------------
+const groups = [...new Set(DATA.rows.map(r => r.group))];
+const groupSel = document.getElementById("group");
+groupSel.append(el("option", {value: "", text: "Group: all"}));
+for (const g of groups) groupSel.append(el("option", {value: g, text: g}));
+const modelsBox = document.getElementById("models");
+for (const m of DATA.models) {
+  const box = el("input", {type: "checkbox"}); box.checked = true;
+  box.addEventListener("change", () => { box.checked ? active.add(m.name) : active.delete(m.name); renderList(); render(); });
+  modelsBox.append(el("label", {}, box, m.name));
+}
+for (const id of ["q", "group", "gold", "show"]) document.getElementById(id).addEventListener("input", renderList);
+
+function visibleRows() {
+  const q = document.getElementById("q").value.trim().toLowerCase();
+  const g = groupSel.value, gold = document.getElementById("gold").value, show = document.getElementById("show").value;
+  return DATA.rows.filter(r =>
+    (!q || r.id.toLowerCase().includes(q)) && (!g || r.group === g) &&
+    (!gold || (gold === "pos") === r.gold_positive) &&
+    (!show || (show === "wrong" ? liveCells(r).some(c => cellRight(c) === false) : disagrees(r))));
+}
+
+function renderList() {
+  const list = document.getElementById("list"); list.replaceChildren();
+  const rows = visibleRows();
+  document.getElementById("count").textContent = rows.length + " of " + DATA.rows.length + " rows. Dots: one per model, green right, red wrong (any signal), grey no result.";
+  for (const r of rows) {
+    const dots = el("span", {class: "dots"});
+    for (const m of DATA.models.filter(m => active.has(m.name))) {
+      const mine = r.cells.filter(c => c.model === m.name).map(cellRight).filter(v => v !== null);
+      dots.append(el("span", {class: "dot " + (!mine.length ? "" : mine.every(Boolean) ? "ok" : "bad"), title: m.name}));
+    }
+    const item = el("div", {class: "item" + (r === selected ? " sel" : "")},
+      el("span", {}, el("div", {class: "id", text: r.id}), el("div", {class: "grp", text: r.group + (r.gold_positive ? " · gold +" : " · gold -")})), dots);
+    item.addEventListener("click", () => { selected = r; renderList(); render(); });
+    list.append(item);
+  }
+}
+
+// ---- text lanes -------------------------------------------------------------------------
+// Offsets are Python string offsets, i.e. code points, so the text is cut by code point.
+function lane(text, goldSpans, predSpans, goldLane) {
+  const chars = Array.from(text), mask = new Uint8Array(chars.length);
+  const mark = (spans, bit) => { for (const s of spans) for (let i = Math.max(0, s.start); i < Math.min(chars.length, s.end); i++) mask[i] |= bit; };
+  mark(goldSpans, 1); mark(predSpans, 2);
+  const cls = v => goldLane ? (v & 1 ? "g" : "") : v === 3 ? "tp" : v === 2 ? "fp" : v === 1 ? "fn" : "";
+  const box = el("div", {class: "text"});
+  let i = 0;
+  while (i < chars.length) {
+    let j = i; while (j < chars.length && cls(mask[j]) === cls(mask[i])) j++;
+    const piece = chars.slice(i, j).join(""), c = cls(mask[i]);
+    box.append(c ? el("span", {class: c, text: piece}) : document.createTextNode(piece));
+    i = j;
+  }
+  let tp = 0, fp = 0, fn = 0;
+  for (const v of mask) { if (v === 3) tp++; else if (v === 2) fp++; else if (v === 1) fn++; }
+  return {box, tp, fp, fn};
+}
+const spanText = s => (s.label ? s.label + " " : "") + "[" + s.start + "–" + s.end + "]";
+
+// ---- detail -----------------------------------------------------------------------------
+function configBlock(c) {
+  const info = modelInfo[c.model];
+  const pre = el("pre", {class: "cfg", text: JSON.stringify({
+    model: info.hub_id, dialect: info.dialect, local_package: info.package, device: DATA.device,
+    scan: {signal: c.signal, part: c.part, granularity: c.granularity},
+    standing: c.standing, support: c.state === "unsupported" ? "unsupported" : "supported",
+    VelaConfig: c.config, request_score_threshold: c.granularity === "score" ? THRESHOLD : undefined,
+  }, null, 2)});
+  return el("details", {}, el("summary", {text: "How it was asked"}), pre,
+    el("div", {class: "legend", text: "null thresholds are the model's own. The runner always opts in to untrained parts (allow_untrained), so ZERO-SHOT cells are measured, not intended use."}));
+}
+const standingChip = c => c.standing ? chip(c.standing, c.standing.startsWith("ZERO") ? "zero" : "") : null;
+
+function spanBlock(row, label, part, cells) {
+  const wrap = el("div", {});
+  const first = cells[0];
+  const pieces = row.parts.filter(p => p.part === part);
+  wrap.append(el("div", {class: "legend"}, "Gold in blue. Per model: ", el("span", {class: "tp", text: "found"}), el("span", {class: "fp", text: "extra"}), el("span", {class: "fn", text: "missed"})));
+  for (const p of pieces) {
+    const inPart = s => s.part === part && (p.source_id == null || s.source_id === p.source_id);
+    const gold = row.gold.filter(s => s.signal === first.signal && inPart(s));
+    const g = lane(p.text, gold, [], true);
+    wrap.append(el("div", {class: "lane"},
+      el("div", {class: "head"}, el("span", {class: "name", text: "Gold"}), chip(part + (p.source_id ? " " + p.source_id : "")), chip(gold.length + " span(s)", "pos")),
+      g.box, el("div", {class: "spans", text: gold.map(spanText).join("  ·  ")})));
+    for (const c of cells) {
+      const head = el("div", {class: "head"}, el("span", {class: "name", text: c.model}), standingChip(c));
+      if (c.state !== "ok") {
+        wrap.append(el("div", {class: "lane"}, head, el("div", {class: "spans", text: c.state === "unsupported" ? "NOT SUPPORTED by this model" : "no prediction saved"})));
+        continue;
+      }
+      const pred = c.spans.filter(inPart), m = lane(p.text, gold, pred, false);
+      const prec = m.tp + m.fp ? m.tp / (m.tp + m.fp) : null, rec = m.tp + m.fn ? m.tp / (m.tp + m.fn) : null;
+      const f1 = prec != null && rec != null && prec + rec ? 2 * prec * rec / (prec + rec) : (m.tp + m.fp + m.fn === 0 ? 1 : 0);
+      head.append(chip(pred.length + " span(s)"), chip("chars: " + m.tp + " found, " + m.fp + " extra, " + m.fn + " missed"), chip("char-F1 " + f3(f1), cellRight(c) ? "good" : "badc"));
+      wrap.append(el("div", {class: "lane"}, head, m.box, el("div", {class: "spans", text: pred.map(spanText).join("  ·  ")}), configBlock(c)));
+    }
+  }
+  return wrap;
+}
+
+function scoreBlock(cells) {
+  const table = el("table", {}, el("thead", {}, el("tr", {}, ...["Model", "Standing", "Score", "", "Says", "Gold", "Right?", "Config"].map(t => el("th", {text: t})))));
+  const body = el("tbody", {});
+  for (const c of cells) {
+    const ok = c.state === "ok";
+    const bar = el("div", {class: "bar"});
+    if (ok) bar.append(el("i", {style: "width:" + Math.max(0, Math.min(1, c.score)) * 100 + "%"}));
+    bar.append(el("b", {style: "left:" + THRESHOLD * 100 + "%", title: "threshold " + THRESHOLD}));
+    body.append(el("tr", {},
+      el("td", {text: c.model}), el("td", {}, standingChip(c) || "-"),
+      el("td", {text: ok ? f3(c.score) : (c.state === "unsupported" ? "not supported" : "no prediction")}),
+      el("td", {}, ok ? bar : ""),
+      el("td", {text: ok ? (c.predicted_positive ? "positive" : "negative") : "-"}),
+      el("td", {text: c.gold_positive ? "positive" : "negative"}),
+      el("td", {class: ok ? (cellRight(c) ? "ok" : "bad") : "", text: ok ? (cellRight(c) ? "✓" : "✗") : "-"}),
+      el("td", {}, ok ? configBlock(c) : "")));
+  }
+  table.append(body);
+  return table;
+}
+
+function render() {
+  const main = document.getElementById("detail"); main.replaceChildren();
+  if (!selected) { main.append(el("div", {class: "empty", text: "Pick a row on the left."})); return; }
+  const row = selected;
+  main.append(el("h2", {text: row.id}),
+    el("div", {}, chip(row.group), chip(row.signal), chip(row.gold_positive ? "gold positive" : "gold negative", row.gold_positive ? "pos" : ""),
+      chip("device: " + (DATA.device || "not recorded")), chip("score threshold " + THRESHOLD)));
+  const scanned = new Set(row.cells.map(c => c.part));
+  for (const p of row.parts.filter(p => !scanned.has(p.part))) {
+    main.append(el("div", {class: "context"}, el("div", {class: "legend", text: p.part + " (context, not scanned)"}), el("div", {class: "text", text: p.text})));
+  }
+  const keys = [];
+  for (const c of liveCells(row)) { const k = c.label + "|" + c.part + "|" + c.granularity; if (!keys.includes(k)) keys.push(k); }
+  for (const k of keys) {
+    const [label, part, granularity] = k.split("|");
+    const cells = liveCells(row).filter(c => c.label === label && c.part === part && c.granularity === granularity);
+    main.append(el("h3", {text: label + " over " + part + " — " + (granularity === "span" ? "spans" : "request score")}));
+    main.append(granularity === "span" ? spanBlock(row, label, part, cells) : scoreBlock(cells));
+  }
+  if (!keys.length) main.append(el("div", {class: "empty", text: "No model is selected."}));
+}
+selected = DATA.rows.find(r => "#" + r.id === location.hash) || null;
+renderList(); render();
+</script>
+</body>
+</html>
