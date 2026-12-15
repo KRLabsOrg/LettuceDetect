@@ -155,7 +155,9 @@ A detector is a subclass of `BaseDetector` in `lettucedetect/detectors/`.
   `SourcesInput` or `PromptInput` and returns a `Detection`. `BaseDetector` builds `detect`,
   `adetect`, `detect_batch` and `adetect_batch` on it, and applies `min_score`.
 - **Set the class attributes** `model_id`, `supports_tokens`, `supports_detail` and
-  `max_concurrency` (how many requests of one batch run at once; the default is 1).
+  `max_concurrency` (how many requests of one batch run at once; the default is 1). Set
+  `accepts_missing_answer = True` only if the detector can check a request that has no answer;
+  otherwise `BaseDetector` raises `InvalidInputError` (`answer_required`).
 - **Take loaded objects in the constructor**: a model and tokenizer, or a client. The constructor
   downloads nothing and reads no environment variable. If the detector loads a model by name, do
   it in a `from_pretrained` class method.
