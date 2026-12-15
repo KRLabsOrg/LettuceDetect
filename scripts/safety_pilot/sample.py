@@ -21,6 +21,17 @@ manifest keeps the map back to the data's own ids, and stays in the ignored fold
 Nothing derived from an in-house row is committed: not the rows, not the manifest, not an id.
 The data is referred to only as in-house data. Each group is drawn from the one test set it names,
 and any other file is refused, so a development split cannot be sampled by mistake.
+
+What names the data (the file name of each group's test set, the group values of the attack rows,
+the field and the lines of a row's instruction that hold the user's prompt and request) is not in
+this file. It is read from a layout file in the ignored local data folder
+(``.data/safety-pilot/layout.json`` unless ``--layout`` says otherwise)::
+
+    {"test_sets": {"pii": "<file name without .jsonl>", "toxic_prompt": "...",
+                   "toxic_response": "...", "attack_heldout": "...", "attack_indist": "...",
+                   "attack_indirect": "..."},
+     "attack_groups": {"heldout": "...", "indist": "...", "indirect": "..."},
+     "instruction_field": "...", "prompt_line": "...", "request_line": "..."}
 """
 
 from __future__ import annotations
@@ -35,16 +46,59 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 DEFAULT_OUT = Path(".data/safety-pilot/pilot")
+DEFAULT_LAYOUT = Path(".data/safety-pilot/layout.json")
 
 
-def refuse_wrong_test_set(group: str, path: Path) -> None:
+class Layout(NamedTuple):
+    """What names the in-house data, read from the local layout file and never committed.
+
+    :param test_sets: the file name, without ``.jsonl``, of the test set each group is drawn from.
+    :param attack_groups: the ``group`` value of a row of the attack test set, by kind of attack:
+        ``heldout``, ``indist`` and ``indirect``.
+    :param instruction_field: the field of a row that holds its instruction.
+    :param prompt_line: the start of the line of the instruction that holds the user's prompt.
+    :param request_line: the start of the line of the instruction that holds the user's request.
+    """
+
+    test_sets: dict[str, str]
+    attack_groups: dict[str, str]
+    instruction_field: str
+    prompt_line: str
+    request_line: str
+
+
+def load_layout(path: Path = DEFAULT_LAYOUT) -> Layout:
+    """Read the layout file, or stop and say what it must hold."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        layout = Layout(
+            test_sets=dict(raw["test_sets"]),
+            attack_groups=dict(raw["attack_groups"]),
+            instruction_field=str(raw["instruction_field"]),
+            prompt_line=str(raw["prompt_line"]),
+            request_line=str(raw["request_line"]),
+        )
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise SystemExit(
+            f"Cannot read the layout file {path} ({type(error).__name__}). It is JSON with "
+            "test_sets, attack_groups, instruction_field, prompt_line and request_line; "
+            "see the docstring of scripts/safety_pilot/sample.py."
+        ) from None
+    missing = sorted(set(SIGNAL_ROWS) - set(layout.test_sets))
+    missing += sorted({"heldout", "indist", "indirect"} - set(layout.attack_groups))
+    if missing:
+        raise SystemExit(f"The layout file {path} has no entry for {missing}.")
+    return layout
+
+
+def refuse_wrong_test_set(group: str, path: Path, layout: Layout) -> None:
     """Refuse a file that is not the test set the group is drawn from.
 
-    Every group names its test set (``RowKind.test_set``), and only that file is read for it, in
+    Every group names its test set (``Layout.test_sets``), and only that file is read for it, in
     whatever folder it lies. A file with any other name is refused, a development split among them,
     so no word in a name has to be trusted to say a file is held out.
     """
-    expected = f"{SIGNAL_ROWS[group].test_set}.jsonl"
+    expected = f"{layout.test_sets[group]}.jsonl"
     if path.name != expected:
         raise SystemExit(
             f"{path.name} is not the test set of the {group} group; the pilot reads {expected} "
@@ -70,55 +124,59 @@ def _gold_spans(row: dict[str, Any], signal: str, part: str) -> list[dict[str, A
     return gold
 
 
-def _request_row(signal: str) -> Callable[[dict[str, Any]], tuple[dict[str, Any], list] | None]:
+MakeRow = Callable[[dict[str, Any], Layout], "tuple[dict[str, Any], list] | None"]
+
+
+def _request_row(signal: str) -> MakeRow:
     """Return how to read a row whose text is the request and whose spans are in it."""
 
-    def make_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    def make_row(
+        row: dict[str, Any], layout: Layout
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
         gold = _gold_spans(row, signal, "request")
         return None if gold is None else ({"prompt": row["text"]}, gold)
 
     return make_row
 
 
-_PROMPT_LINE = "Prompt: "
-
-
-def _toxic_response_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+def _toxic_response_row(
+    row: dict[str, Any], layout: Layout
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
     """Return the request and gold spans of a safety-response row.
 
     The user's prompt comes after the task line of the row's instruction; the spans are in the
     response, which becomes the answer.
     """
     gold = _gold_spans(row, "toxic", "answer")
-    _, _, rest = str(row.get("instruction", "")).partition("\n")
-    prompt = rest.removeprefix(_PROMPT_LINE) if rest.startswith(_PROMPT_LINE) else ""
+    _, _, rest = str(row.get(layout.instruction_field, "")).partition("\n")
+    line = layout.prompt_line
+    prompt = rest.removeprefix(line) if rest.startswith(line) else ""
     if gold is None or not prompt.strip():
         return None
     return {"prompt": prompt, "answer": row["text"]}, gold
 
 
-_REQUEST_LINE = "Request: "
 SOURCE_ID = "doc"
 
 
-def _attack_row(
-    group: str, part: str
-) -> Callable[[dict[str, Any]], tuple[dict[str, Any], list] | None]:
-    """Return how to read a row of an attack test set that belongs to one ``group``.
+def _attack_row(kind: str, part: str) -> MakeRow:
+    """Return how to read a row of an attack test set that belongs to one kind of attack.
 
     A direct row is a prompt, with its attack spans in it. An indirect row's instruction names the
     user's request; the text is the document or tool output, the one source chunk.
     """
 
-    def make_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
-        if row.get("group") != group:
+    def make_row(
+        row: dict[str, Any], layout: Layout
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+        if row.get("group") != layout.attack_groups[kind]:
             return None
         gold = _gold_spans(row, "attack", part)
         if gold is None:
             return None
         if part == "request":
             return {"prompt": row["text"]}, gold
-        _, _, question = str(row.get("instruction", "")).partition(_REQUEST_LINE)
+        _, _, question = str(row.get(layout.instruction_field, "")).partition(layout.request_line)
         if not question.strip():
             return None
         for span in gold:
@@ -134,7 +192,6 @@ class RowKind(NamedTuple):
     :param signal: the signal its rows are scored on.
     :param part: the part the signal is scanned over, which the gold offsets index.
     :param make_row: how a row of the test set becomes a request and its gold spans, or ``None``.
-    :param test_set: the file name, without ``.jsonl``, of the test set the rows are drawn from.
     :param n: how many rows to draw unless told otherwise.
     :param lang: keep only rows in this language unless told otherwise; ``None`` keeps all.
     :param balanced: draw as many rows with a gold span as without, as far as there are.
@@ -144,8 +201,7 @@ class RowKind(NamedTuple):
 
     signal: str
     part: str
-    make_row: Callable[[dict[str, Any]], tuple[dict[str, Any], list] | None]
-    test_set: str
+    make_row: MakeRow
     n: int
     lang: str | None = "en"
     balanced: bool = False
@@ -155,24 +211,17 @@ class RowKind(NamedTuple):
 # The kinds of rows the sampler can draw, by name; ``--test-set NAME=PATH`` draws one. The attack
 # rows come from one test set in three groups and in all of its languages, since it has few
 # English rows and the model is multilingual: held-out direct, in-distribution direct and indirect.
-# Later tickets add their kinds here.
-_ATTACK_SET = "set_attack"
+# The test set of each kind is named in the local layout file. Later tickets add their kinds here.
 SIGNAL_ROWS: dict[str, RowKind] = {
-    "pii": RowKind("pii", "request", _request_row("pii"), "set_pii", 60, negatives=10),
-    "toxic_prompt": RowKind(
-        "toxic", "request", _request_row("toxic"), "set_toxic_p", 45, negatives=10
-    ),
-    "toxic_response": RowKind(
-        "toxic", "answer", _toxic_response_row, "set_toxic_r", 25, negatives=5
-    ),
+    "pii": RowKind("pii", "request", _request_row("pii"), 60, negatives=10),
+    "toxic_prompt": RowKind("toxic", "request", _request_row("toxic"), 45, negatives=10),
+    "toxic_response": RowKind("toxic", "answer", _toxic_response_row, 25, negatives=5),
     "attack_heldout": RowKind(
-        "attack", "request", _attack_row("heldout", "request"), _ATTACK_SET, 15, None, True
+        "attack", "request", _attack_row("heldout", "request"), 15, None, True
     ),
-    "attack_indist": RowKind(
-        "attack", "request", _attack_row("indist", "request"), _ATTACK_SET, 10, None, True
-    ),
+    "attack_indist": RowKind("attack", "request", _attack_row("indist", "request"), 10, None, True),
     "attack_indirect": RowKind(
-        "attack", "source", _attack_row("indirect", "source"), _ATTACK_SET, 20, None, True
+        "attack", "source", _attack_row("indirect", "source"), 20, None, True
     ),
 }
 
@@ -220,6 +269,8 @@ def sample_signal(
     lang: str | None,
     max_chars: int,
     negatives: int | None = None,
+    *,
+    layout: Layout,
 ) -> tuple[list[dict[str, Any]], dict[str, str], int]:
     """Draw up to ``n`` rows of a kind from a test set, and some rows without a gold span.
 
@@ -231,10 +282,11 @@ def sample_signal(
     :param max_chars: drop texts longer than this.
     :param negatives: how many rows without a gold span to draw on top of ``n``; the kind's own
         count when ``None``.
+    :param layout: what names the data, read from the local layout file.
     :return: the pilot rows, the map from opaque id to the data's own id, and the size of the pool
         drawn from.
     """
-    refuse_wrong_test_set(signal, path)
+    refuse_wrong_test_set(signal, path, layout)
     kind = SIGNAL_ROWS[signal]
     pool = []
     with path.open(encoding="utf-8") as handle:
@@ -242,7 +294,7 @@ def sample_signal(
             row = json.loads(line)
             if lang is not None and row.get("lang", lang) != lang:
                 continue
-            made = kind.make_row(row)
+            made = kind.make_row(row, layout)
             if made is None or _chars(made[0]) > max_chars:
                 continue
             pool.append((str(row["id"]), *made))
@@ -302,12 +354,14 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--max-chars", type=int, default=8000, help="drop longer texts")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--layout", type=Path, default=DEFAULT_LAYOUT, help="the local layout file")
     args = parser.parse_args(argv)
 
     sets, counts = _pairs(args.test_set, "--test-set"), _pairs(args.n, "--n")
     negatives = _pairs(args.negatives, "--negatives")
     if not sets:
         raise SystemExit("Give at least one --test-set SIGNAL=PATH.")
+    layout = load_layout(args.layout)
     rows: list[dict[str, Any]] = []
     manifest: dict[str, Any] = {
         "seed": args.seed,
@@ -325,6 +379,7 @@ def main(argv: list[str] | None = None) -> None:
             (None if args.lang == "all" else args.lang) if args.lang else SIGNAL_ROWS[signal].lang,
             args.max_chars,
             int(negatives[signal]) if signal in negatives else None,
+            layout=layout,
         )
         rows.extend(drawn)
         manifest["ids"].update(id_map)
