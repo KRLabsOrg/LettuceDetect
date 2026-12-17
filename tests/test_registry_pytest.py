@@ -62,6 +62,7 @@ VELA_DIALECTS = {
     "vllm-sr/vela3-fast": "vela3",
     "vllm-sr/vela3.1-fast": "vela3",
     "vllm-sr/vela3.1-pico-150m": "vela3",
+    "vllm-sr/vela3.1-pico-380m": "vela3",
     "vllm-sr/vela3-lite": "vela3_d3",
     "vllm-sr/vela3-mini": "vela3_d3",
     "vllm-sr/vela3-flash": "vela3_d3",

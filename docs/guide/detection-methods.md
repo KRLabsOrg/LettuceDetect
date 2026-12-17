@@ -148,7 +148,7 @@ detector = load_detector("vllm-sr/vela3-lite", revision="<commit>", signals=("pi
 | Model ids | Detector | Dialect |
 |---|---|---|
 | `vllm-sr/Vela-2.0-0.3B`, `-0.8B`, `-4B`, `-9B` | `VelaDetector` | `vela2` |
-| `vllm-sr/vela3-fast`, `vela3.1-fast`, `vela3.1-pico-150m` | `VelaDetector` | `vela3` |
+| `vllm-sr/vela3-fast`, `vela3.1-fast`, `vela3.1-pico-150m`, `vela3.1-pico-380m` | `VelaDetector` | `vela3` |
 | `vllm-sr/vela3-lite`, `vela3-mini`, `vela3-flash`, `vela3-turbo` | `VelaDetector` | `vela3_d3` |
 | `KRLabsOrg/audit-small`, `audit-large`, `audit-9b` | `AuditDetector` | `audit` |
 
