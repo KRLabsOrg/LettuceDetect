@@ -107,8 +107,8 @@ _MIN_TRANSFORMERS_DECODER = "5.17"
 _MIN_TRANSFORMERS_PACKAGE = "5.17"
 _DECODER_MODEL_TYPE = "vela2-decoder"
 _RUNTIME_PACKAGES = ("safetensors", "tokenizers")
-# The d3 base model places its weights with accelerate.
-_D3_RUNTIME_PACKAGES = (*_RUNTIME_PACKAGES, "accelerate")
+# The d3 base model places its weights with accelerate, and its remote code imports PIL.
+_D3_RUNTIME_PACKAGES = (*_RUNTIME_PACKAGES, "accelerate", "PIL")
 _EXTRA_HINT = "pip install 'lettucedetect[vela]'"
 
 
@@ -118,6 +118,11 @@ def _missing_dependency(what: str) -> ConfigurationError:
         f"Vela needs {what}. Install the runtime with: {_EXTRA_HINT}",
         code="missing_dependency",
     )
+
+
+def _missing_import(exc: ImportError) -> ConfigurationError:
+    """Build the error for a package the model's own code imports, naming it when known."""
+    return _missing_dependency(f"a package its model code imports ({exc.name or exc})")
 
 
 def _transformers_version() -> str:
@@ -941,7 +946,7 @@ class VelaDetector(_VelaDetectorBase):
             try:
                 model = package.load(folder, device)
             except ImportError as exc:
-                raise _missing_dependency("a package its model code imports") from exc
+                raise _missing_import(exc) from exc
             except OSError as exc:
                 raise model_load_error(model_id, is_local) from exc
         else:
@@ -956,7 +961,7 @@ class VelaDetector(_VelaDetectorBase):
             try:
                 model = AutoModel.from_pretrained(str(folder), **kwargs)
             except ImportError as exc:
-                raise _missing_dependency("a package its model code imports") from exc
+                raise _missing_import(exc) from exc
             except OSError as exc:
                 raise model_load_error(model_id, is_local) from exc
             if chosen.wording_in_model_files:
@@ -1136,7 +1141,7 @@ class AuditDetector(_VelaDetectorBase):
         try:
             model = load_audit(folder, device, **package_options)
         except ImportError as exc:
-            raise _missing_dependency("a package its model code imports") from exc
+            raise _missing_import(exc) from exc
         except OSError as exc:
             raise model_load_error(model_id, is_local) from exc
         reported = name if is_local else model_id

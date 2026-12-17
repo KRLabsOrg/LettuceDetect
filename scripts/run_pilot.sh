@@ -71,7 +71,16 @@ else
   MODELS="${MODELS:-$CPU_MODELS}"
 fi
 
-if command -v uv >/dev/null; then PY=(uv run python); else PY=(python); fi
+# The models need the `vela` extra (transformers 5.17+, accelerate, ...); a plain `uv run` leaves it out.
+if command -v uv >/dev/null; then
+  PY=(uv run --extra vela python)
+else
+  PY=(python)
+  python -c "import accelerate, safetensors, tokenizers, PIL" 2>/dev/null || {
+    echo "the vela runtime is missing: pip install -e '.[vela]'" >&2
+    exit 1
+  }
+fi
 
 [ -f "$PILOT_SRC/pilot.jsonl" ] || {
   echo "no pilot.jsonl in $PILOT_SRC: draw the pilot first (python -m scripts.safety_pilot.sample)" >&2
