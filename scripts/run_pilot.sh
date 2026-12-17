@@ -25,7 +25,7 @@ cd "$REPO_ROOT"
 # Models that run on a CPU in reasonable time and memory (at most about 10 GB).
 CPU_MODELS="vela2-0.3b vela2-0.8b vela3-fast vela3.1-fast vela3.1-pico-150m vela3.1-pico-380m audit-small"
 # Models that need a dedicated GPU (memory figures from scripts/safety_pilot/run.py).
-GPU_MODELS="vela2-4b vela2-9b vela3-lite vela3-mini vela3-flash vela3-turbo"
+GPU_MODELS="vela2-4b vela2-9b vela3-lite vela3-mini vela3-flash vela3-turbo audit-large audit-9b"
 
 # Local package folders: run.py name -> folder under .models/ (empty for a hub model).
 package_dir() {
@@ -35,6 +35,8 @@ package_dir() {
     vela3.1-pico-150m) echo vela3.1-pico-150m ;;
     vela3.1-pico-380m) echo vela3.1-pico-380m ;;
     audit-small) echo audit-small ;;
+    audit-large) echo audit-large ;;
+    audit-9b) echo audit-9b ;;
   esac
 }
 

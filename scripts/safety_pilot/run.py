@@ -135,6 +135,10 @@ _VELA2_STANDING: dict[str, str] = {
 # stand as they do for Vela 2.0.
 _VELA3_STANDING: dict[str, str] = {"pii": IN_DOMAIN, "attack_heldout": ZERO_SHOT}
 
+# The three audit models are trained on the same toxic-span data, so the toxic groups are in-domain
+# for each of them.
+_AUDIT_STANDING: dict[str, str] = {"toxic_prompt": IN_DOMAIN, "toxic_response": IN_DOMAIN}
+
 
 # The memory is the card's FP32 parameter memory (about 3, 17 and 32 GB for the Vela 2.0 decoders;
 # 6.6 GB for the whole Vela 3 fast package, 1.91B parameters for 3.1 fast, 153M and 381M for the two pico sizes) plus room
@@ -153,14 +157,13 @@ MODELS: dict[str, Model] = {
     "vela3.1-pico-380m": Model(
         "vllm-sr/vela3.1-pico-380m", 3, package=True, standing=_VELA3_STANDING
     ),
-    # The card does not list the attack families it was trained on, so no attack group is listed
-    # for it: none is called in-domain or zero-shot.
-    "audit-small": Model(
-        "KRLabsOrg/audit-small",
-        3,
-        package=True,
-        standing={"toxic_prompt": IN_DOMAIN, "toxic_response": IN_DOMAIN},
-    ),
+    # The cards do not list the attack families they were trained on, so no attack group is listed
+    # for them: none is called in-domain or zero-shot. audit-large and audit-9b hold their d3 base
+    # model (9.1 and 16.8 GB download) and adapters (2.9 and 5.7 GB with the vela3 span code),
+    # plus about 5 GB of room.
+    "audit-small": Model("KRLabsOrg/audit-small", 3, package=True, standing=_AUDIT_STANDING),
+    "audit-large": Model("KRLabsOrg/audit-large", 17, package=True, standing=_AUDIT_STANDING),
+    "audit-9b": Model("KRLabsOrg/audit-9b", 28, package=True, standing=_AUDIT_STANDING),
     "vela3-lite": Model("vllm-sr/vela3-lite", 7, standing=_VELA3_STANDING),
     "vela3-mini": Model("vllm-sr/vela3-mini", 15, standing=_VELA3_STANDING),
     "vela3-flash": Model("vllm-sr/vela3-flash", 26, standing=_VELA3_STANDING),

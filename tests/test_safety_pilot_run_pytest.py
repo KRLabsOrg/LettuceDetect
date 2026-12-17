@@ -12,7 +12,7 @@ from scripts.safety_pilot import run
 
 SIZES = ["vela2-0.3b", "vela2-0.8b", "vela2-4b", "vela2-9b"]
 PACKAGES = ["vela3-fast", "vela3.1-fast", "vela3.1-pico-150m", "vela3.1-pico-380m"]
-AUDIT = ["audit-small"]
+AUDIT = ["audit-small", "audit-large", "audit-9b"]
 D3_MODELS = ["vela3-lite", "vela3-mini", "vela3-flash", "vela3-turbo"]
 VELA_MODELS = SIZES + PACKAGES + D3_MODELS
 
