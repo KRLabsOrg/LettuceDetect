@@ -6,6 +6,7 @@ The download itself (real files, one folder per repo, its commit) is tested in
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import socket
 from pathlib import Path
@@ -316,3 +317,23 @@ def test_real_vela_03b_flags_the_unsupported_day():
     assert usage.units["sources"] == 1
     assert usage.units["input_tokens"] > 0
     assert result.warnings == []
+
+
+def test_a_missing_runtime_package_is_refused_before_anything_is_downloaded(loader, hub):
+    real = importlib.util.find_spec
+    with (
+        patch(
+            "lettucedetect.detectors.vela.importlib.util.find_spec",
+            lambda name, *a: None if name == "safetensors" else real(name, *a),
+        ),
+        pytest.raises(ConfigurationError) as exc,
+    ):
+        VelaDetector.from_pretrained("vllm-sr/Vela-2.0-9B")
+    assert exc.value.code == "missing_dependency"
+    assert hub == []
+
+
+def test_transformers_below_every_size_is_refused_before_anything_is_downloaded(loader, hub):
+    with pytest.raises(ConfigurationError):
+        _load_with_transformers("4.56.0", "vllm-sr/Vela-2.0-9B")
+    assert hub == []

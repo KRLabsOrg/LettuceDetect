@@ -29,7 +29,7 @@ def test_from_server_defaults_to_vela2():
 def test_from_pretrained_defaults_to_vela2(tmp_path):
     with (
         patch("lettucedetect.detectors.vela.AutoModel.from_pretrained", return_value=MagicMock()),
-        patch("lettucedetect.detectors.vela._check_runtime"),
+        patch("lettucedetect.detectors.vela._check_decoder_runtime"),
         patch("lettucedetect.detectors.vela.download_model", return_value=(tmp_path, None)),
     ):
         assert VelaDetector.from_pretrained("org/name").dialect == "vela2"
@@ -53,7 +53,7 @@ def test_unknown_dialect_raises_on_from_pretrained_before_loading():
     loader = MagicMock()
     with (
         patch("lettucedetect.detectors.vela.AutoModel.from_pretrained", loader),
-        patch("lettucedetect.detectors.vela._check_runtime"),
+        patch("lettucedetect.detectors.vela._check_decoder_runtime"),
         pytest.raises(ConfigurationError) as info,
     ):
         VelaDetector.from_pretrained("org/name", dialect="vela9")

@@ -154,17 +154,18 @@ def _is_decoder(folder: Path) -> bool:
     return config.get("model_type") == _DECODER_MODEL_TYPE
 
 
-def _check_runtime(folder: Path, name: str) -> None:
-    """Raise :class:`ConfigurationError` if a package the Vela 2.0 remote code needs is missing.
+def _check_decoder_runtime(folder: Path, name: str) -> None:
+    """Raise :class:`ConfigurationError` if ``folder`` holds a decoder and transformers is too old.
+
+    The caller has checked what every size needs before the download.
 
     :param folder: the model's folder; its size sets the transformers minimum.
     :param name: the model, for the message.
-    :raises ConfigurationError: (``missing_dependency``) transformers is too old for this model or
-        a package is not installed; (``invalid_config``) the folder's ``config.json`` cannot be
-        read.
+    :raises ConfigurationError: (``missing_dependency``) transformers is too old for a decoder;
+        (``invalid_config``) the folder's ``config.json`` cannot be read.
     """
-    minimum = _MIN_TRANSFORMERS_DECODER if _is_decoder(folder) else _MIN_TRANSFORMERS
-    _require_runtime(minimum, name)
+    if _is_decoder(folder):
+        _require_runtime(_MIN_TRANSFORMERS_DECODER, name)
 
 
 def _require_runtime(
@@ -918,11 +919,15 @@ class VelaDetector(_VelaDetectorBase):
             _require_runtime(_MIN_TRANSFORMERS_PACKAGE, title)
         elif chosen.wording_in_model_files:
             _require_runtime(_MIN_TRANSFORMERS_PACKAGE, title, _D3_RUNTIME_PACKAGES)
+        else:
+            # What every Vela 2.0 size needs, before a download; a decoder's own minimum is
+            # read from its files once they are there.
+            _require_runtime(_MIN_TRANSFORMERS, title)
         is_local = Path(model_id).is_dir()
         folder, commit = _fetch(model_id, revision, local_dir, loader_kwargs)
         if chosen.loads_from != "package" and not chosen.wording_in_model_files:
             # A Vela 2.0 size is read from the files it downloaded, not guessed from its name.
-            _check_runtime(folder, title)
+            _check_decoder_runtime(folder, title)
         started = time.perf_counter()
         reported = model_id
         if chosen.loads_from == "package":

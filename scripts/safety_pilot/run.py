@@ -307,12 +307,16 @@ def _cached_package(hub_id: str) -> Path | None:
 def package_path(name: str, given: dict[str, Path]) -> Path | None:
     """Return the package folder of a model: the one given, else the one in the cache.
 
-    ``None`` for a model that is not a package, and for a package with no local copy.
+    ``None`` for a model that is not a package, and for a package with no local copy. An audit
+    package reads its files from its own path, which a cache snapshot of links does not give,
+    so it is taken only from the folder given.
     """
     model = MODELS[name]
     if not model.package:
         return None
-    return given.get(name) or _cached_package(model.hub_id)
+    if name in given or model.dialect == AuditDialect.name:
+        return given.get(name)
+    return _cached_package(model.hub_id)
 
 
 def _package_args(values: list[str]) -> dict[str, Path]:

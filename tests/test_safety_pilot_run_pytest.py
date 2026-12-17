@@ -556,3 +556,10 @@ def test_a_hub_model_is_loaded_by_its_registered_id(monkeypatch):
     run._load("vela2-0.3b", run.MODELS["vela2-0.3b"], run.VelaConfig(), "cpu", None)
 
     assert built == ["vllm-sr/Vela-2.0-0.3B"]
+
+
+def test_an_audit_package_is_never_taken_from_the_hugging_face_cache(monkeypatch):
+    monkeypatch.setattr(run, "_cached_package", lambda hub_id: Path("/cache") / hub_id)
+
+    assert run.package_path("audit-small", {}) is None
+    assert run.package_path("audit-small", {"audit-small": Path("/mine")}) == Path("/mine")
