@@ -11,6 +11,13 @@ from lettucedetect.detectors.encoder import EncoderConfig, EncoderDetector
 from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError
 from lettucedetect.detectors.generative import GenerativeConfig, GenerativeDetector
 from lettucedetect.detectors.llm_client import LLMClient
+from lettucedetect.detectors.vela import (
+    AUDIT_MODELS,
+    VELA_MODELS,
+    AuditDetector,
+    VelaConfig,
+    VelaDetector,
+)
 
 __all__ = ["load_detector"]
 
@@ -46,6 +53,8 @@ _ENCODER_LANG: dict[str, str] = {
 _REGISTRY: dict[str, type[BaseDetector]] = {
     **dict.fromkeys(_ENCODER_LANG, EncoderDetector),
     "KRLabsOrg/lettucedect-v2-qwen-2b": GenerativeDetector,
+    **dict.fromkeys(VELA_MODELS, VelaDetector),
+    **dict.fromkeys(AUDIT_MODELS, AuditDetector),
 }
 
 
@@ -103,16 +112,27 @@ def load_detector(
     A generative id builds a :class:`GenerativeDetector` on ``client``. Its ``options`` are the
     fields of :class:`GenerativeConfig` (or ``config``) and ``cache``.
 
+    A Vela id (``vllm-sr/...``) loads through :meth:`VelaDetector.from_pretrained` with the
+    dialect the registry holds for it: ``vela2`` for Vela 2.0 0.3B, 0.8B, 4B and 9B; ``vela3``
+    for Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico; ``vela3_d3`` for Vela 3 lite, mini, flash
+    and turbo. An audit id (``KRLabsOrg/audit-small``, ``audit-large``, ``audit-9b``) loads
+    through :meth:`AuditDetector.from_pretrained`. Both download the model into ``local_dir``
+    (see the loading rule there). Their ``options`` are ``revision``, ``local_dir``, the fields of
+    :class:`VelaConfig` (or ``config``) and the loader's keyword arguments; ``client`` and
+    ``dialect`` are not accepted. A Vela server is not in the registry: build it with
+    :meth:`VelaDetector.from_server`.
+
     Example::
 
         detector = load_detector("KRLabsOrg/lettucedect-v2-qwen-2b", client=client)
 
     :param model_id: one of the registered model ids.
-    :param client: the LLM client of a generative model; not accepted by an encoder id.
-    :param device: device of an encoder model; not accepted by a generative id.
+    :param client: the LLM client of a generative model; not accepted by any other id.
+    :param device: device of a local model; not accepted by a generative id.
     :param model_version: version reported in ``usage``.
     :param options: options of the detector class of the id, see above.
-    :returns: an :class:`EncoderDetector` or a :class:`GenerativeDetector`.
+    :returns: an :class:`EncoderDetector`, a :class:`GenerativeDetector`, a
+        :class:`VelaDetector` or an :class:`AuditDetector`.
     :raises InvalidInputError: (``unknown_model_id``) ``model_id`` is not in the registry.
     :raises ConfigurationError: (``client_required``) a generative id without ``client``;
         (``invalid_config``) an argument the detector class of the id does not accept.
@@ -124,6 +144,17 @@ def load_detector(
             "For any other model build the detector class directly.",
             code="unknown_model_id",
             param="model_id",
+        )
+    if detector_class is VelaDetector or detector_class is AuditDetector:
+        if client is not None:
+            raise _not_accepted(model_id, "client")
+        if "dialect" in options:
+            raise _not_accepted(model_id, "dialect")
+        config = _pop_config(VelaConfig, options)
+        if detector_class is VelaDetector:
+            options["dialect"] = VELA_MODELS[model_id]
+        return detector_class.from_pretrained(
+            model_id, device=device, model_version=model_version, config=config, **options
         )
     if detector_class is EncoderDetector:
         if client is not None:

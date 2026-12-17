@@ -13,13 +13,12 @@ from typing import Any
 
 import torch
 from huggingface_hub import try_to_load_from_cache
-from huggingface_hub.errors import HFValidationError
-from huggingface_hub.utils import validate_repo_id
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from transformers import AutoModelForTokenClassification, AutoTokenizer
 
 from lettucedetect.datasets.hallucination_dataset import HallucinationDataset
-from lettucedetect.detectors.base import BaseDetector
+from lettucedetect.detectors._loading import log_model_loaded, model_load_error, place_model
+from lettucedetect.detectors.base import BaseDetector, require_answer
 from lettucedetect.detectors.errors import (
     ConfigurationError,
     InvalidInputError,
@@ -104,34 +103,6 @@ def _resolve_taxonomy(
     return resolve_taxonomy(include_taxonomy)
 
 
-def _model_load_error(model_id: str, is_local: bool) -> ConfigurationError | UpstreamError:
-    """Build the error for a model that could not be loaded; the caller chains the cause.
-
-    A local path is the caller's configuration, a hub id is an upstream failure. A ``model_id``
-    that is not a directory and cannot be a hub id is a local path that does not exist. The
-    message never carries the loader's own text, which may hold paths or tokens.
-    """
-    if not is_local:
-        try:
-            validate_repo_id(model_id)
-        except HFValidationError:
-            is_local = True
-    if is_local:
-        return ConfigurationError(
-            "The model could not be loaded from the local path. Check that model_id "
-            "is an existing directory with a saved model and tokenizer.",
-            code="model_load_failed",
-            param="model_id",
-        )
-    return UpstreamError(
-        f"The model {model_id!r} could not be loaded. Check the id, the network or "
-        "HF_HUB_OFFLINE setting and your access to the repository. If model_id is a local "
-        "path, check that the directory exists.",
-        code="model_load_failed",
-        service="huggingface",
-    )
-
-
 # Loader options that say where and how to reach the Hugging Face cache. They describe the
 # environment, not one repository, so the typing head is loaded with the same ones. ``revision``
 # is left out on purpose: it names a revision of the encoder's repository, not of the head's.
@@ -167,9 +138,7 @@ def _finish_load(
     ``loader_kwargs`` are the caller's loader options; only the cache location and access
     options reach the typing head.
     """
-    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    model.to(device)
-    model.eval()
+    device = place_model(model, device)
     typer = None
     if taxonomy_head is not None:
         from lettucedetect.detectors.taxonomy_head import TaxonomyTyper
@@ -182,27 +151,6 @@ def _finish_load(
             **_head_loader_kwargs(loader_kwargs or {}),
         )
     return device, typer
-
-
-def _log_model_loaded(
-    model_id: str,
-    version: str | None,
-    device: torch.device,
-    started: float,
-    module_logger: logging.Logger | None = None,
-) -> None:
-    """Log the ``model_loaded`` event: ids and timing only, never customer text.
-
-    :param module_logger: the calling module's logger, this module's logger when ``None``.
-    """
-    (module_logger or logger).info(
-        "model loaded: model_id=%s model_version=%s device=%s load_seconds=%.1f",
-        model_id,
-        version,
-        device,
-        time.perf_counter() - started,
-        extra={"event": "model_loaded"},
-    )
 
 
 class EncoderConfig(BaseModel):
@@ -367,7 +315,7 @@ class EncoderDetector(BaseDetector):
             model = AutoModelForTokenClassification.from_pretrained(model_id, **loader_kwargs)
         except (OSError, ValueError) as exc:
             # The loaders raise ValueError for a directory that holds no model they know.
-            raise _model_load_error(model_id, is_local) from exc
+            raise model_load_error(model_id, is_local) from exc
         device, typer = _finish_load(
             model, device, taxonomy_head, categories, subcategories, loader_kwargs
         )
@@ -386,7 +334,7 @@ class EncoderDetector(BaseDetector):
             model_version=version,
         )
         detector.device = device
-        _log_model_loaded(model_id, version, device, started)
+        log_model_loaded(logger, model_id, version, device, started)
         return detector
 
     # ------------------------------------------------------------------
@@ -547,9 +495,11 @@ class EncoderDetector(BaseDetector):
 
         :param request: the sources (or prompt) and the answer to check.
         :returns: one prompt per passage group, and the usage units.
-        :raises InvalidInputError: (``input_too_long``) the answer does not fit in ``max_length``.
+        :raises InvalidInputError: (``answer_required``) the request has no answer, which
+            ``detect_batch`` meets here, since its padded groups skip ``detect``;
+            (``input_too_long``) the answer does not fit in ``max_length``.
         """
-        answer = request.answer
+        answer = require_answer(request)
         answer_tokens = self.tokenizer(answer, add_special_tokens=False, return_tensors="pt")[
             "input_ids"
         ].shape[1]

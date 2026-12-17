@@ -59,6 +59,9 @@ vela = [
     "transformers>=5.17",
     "safetensors",
     "tokenizers",
+    "accelerate",
+    # The Vela 3 d3 base model's remote code imports PIL.
+    "pillow",
 ]
 docs = [
     "mkdocs-material>=9.0",

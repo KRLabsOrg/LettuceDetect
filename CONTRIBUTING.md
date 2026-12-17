@@ -128,7 +128,9 @@ lettucedetect/
     llm_judge.py         # LLMJudgeDetector: an LLM judge on a client the caller passes
     generative.py        # GenerativeDetector: fine-tuned generative models
     rag_fact_checker.py  # RAGFactCheckerDetector: triplet-based fact checking
-    vela.py              # VelaDetector: Vela 2.0 models (vela_client.py is its HTTP client)
+    vela.py              # VelaDetector (Vela 2.0, Vela 3 packages, Vela 3 on d3) and AuditDetector (audit-small, -large, -9b), on a private shared base
+                         # (vela_client.py is the HTTP client, vela_dialects.py the per-family questions and replies,
+                         # vela_package.py the hub download into local_dir and the package readers and loaders)
     llm_client.py        # LLMClient, OpenAIClient, BedrockClient
     response_cache.py    # ResponseCache protocol, InMemoryCache, make_cache_key
     file_cache.py        # FileCache
@@ -154,7 +156,9 @@ A detector is a subclass of `BaseDetector` in `lettucedetect/detectors/`.
   `SourcesInput` or `PromptInput` and returns a `Detection`. `BaseDetector` builds `detect`,
   `adetect`, `detect_batch` and `adetect_batch` on it, and applies `min_score`.
 - **Set the class attributes** `model_id`, `supports_tokens`, `supports_detail` and
-  `max_concurrency` (how many requests of one batch run at once; the default is 1).
+  `max_concurrency` (how many requests of one batch run at once; the default is 1). Set
+  `accepts_missing_answer = True` only if the detector can check a request that has no answer;
+  otherwise `BaseDetector` raises `InvalidInputError` (`answer_required`).
 - **Take loaded objects in the constructor**: a model and tokenizer, or a client. The constructor
   downloads nothing and reads no environment variable. If the detector loads a model by name, do
   it in a `from_pretrained` class method.

@@ -10,12 +10,12 @@ import torch
 from transformers import AutoModelForTokenClassification, AutoTokenizer
 
 from lettucedetect.detectors._deprecation import deprecated
+from lettucedetect.detectors._loading import log_model_loaded
 from lettucedetect.detectors.base import _deprecated_predict
 from lettucedetect.detectors.encoder import (
     EncoderConfig,
     EncoderDetector,
     _finish_load,
-    _log_model_loaded,
     _resolve_taxonomy,
     _resolved_commit,
 )
@@ -93,7 +93,7 @@ class TransformerDetector(EncoderDetector):
             model_version=version,
         )
         self.device = device
-        _log_model_loaded(model_path, version, device, started)
+        log_model_loaded(logger, model_path, version, device, started)
 
     # ------------------------------------------------------------------
     # Public API

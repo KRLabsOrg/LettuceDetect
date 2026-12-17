@@ -15,6 +15,12 @@ from lettucedetect.detectors.errors import LettuceDetectError
 Triplet = list[str]
 """A (subject, predicate, object) triplet produced by the RAG fact checker."""
 
+Signal = Literal["hallucination", "pii", "toxic", "attack", "unsafe"]
+"""A kind of finding a detector can report; see the support matrix of each detector."""
+
+Part = Literal["request", "answer", "source"]
+"""The text a span's offsets point into."""
+
 
 class ResultWarning(BaseModel):
     """A note that a result is correct but degraded.
@@ -84,16 +90,32 @@ class Span(BaseModel):
 
 
 class DetectedSpan(Span):
-    """A hallucinated span of the answer.
+    """A span a detector flagged, by default a hallucinated span of the answer.
 
-    :param category: taxonomy category, ``None`` when not produced.
+    :param category: the model's own label, for example a taxonomy category or a personal-data
+        type; ``None`` when not produced.
     :param subcategory: taxonomy subcategory, ``None`` when not produced.
     :param reasoning: the model's explanation, ``None`` when not produced.
+    :param signal: the signal the span belongs to. Set only when more than one signal is asked
+        or a signal other than hallucination is, ``None`` otherwise.
+    :param part: the text the offsets index: the ``request`` (the question of a sources request,
+        the prompt of a prompt request), the ``answer`` or a ``source``.
+    :param source_id: for a span in a ``source``, the ``Chunk.id`` whose text the offsets index;
+        ``None`` for the other parts.
     """
 
     category: str | None = None
     subcategory: str | None = None
     reasoning: str | None = None
+    signal: Signal | None = None
+    part: Part = "answer"
+    source_id: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_source_id_goes_with_source(self) -> DetectedSpan:
+        if (self.part == "source") != (self.source_id is not None):
+            raise ValueError("source_id is set if and only if part is 'source'")
+        return self
 
 
 class TokenScore(BaseModel):
@@ -172,7 +194,8 @@ class SourcesInput(BaseModel):
     """A request made of sources and an answer.
 
     :param sources: the sources the answer is checked against.
-    :param answer: the answer to check.
+    :param answer: the answer to check, ``None`` for a request with no answer yet. Only
+        detectors that check the request alone accept that; asking for hallucination needs one.
     :param question: the question the answer responds to, ``None`` for summarisation.
     """
 
@@ -180,7 +203,7 @@ class SourcesInput(BaseModel):
 
     kind: Literal["sources"] = "sources"
     sources: list[Chunk]
-    answer: str
+    answer: str | None = None
     question: str | None = None
 
 
@@ -188,14 +211,15 @@ class PromptInput(BaseModel):
     """A request made of a full prompt and an answer.
 
     :param prompt: the full prompt the answer responds to.
-    :param answer: the answer to check.
+    :param answer: the answer to check, ``None`` for a request with no answer yet; see
+        :class:`SourcesInput`.
     """
 
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     kind: Literal["prompt"] = "prompt"
     prompt: str
-    answer: str
+    answer: str | None = None
 
 
 DetectRequest = Annotated[SourcesInput | PromptInput, Field(discriminator="kind")]
@@ -205,7 +229,9 @@ DetectRequest = Annotated[SourcesInput | PromptInput, Field(discriminator="kind"
 class Detection(BaseModel):
     """The result of one detector call.
 
-    :param spans: the hallucinated spans of the answer.
+    :param spans: the flagged spans; hallucinated spans of the answer unless safety signals are on.
+    :param scores: request scores by key, such as ``"attack"``; empty unless a score was asked
+        for. A key is absent, not zero, when nothing was scanned for it.
     :param tokens: token scores, ``None`` unless requested.
     :param detail: fact checker evidence, ``None`` unless requested.
     :param usage: what each model that took part did.
@@ -215,6 +241,7 @@ class Detection(BaseModel):
     model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     spans: list[DetectedSpan] = Field(default_factory=list)
+    scores: dict[str, float] = Field(default_factory=dict)
     tokens: list[TokenScore] | None = None
     detail: DetailedResult | None = None
     usage: list[Usage] = Field(default_factory=list)

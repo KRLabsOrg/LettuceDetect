@@ -12,7 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar, cast
 
 from lettucedetect.detectors._deprecation import LettuceDetectDeprecationWarning, _message, _warn
-from lettucedetect.detectors.errors import InvalidInputError, LettuceDetectError
+from lettucedetect.detectors.errors import (
+    InvalidInputError,
+    LettuceDetectError,
+)
 from lettucedetect.detectors.types import (
     BatchResult,
     Chunk,
@@ -53,11 +56,13 @@ def _deprecated_predict(replacement: str) -> Callable[[_F], _F]:
     """
 
     def decorate(method: _F) -> _F:
+        named: Any = method
+
         @functools.wraps(method)
         def guard(self: BaseDetector, *args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
             depth = getattr(_legacy_calls, "depth", 0)
             if not depth and id(self) not in getattr(_bridging, "detectors", ()):
-                name = f"{type(self).__qualname__}.{method.__name__}"
+                name = f"{type(self).__qualname__}.{named.__name__}"
                 _warn(_message(name, replacement), 2)
             _legacy_calls.depth = depth + 1
             try:
@@ -65,10 +70,30 @@ def _deprecated_predict(replacement: str) -> Callable[[_F], _F]:
             finally:
                 _legacy_calls.depth = depth
 
-        setattr(guard, "__deprecated__", _message(method.__qualname__, replacement))
+        setattr(guard, "__deprecated__", _message(named.__qualname__, replacement))
         return cast(_F, guard)
 
     return decorate
+
+
+_ANSWER_REQUIRED = (
+    "This detector checks an answer for hallucination; pass a request with an answer."
+)
+
+
+def require_answer(request: DetectRequest, message: str = _ANSWER_REQUIRED) -> str:
+    """Return the answer of ``request``, or raise if it has none.
+
+    Every detector raises the same error for a missing answer, so a caller handles it once.
+
+    :param request: the request to read.
+    :param message: what the error says, when a detector can name a better way out.
+    :raises InvalidInputError: (``answer_required``, ``param="request"``) the request has no
+        answer.
+    """
+    if request.answer is None:
+        raise InvalidInputError(message, code="answer_required", param="request")
+    return request.answer
 
 
 def _reset_legacy_warnings() -> None:
@@ -92,6 +117,8 @@ class BaseDetector(ABC):
     :cvar supports_tokens: whether ``include_tokens=True`` is supported.
     :cvar supports_detail: whether ``include_detail=True`` is supported.
     :cvar model_id: id of the model behind the detector, ``None`` if there is none.
+    :cvar accepts_missing_answer: whether a request without an answer is valid. A detector that
+        checks an answer for hallucination leaves it ``False`` and ``detect`` rejects such a request.
     :cvar max_concurrency: how many requests of one batch ``detect_batch`` runs at once. The
         default of 1 runs them one after the other; a detector that serves concurrent ``detect``
         calls sets its own limit.
@@ -101,6 +128,7 @@ class BaseDetector(ABC):
     supports_detail: bool = False
     model_id: str | None = None
     max_concurrency: int = 1
+    accepts_missing_answer: bool = False
 
     # Set to ``True`` in the body of a class whose own ``predict`` and ``predict_prompt`` are a
     # scoring path of their own beside an inherited ``_detect``; ``detect`` does not go through them.
@@ -139,7 +167,8 @@ class BaseDetector(ABC):
         :param include_detail: also return fact checker evidence (needs ``supports_detail``).
         :returns: the detection result.
         :raises InvalidInputError: if ``request`` is not a ``SourcesInput`` or ``PromptInput``
-            (``invalid_request``), ``min_score`` is outside ``[0, 1]``, or a flag is set that
+            (``invalid_request``), the request has no answer and the detector needs one
+            (``answer_required``), ``min_score`` is outside ``[0, 1]``, or a flag is set that
             the detector does not support.
         """
         if not isinstance(request, (SourcesInput, PromptInput)):
@@ -149,6 +178,8 @@ class BaseDetector(ABC):
                 param="request",
             )
         self._check_options(min_score, include_tokens, include_detail)
+        if not self.accepts_missing_answer:
+            require_answer(request)
         if self._answers_through_predict(request, include_tokens, include_detail):
             result = self._detect_via_predict(request, include_tokens, include_detail, stacklevel=3)
         else:
@@ -423,6 +454,7 @@ class BaseDetector(ABC):
                 code="prompt_input_not_supported",
                 param="request",
             )
+        answer = require_answer(request)
         if not hasattr(_bridging, "detectors"):
             _bridging.detectors = set()
         _bridging.detectors.add(id(self))
@@ -430,15 +462,13 @@ class BaseDetector(ABC):
             if isinstance(request, SourcesInput):
                 raw = self.predict(
                     [chunk.text for chunk in request.sources],
-                    request.answer,
+                    answer,
                     request.question,
                     "spans",
                     min_confidence=0.0,
                 )
             else:
-                raw = self.predict_prompt(
-                    request.prompt, request.answer, "spans", min_confidence=0.0
-                )
+                raw = self.predict_prompt(request.prompt, answer, "spans", min_confidence=0.0)
         finally:
             _bridging.detectors.discard(id(self))
         spans = []
