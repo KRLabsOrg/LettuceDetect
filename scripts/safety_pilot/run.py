@@ -3,7 +3,7 @@
 Run from the repository root::
 
     python -m scripts.safety_pilot.run --models vela2-0.3b --device cpu
-    python -m scripts.safety_pilot.run --models vela3.1-pico --package vela3.1-pico=<folder>
+    python -m scripts.safety_pilot.run --models vela3.1-pico-150m --package vela3.1-pico-150m=<folder>
     python -m scripts.safety_pilot.run --models vela3-lite --device cpu
     python -m scripts.safety_pilot.run --models audit-small --package audit-small=<folder>
 
@@ -29,6 +29,11 @@ Per-row
 predictions go to ``pred-<model>.jsonl`` next to the pilot, in the ignored local data folder; the
 report module (``python -m scripts.safety_pilot.report``) rebuilds the shareable table from them.
 Only the aggregates are for sharing: never rows, ids or the data's sources.
+
+``scripts/run_pilot.sh`` does the whole run in one go: it scores the CPU models (``--gpu`` adds the
+GPU ones) in a fresh folder under ``.data/safety-pilot/runs/``, writes the report and the
+comparison page, and opens both. ``scripts/download_models.sh`` fetches the models into
+``.models/`` first.
 """
 
 from __future__ import annotations
@@ -132,7 +137,7 @@ _VELA3_STANDING: dict[str, str] = {"pii": IN_DOMAIN, "attack_heldout": ZERO_SHOT
 
 
 # The memory is the card's FP32 parameter memory (about 3, 17 and 32 GB for the Vela 2.0 decoders;
-# 6.6 GB for the whole Vela 3 fast package, 1.91B parameters for 3.1 fast, 153M for pico) plus room
+# 6.6 GB for the whole Vela 3 fast package, 1.91B parameters for 3.1 fast, 153M and 381M for the two pico sizes) plus room
 # to read an 8K-token text. The Vela 3 models on d3 hold their base model (1.7, 9.1, 16.8 and
 # 52.2 GB download) and adapters (0.2, 1.1, 4.0 and 6.2 GB), plus about 5 GB of room.
 MODELS: dict[str, Model] = {
@@ -142,7 +147,12 @@ MODELS: dict[str, Model] = {
     "vela2-9b": Model("vllm-sr/Vela-2.0-9B", 36, standing=_VELA2_STANDING),
     "vela3-fast": Model("vllm-sr/vela3-fast", 10, package=True, standing=_VELA3_STANDING),
     "vela3.1-fast": Model("vllm-sr/vela3.1-fast", 10, package=True, standing=_VELA3_STANDING),
-    "vela3.1-pico": Model("vllm-sr/vela3.1-pico-150m", 2, package=True, standing=_VELA3_STANDING),
+    "vela3.1-pico-150m": Model(
+        "vllm-sr/vela3.1-pico-150m", 2, package=True, standing=_VELA3_STANDING
+    ),
+    "vela3.1-pico-380m": Model(
+        "vllm-sr/vela3.1-pico-380m", 3, package=True, standing=_VELA3_STANDING
+    ),
     # The card does not list the attack families it was trained on, so no attack group is listed
     # for it: none is called in-domain or zero-shot.
     "audit-small": Model(
@@ -195,7 +205,8 @@ CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
                 "vela2-9b": 0.801,
                 "vela3-fast": 0.657,
                 "vela3.1-fast": 0.666,
-                "vela3.1-pico": 0.614,
+                "vela3.1-pico-150m": 0.614,
+                "vela3.1-pico-380m": 0.649,
             },
         ),
         (
@@ -207,7 +218,8 @@ CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
                 "vela2-9b": 0.902,
                 "vela3-fast": 0.861,
                 "vela3.1-fast": 0.864,
-                "vela3.1-pico": 0.784,
+                "vela3.1-pico-150m": 0.784,
+                "vela3.1-pico-380m": 0.796,
             },
         ),
         (
@@ -218,7 +230,12 @@ CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
     ("toxic_response", "unsafe", "answer"): [
         (
             "response harm CultureGuard, AUC",
-            {"vela3-fast": 0.900, "vela3.1-fast": 0.903, "vela3.1-pico": 0.810},
+            {
+                "vela3-fast": 0.900,
+                "vela3.1-fast": 0.903,
+                "vela3.1-pico-150m": 0.810,
+                "vela3.1-pico-380m": 0.819,
+            },
         ),
     ],
     ("attack_heldout", "attack", "request"): [
@@ -231,7 +248,8 @@ CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
                 "vela2-9b": 0.989,
                 "vela3-fast": 0.875,
                 "vela3.1-fast": 0.922,
-                "vela3.1-pico": 0.762,
+                "vela3.1-pico-150m": 0.762,
+                "vela3.1-pico-380m": 0.822,
             },
         ),
         _D3_JAILBREAK_CARD,
@@ -246,7 +264,8 @@ CARD_RESULTS: dict[tuple[str, str, str], list[CardResult]] = {
                 "vela2-9b": 0.962,
                 "vela3-fast": 0.965,
                 "vela3.1-fast": 0.972,
-                "vela3.1-pico": 0.939,
+                "vela3.1-pico-150m": 0.939,
+                "vela3.1-pico-380m": 0.918,
             },
         ),
         _D3_JAILBREAK_CARD,
@@ -262,7 +281,12 @@ CARD_NOT_IN_PILOT: dict[str, list[CardResult]] = {
         ),
         (
             "LettuceDetect v2 test, 8,490 answers, example-F1",
-            {"vela3-fast": 0.872, "vela3.1-fast": 0.877, "vela3.1-pico": 0.832},
+            {
+                "vela3-fast": 0.872,
+                "vela3.1-fast": 0.877,
+                "vela3.1-pico-150m": 0.832,
+                "vela3.1-pico-380m": 0.841,
+            },
         ),
         (
             "LettuceDetect v2 test, 10,698 answers, example-F1",

@@ -11,7 +11,7 @@ import pytest
 from scripts.safety_pilot import run
 
 SIZES = ["vela2-0.3b", "vela2-0.8b", "vela2-4b", "vela2-9b"]
-PACKAGES = ["vela3-fast", "vela3.1-fast", "vela3.1-pico"]
+PACKAGES = ["vela3-fast", "vela3.1-fast", "vela3.1-pico-150m", "vela3.1-pico-380m"]
 AUDIT = ["audit-small"]
 D3_MODELS = ["vela3-lite", "vela3-mini", "vela3-flash", "vela3-turbo"]
 VELA_MODELS = SIZES + PACKAGES + D3_MODELS
@@ -162,7 +162,12 @@ def test_a_cell_the_model_cannot_give_is_reported_as_not_supported_and_never_as_
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("vela3-fast", "0.875"), ("vela3.1-fast", "0.922"), ("vela3.1-pico", "0.762")],
+    [
+        ("vela3-fast", "0.875"),
+        ("vela3.1-fast", "0.922"),
+        ("vela3.1-pico-150m", "0.762"),
+        ("vela3.1-pico-380m", "0.822"),
+    ],
 )
 def test_the_vela_3_card_results_are_listed_as_a_different_set(name, value):
     (line,) = run.card_lines(name, "attack_heldout", "attack", "request")
@@ -181,7 +186,7 @@ def test_the_vela_3_response_harm_and_hallucination_card_results_are_listed(name
 
 
 def test_a_package_model_is_skipped_without_a_local_copy_and_not_with_one():
-    model = run.MODELS["vela3.1-pico"]
+    model = run.MODELS["vela3.1-pico-150m"]
 
     reason = run.skip_reason(model, "cpu", None)
     assert reason is not None
