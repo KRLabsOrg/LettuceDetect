@@ -94,6 +94,8 @@ class Model:
     :param weights_gb: the memory the weights take once loaded, in gigabytes (1e9 bytes): the
         parameter count times the bytes of the dtype the model loads in, base model included.
         The runner adds :data:`TEXT_ROOM_GB` to it for reading a text.
+    :param weights_detail: what the weights are made of and the dtype they load in, which the
+        reason a model is not run repeats.
     :param package: whether it is a local package, loaded from a folder, and not a hub model.
     :param standing: how the model stands on the source families of each row group, by group:
         ``IN_DOMAIN`` (checked against what the model was trained on, and trained on them) or
@@ -103,6 +105,7 @@ class Model:
 
     hub_id: str
     weights_gb: float
+    weights_detail: str
     package: bool = False
     standing: Mapping[str, str] = field(default_factory=dict)
 
@@ -137,9 +140,18 @@ _VELA2_STANDING: dict[str, str] = {
 # stand as they do for Vela 2.0.
 _VELA3_STANDING: dict[str, str] = {"pii": IN_DOMAIN, "attack_heldout": ZERO_SHOT}
 
-# The three audit models are trained on the same toxic-span data, so the toxic groups are in-domain
-# for each of them.
-_AUDIT_STANDING: dict[str, str] = {"toxic_prompt": IN_DOMAIN, "toxic_response": IN_DOMAIN}
+# The three audit models were trained on the in-house data the pilot is drawn from: its own record of
+# which test sets are in-domain for which model lists them in-domain on the personal-data, safety
+# and attack test sets. The attack test set holds the held-out attack families apart from the
+# trained ones, so that group is zero-shot for them, and the other two attack groups are in-domain.
+_AUDIT_STANDING: dict[str, str] = {
+    "pii": IN_DOMAIN,
+    "toxic_prompt": IN_DOMAIN,
+    "toxic_response": IN_DOMAIN,
+    "attack_indist": IN_DOMAIN,
+    "attack_indirect": IN_DOMAIN,
+    "attack_heldout": ZERO_SHOT,
+}
 
 
 # Room to read one 8K-token text on top of the weights, in gigabytes. It is an estimate, unlike the
@@ -153,32 +165,62 @@ TEXT_ROOM_GB = 5.0
 # it holds the model). The Vela 2.0 decoders store BF16 and FP32 tensors and load in FP32, their
 # config's dtype. The Vela 3 fast, Vela 3.1 and audit-small packages store and load FP32. A model on
 # d3 (Vela 3 lite, mini, flash and turbo, audit-large, audit-9b) holds its d3 base, which loads in
-# BF16 only and refuses a cast, plus its adapters as stored, so its weights are its stored bytes:
-#   vela3-lite   0.222 + d3-lite 1.707     vela3-flash  4.031 + d3-flash 16.790
-#   vela3-mini   1.142 + d3-mini 9.081     vela3-turbo  6.159 + d3-turbo 52.176
-#   audit-large  3.108 + d3-mini 9.081     audit-9b     6.149 + d3-flash 16.790
+# BF16 only and refuses a cast, plus its adapters as stored, so its weights are its stored bytes.
+_FP32 = "FP32, the dtype it loads in"
+_VELA2_FP32 = "BF16 and FP32 tensors loaded in FP32, its config's dtype"
+
+
+def _on_d3(own: float, base: str, base_gb: float) -> str:
+    return (
+        f"{own:.3f} GB of its own FP32 and BF16 tensors and {base_gb:.3f} GB of its {base} base,"
+        " which loads in BF16 only and refuses a cast"
+    )
+
+
 MODELS: dict[str, Model] = {
-    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", 1.236, standing=_VELA2_STANDING),
-    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", 3.023, standing=_VELA2_STANDING),
-    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", 16.856, standing=_VELA2_STANDING),
-    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", 31.799, standing=_VELA2_STANDING),
-    "vela3-fast": Model("vllm-sr/vela3-fast", 6.590, package=True, standing=_VELA3_STANDING),
-    "vela3.1-fast": Model("vllm-sr/vela3.1-fast", 7.652, package=True, standing=_VELA3_STANDING),
+    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", 1.236, _FP32, standing=_VELA2_STANDING),
+    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", 3.023, _VELA2_FP32, standing=_VELA2_STANDING),
+    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", 16.856, _VELA2_FP32, standing=_VELA2_STANDING),
+    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", 31.799, _VELA2_FP32, standing=_VELA2_STANDING),
+    "vela3-fast": Model("vllm-sr/vela3-fast", 6.590, _FP32, package=True, standing=_VELA3_STANDING),
+    "vela3.1-fast": Model(
+        "vllm-sr/vela3.1-fast", 7.652, _FP32, package=True, standing=_VELA3_STANDING
+    ),
     "vela3.1-pico-150m": Model(
-        "vllm-sr/vela3.1-pico-150m", 0.613, package=True, standing=_VELA3_STANDING
+        "vllm-sr/vela3.1-pico-150m", 0.613, _FP32, package=True, standing=_VELA3_STANDING
     ),
     "vela3.1-pico-380m": Model(
-        "vllm-sr/vela3.1-pico-380m", 1.524, package=True, standing=_VELA3_STANDING
+        "vllm-sr/vela3.1-pico-380m", 1.524, _FP32, package=True, standing=_VELA3_STANDING
     ),
-    # The cards do not list the attack families they were trained on, so no attack group is listed
-    # for them: none is called in-domain or zero-shot.
-    "audit-small": Model("KRLabsOrg/audit-small", 1.524, package=True, standing=_AUDIT_STANDING),
-    "audit-large": Model("KRLabsOrg/audit-large", 12.189, package=True, standing=_AUDIT_STANDING),
-    "audit-9b": Model("KRLabsOrg/audit-9b", 22.939, package=True, standing=_AUDIT_STANDING),
-    "vela3-lite": Model("vllm-sr/vela3-lite", 1.929, standing=_VELA3_STANDING),
-    "vela3-mini": Model("vllm-sr/vela3-mini", 10.223, standing=_VELA3_STANDING),
-    "vela3-flash": Model("vllm-sr/vela3-flash", 20.821, standing=_VELA3_STANDING),
-    "vela3-turbo": Model("vllm-sr/vela3-turbo", 58.335, standing=_VELA3_STANDING),
+    "audit-small": Model(
+        "KRLabsOrg/audit-small", 1.524, _FP32, package=True, standing=_AUDIT_STANDING
+    ),
+    "audit-large": Model(
+        "KRLabsOrg/audit-large",
+        12.189,
+        _on_d3(3.108, "d3-mini", 9.081),
+        package=True,
+        standing=_AUDIT_STANDING,
+    ),
+    "audit-9b": Model(
+        "KRLabsOrg/audit-9b",
+        22.939,
+        _on_d3(6.149, "d3-flash", 16.790),
+        package=True,
+        standing=_AUDIT_STANDING,
+    ),
+    "vela3-lite": Model(
+        "vllm-sr/vela3-lite", 1.929, _on_d3(0.222, "d3-lite", 1.707), standing=_VELA3_STANDING
+    ),
+    "vela3-mini": Model(
+        "vllm-sr/vela3-mini", 10.223, _on_d3(1.142, "d3-mini", 9.081), standing=_VELA3_STANDING
+    ),
+    "vela3-flash": Model(
+        "vllm-sr/vela3-flash", 20.821, _on_d3(4.031, "d3-flash", 16.790), standing=_VELA3_STANDING
+    ),
+    "vela3-turbo": Model(
+        "vllm-sr/vela3-turbo", 58.335, _on_d3(6.159, "d3-turbo", 52.176), standing=_VELA3_STANDING
+    ),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another
@@ -379,12 +421,24 @@ def skip_reason(model: Model, device: str, package: Path | None = None) -> str |
     available = device_memory_gb(device)
     if available is None:
         return f"device {device} is not available"
-    if model.weights_gb + TEXT_ROOM_GB > available:
-        return (
-            f"its weights take {model.weights_gb:.1f} GB, about {model.weights_gb + TEXT_ROOM_GB:.0f}"
-            f" GB with room to read a text, and {device} has {available:.1f} GB"
-        )
-    return None
+    return memory_reason(model, device, available)
+
+
+def memory_reason(model: Model, device: str, available: float) -> str | None:
+    """Return why a device of ``available`` gigabytes cannot hold the model, ``None`` if it can.
+
+    The reason says what the weights are made of, how much the model needs with the room to read a
+    text, how much the device has, and what device would run it.
+    """
+    needed = model.weights_gb + TEXT_ROOM_GB
+    if needed <= available:
+        return None
+    return (
+        f"{device} has {available:.1f} GB of memory and the model needs about {needed:.1f} GB:"
+        f" its weights take {model.weights_gb:.3f} GB ({model.weights_detail}), measured from its"
+        f" files, plus about {TEXT_ROOM_GB:g} GB to read an 8K-token text. It is short by"
+        f" {needed - available:.1f} GB; run it on a device with at least {needed:.0f} GB free"
+    )
 
 
 def _config(signal: str, part: str, granularity: str = "score") -> VelaConfig:
@@ -570,6 +624,11 @@ def _line(name: str, group: str, signal: str, part: str, body: str, seconds: flo
     return f"{name:<12} {group:<16} {signal}/{part:<8} {body} [{seconds:.0f}s]"
 
 
+def not_run_path(pilot: Path, name: str) -> Path:
+    """Return the file in the pilot folder that holds why a model was not run there."""
+    return pilot / f"not-run-{name}.txt"
+
+
 def _load(
     name: str, model: Model, config: VelaConfig, device: str, package: Path | None
 ) -> tuple[VelaDetector | AuditDetector, Any]:
@@ -670,6 +729,7 @@ def run_model(
     with (out / f"pred-{name}.jsonl").open("w", encoding="utf-8") as handle:
         for prediction in predictions:
             handle.write(json.dumps(prediction) + "\n")
+    not_run_path(out, name).unlink(missing_ok=True)  # a reason from an earlier run no longer holds
     for line in not_in_pilot_lines(name):
         print(line)
 
@@ -759,6 +819,8 @@ def main(argv: list[str] | None = None) -> int:
         if reason:
             print(f"{name:<12} SKIPPED: {reason}")
             print("\n".join(not_run_lines(name, rows, reason)))
+            # The report reads the reason from here, so the model is reported as not run with it.
+            not_run_path(args.pilot, name).write_text(reason + "\n", encoding="utf-8")
             continue
         run_model(name, MODELS[name], rows, args.device, args.pilot, package)
     return 0

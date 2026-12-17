@@ -94,8 +94,36 @@ def test_a_model_the_device_cannot_hold_is_skipped_with_the_reason(monkeypatch):
     assert run.skip_reason(run.MODELS["vela2-4b"], "cpu") is None
     reason = run.skip_reason(run.MODELS["vela2-9b"], "cpu")
     assert reason is not None
-    assert "31.8 GB" in reason
+    assert "31.799 GB" in reason  # the measured weights
     assert "25.8 GB" in reason
+
+
+def test_the_reason_a_model_is_not_run_says_what_it_needs_and_what_would_run_it():
+    reason = run.memory_reason(run.MODELS["vela3-turbo"], "cuda:3", 47.7)
+
+    assert reason is not None
+    assert "cuda:3 has 47.7 GB" in reason
+    assert "needs about 63.3 GB" in reason  # 58.335 GB of weights and 5 GB to read a text
+    assert "58.335 GB" in reason
+    assert "52.176 GB of its d3-turbo base" in reason
+    assert "BF16 only" in reason
+    assert "short by 15.6 GB" in reason
+    assert "at least 63 GB" in reason
+
+
+def test_a_device_that_holds_the_model_gives_no_reason():
+    assert run.memory_reason(run.MODELS["vela3-turbo"], "cuda:0", 80.0) is None
+
+
+def test_a_skipped_model_leaves_its_reason_for_the_report(monkeypatch, tmp_path):
+    row = '{"id": "a", "group": "pii", "signal": "pii", "part": "request", "gold": []}'
+    (tmp_path / "pilot.jsonl").write_text(row + "\n", encoding="utf-8")
+    monkeypatch.setattr(run, "device_memory_gb", lambda device: 47.7)
+
+    run.main(["--models", "vela3-turbo", "--pilot", str(tmp_path), "--device", "cuda:3"])
+
+    saved = run.not_run_path(tmp_path, "vela3-turbo").read_text(encoding="utf-8")
+    assert saved.startswith("cuda:3 has 47.7 GB")
 
 
 def test_a_model_that_was_not_run_is_still_reported_cell_by_cell_with_the_reason():
@@ -418,18 +446,22 @@ def test_audit_small_cells_are_in_domain_where_trained_and_zero_shot_elsewhere()
     assert run.cell_marker(model, "pii", "answer", "pii") == "ZERO-SHOT, UNTRAINED PART"
 
 
+@pytest.mark.parametrize("name", AUDIT)
 @pytest.mark.parametrize(
-    ("group", "marker"),
+    ("group", "signal", "part", "marker"),
     [
-        ("attack_heldout", "TRAINED PART, FAMILIES NOT VERIFIED"),
-        ("attack_indist", "TRAINED PART, FAMILIES NOT VERIFIED"),
-        ("toxic_response", "IN-DOMAIN"),
+        ("pii", "pii", "request", "IN-DOMAIN"),
+        ("attack_indist", "attack", "request", "IN-DOMAIN"),
+        ("attack_heldout", "attack", "request", "ZERO-SHOT, FAMILIES HELD OUT"),
+        ("toxic_response", "toxic", "answer", "IN-DOMAIN"),
     ],
 )
-def test_audit_small_is_not_in_domain_on_attack_groups_whose_families_are_unchecked(group, marker):
-    model = run.MODELS["audit-small"]
-    signal, part = ("toxic", "answer") if group == "toxic_response" else ("attack", "request")
-    assert run.cell_marker(model, signal, part, group) == marker
+def test_an_audit_model_is_in_domain_on_the_in_house_groups_it_was_trained_on(
+    name, group, signal, part, marker
+):
+    # The in-house data's own record lists the audit models in-domain on its personal-data, safety
+    # and attack test sets; the held-out attack families are kept apart from the trained ones.
+    assert run.cell_marker(run.MODELS[name], signal, part, group) == marker
 
 
 def test_an_untrained_part_stays_zero_shot_whatever_the_group():
@@ -473,7 +505,7 @@ def test_the_attack_score_over_sources_is_zero_shot_and_its_spans_are_the_traine
     spans = run.cell_marker(model, "attack", "source", "attack_indirect", "span")
 
     assert score == "ZERO-SHOT, UNTRAINED PART"
-    assert spans == "TRAINED PART, FAMILIES NOT VERIFIED"
+    assert spans == "IN-DOMAIN"
 
 
 # -- what a group says about the families ---------------------------------------------------------
@@ -517,11 +549,12 @@ def test_a_cell_asked_without_a_group_is_never_in_domain():
     assert run.cell_marker(run.MODELS["vela2-4b"], "pii", "request") == NOT_VERIFIED
 
 
-def test_the_held_out_attack_families_stay_unverified_for_audit_small():
-    # The card does not list the families audit-small was trained on, so nothing is claimed.
+def test_the_held_out_attack_families_are_zero_shot_for_audit_small():
     model = run.MODELS["audit-small"]
 
-    assert run.cell_marker(model, "attack", "request", "attack_heldout") == NOT_VERIFIED
+    assert run.cell_marker(model, "attack", "request", "attack_heldout") == (
+        "ZERO-SHOT, FAMILIES HELD OUT"
+    )
 
 
 def test_an_attack_spans_cell_lists_no_card_result_since_the_cards_publish_only_attack_scores():
@@ -542,7 +575,7 @@ def test_a_pilot_model_takes_its_dialect_from_the_library_registry():
 
 def test_a_pilot_model_with_an_unregistered_id_is_refused():
     with pytest.raises(ValueError, match="not a registered"):
-        run.Model("org/unknown", 1)
+        run.Model("org/unknown", 1, "FP32")
 
 
 def test_a_hub_model_is_loaded_by_its_registered_id(monkeypatch):

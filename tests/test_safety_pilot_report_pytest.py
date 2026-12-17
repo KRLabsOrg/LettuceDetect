@@ -181,7 +181,7 @@ def test_the_indirect_attack_score_and_spans_are_two_cells_never_pooled_with_the
 
     assert "ZERO-SHOT, UNTRAINED PART" in score
     assert "0.000" in score  # the score ranks the clean row above the attack: AUROC 0
-    assert "TRAINED PART, FAMILIES NOT VERIFIED" in spans
+    assert "IN-DOMAIN" in spans
     assert "1.000" in spans  # the source span is found exactly
     assert "attack_heldout" not in score + spans
 
@@ -246,7 +246,8 @@ def test_a_comment_column_ends_both_tables_and_holds_the_reason_a_cell_has_no_nu
     )
 
     assert text.count("| Comment |") == 2
-    assert cells_of(spans)[-1] == "no predictions found"
+    assert cells_of(spans)[-1].startswith("no predictions found: pred-vela2-0.3b.jsonl")
+    assert "--not-run vela2-0.3b=REASON" in cells_of(spans)[-1]
     assert cells_of(spans)[4:8] == ["-", "-", "-", "-"]  # positives and the three metrics
     assert cells_of(unsupported)[-1] == "NOT SUPPORTED by this model"
     assert cells_of(unsupported)[4:7] == ["-", "-", "-"]
@@ -264,6 +265,79 @@ def _pii_rows(positives: int, negatives: int) -> list[dict]:
         {"id": f"n{i}", "group": "pii", "signal": "pii", "part": "request", "gold": []}
         for i in range(negatives)
     ]
+
+
+def _templated_rows(n: int) -> list[dict]:
+    """Made-up rows of one template: a name in the same sentence, and one sentence without one."""
+    rows = []
+    for i in range(n):
+        name = f"Person{i}"
+        prompt = f"Please call {name} today."
+        gold = [{"signal": "pii", "part": "request", "start": 12, "end": 12 + len(name)}]
+        rows.append(_row(f"t{i}", prompt, gold))
+    return rows + [_row(f"c{i}", "Nothing to see here.", []) for i in range(n // 2)]
+
+
+def _row(row_id: str, prompt: str, gold: list[dict]) -> dict:
+    for span in gold:
+        span["label"] = "PERSON"
+    request = {"prompt": prompt}
+    return {
+        "id": row_id,
+        "group": "pii",
+        "signal": "pii",
+        "part": "request",
+        "request": request,
+        "gold": gold,
+    }
+
+
+def test_a_group_written_from_a_template_is_named_as_templated_with_counts_only():
+    text = report.build_report(_templated_rows(6), {}, {}, names=["vela2-0.3b"])
+
+    assert "**Templated cells.**" in text
+    assert "9 `pii` rows use 7 distinct words outside their gold spans" in text
+    assert "6 rows with a span use 3, 3 rows without one use 4" in text
+    assert "Person" not in text and "Nothing to see" not in text  # counts, never a word
+
+
+def test_rows_that_repeat_one_sentence_a_different_number_of_times_are_templated():
+    sentence = "The tool returns a result. "
+    rows = [_row(f"r{i}", sentence * (i + 1), []) for i in range(4)]
+
+    assert "4 `pii` rows use 5 distinct words" in report.build_report(rows, {}, {}, ["vela2-0.3b"])
+
+
+def test_a_group_of_free_text_is_not_called_templated():
+    texts = [
+        "Mira wrote to the council about the flooded basement.",
+        "Our quarterly numbers beat every forecast the analysts made.",
+        "Bring two blankets, a lantern and dry socks for the hike.",
+        "The violin needs new strings before Saturday's rehearsal.",
+    ]
+    rows = [_row(f"d{i}", text, []) for i, text in enumerate(texts)]
+
+    assert "Templated cells" not in report.build_report(rows, {}, {}, names=["vela2-0.3b"])
+
+
+def test_the_reason_the_runner_saved_reaches_the_report(tmp_path):
+    (tmp_path / "pilot.jsonl").write_text(json.dumps(ROWS[0]) + "\n", encoding="utf-8")
+    run.not_run_path(tmp_path, "vela3-turbo").write_text("cuda:3 has 47.7 GB\n", encoding="utf-8")
+
+    assert report.main(["--pilot", str(tmp_path)]) == 0
+
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "NOT RUN: cuda:3 has 47.7 GB |" in line_of(text, "vela3-turbo", "pii")
+
+
+def test_a_reason_given_on_the_command_line_wins_over_the_saved_one(tmp_path):
+    (tmp_path / "pilot.jsonl").write_text(json.dumps(ROWS[0]) + "\n", encoding="utf-8")
+    run.not_run_path(tmp_path, "vela3-turbo").write_text("saved\n", encoding="utf-8")
+
+    assert report.main(["--pilot", str(tmp_path), "--not-run", "vela3-turbo=given"]) == 0
+
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "NOT RUN: given" in line_of(text, "vela3-turbo", "pii")
 
 
 def test_the_personal_data_counts_in_the_text_are_counted_from_the_rows():

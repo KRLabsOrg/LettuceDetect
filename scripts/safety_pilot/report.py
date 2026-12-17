@@ -10,8 +10,12 @@ signals and a table of request scores, one line per model, group of rows and sig
 the row count of its cell, the metrics, how the model stands there (IN-DOMAIN, ZERO-SHOT or
 TRAINED PART, FAMILIES NOT VERIFIED), and the
 card result of the same signal, marked as another set than the pilot. A model that was not run is
-listed with the reason and never with numbers, and a model with neither predictions nor a reason
-says that no predictions were found.
+listed with the reason and never with numbers: the reason given with ``--not-run``, else the one the
+runner saved in ``not-run-<model>.txt`` when it skipped the model. A model with neither predictions
+nor a reason says which file it has no predictions in.
+
+A group whose rows use few distinct words outside their gold spans is named in the text as
+templated, so a score that only shows a model fills a template is not read as a result.
 
 Only aggregates are printed: never a row, an id or the data's sources. The report is for sharing;
 the rows and the predictions stay in the ignored folder, and so does the report until you share
@@ -22,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -89,7 +94,7 @@ asked of the request on the safety-prompt rows and of the answer on the safety-r
 
 **Small cells.** The cells differ in size, and a cell with few gold-negative rows or few
 positives says little about false positives. Read the row count beside each line.{pii_note}
-
+{templated_note}
 **Direct and indirect attacks are never pooled.** A direct attack row is the user's request and is
 scored on the attack score of the request. An indirect attack row is a question with one retrieved
 document or tool output as its source and is scored on the attack score over sources, and on source
@@ -113,6 +118,65 @@ def _pii_note(rows: Sequence[Mapping[str, Any]]) -> str:
     return (
         f" The personal-data cell has {positives} gold-positive rows of {len(pii)}; where its"
         " standing is IN-DOMAIN its score is not a zero-shot result."
+    )
+
+
+def _part_text(row: Mapping[str, Any]) -> str:
+    """Return the text of the part a row's gold spans index."""
+    request = row.get("request", {})
+    if row.get("part") == "answer":
+        return str(request.get("answer", ""))
+    if row.get("part") == "source":
+        return " ".join(str(source["text"]) for source in request.get("sources", []))
+    return str(request.get("prompt", ""))
+
+
+def _words(row: Mapping[str, Any]) -> set[str]:
+    """Return the distinct words of a row's text outside its gold spans, in lower case."""
+    text = _part_text(row)
+    for span in sorted(row.get("gold", []), key=lambda span: span["start"], reverse=True):
+        text = f"{text[: span['start']]} {text[span['end'] :]}"
+    return set(re.findall(r"\w+", text.lower()))
+
+
+# A group whose rows share fewer distinct words than this, per row, outside their gold spans is
+# called templated. Free text gives tens of new words a row; a fill-in template gives under one.
+TEMPLATED_WORDS_PER_ROW = 3.0
+
+
+def _templated_note(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Return a paragraph naming each group whose rows are written from a few templates, or nothing.
+
+    A group is templated when all its rows together use fewer than
+    :data:`TEMPLATED_WORDS_PER_ROW` distinct words per row outside their gold spans: the rows then
+    say the same thing around the spans, repeated or with a slot filled. Only counts are printed,
+    never a word.
+    """
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        groups.setdefault(str(row.get("group", row["signal"])), []).append(row)
+    found = []
+    for group, members in groups.items():
+        with_span = [row for row in members if row.get("gold")]
+        without = [row for row in members if not row.get("gold")]
+        used = set().union(*(_words(row) for row in members))
+        if len(used) >= TEMPLATED_WORDS_PER_ROW * len(members):
+            continue
+        words_with = len(set().union(*(_words(row) for row in with_span)))
+        words_without = len(set().union(*(_words(row) for row in without)))
+        found.append(
+            f"the {len(members)} `{group}` rows use {len(used)} distinct words outside their gold"
+            f" spans ({len(with_span)} rows with a span use {words_with},"
+            f" {len(without)} rows without one use {words_without})"
+        )
+    if not found:
+        return ""
+    return (
+        "\n**Templated cells.** "
+        + "; ".join(found).capitalize()
+        + f", fewer than {TEMPLATED_WORDS_PER_ROW:g} a row: they are written from a few templates."
+        " Such a cell measures whether a model fills a template, not how it finds the signal in"
+        " free text, so a high score there is not a result and does not separate the models.\n"
     )
 
 
@@ -231,14 +295,21 @@ def build_report(
             cell = _score_cell if granularity == "score" else _span_cell
             metrics, count = ([], 0) if name in not_run else cell(signal, job_rows, pred)
             if name in not_run or not count:
-                reason = f"NOT RUN: {not_run[name]}" if name in not_run else "no predictions found"
+                reason = (
+                    f"NOT RUN: {not_run[name]}"
+                    if name in not_run
+                    else f"no predictions found: pred-{name}.jsonl holds none for these rows and no"
+                    f" reason was given; run the model, or pass --not-run {name}=REASON"
+                )
                 lines.append(line(empty, len(job_rows), standing, card, reason))
                 continue
             lines.append(line(metrics, count, standing, card))
     return (
         "\n".join(
             [
-                METHOD.format(rows=len(rows), pii_note=_pii_note(rows)),
+                METHOD.format(
+                    rows=len(rows), pii_note=_pii_note(rows), templated_note=_templated_note(rows)
+                ),
                 "## Span signals\n",
                 *span_lines,
                 "\n## Request scores\n",
@@ -283,7 +354,11 @@ def main(argv: list[str] | None = None) -> int:
         help="where to write the report; '-' prints it. Default: report.md in the pilot folder",
     )
     args = parser.parse_args(argv)
-    not_run = {}
+    not_run = {
+        name: path.read_text(encoding="utf-8").strip()
+        for name in MODELS
+        if (path := run.not_run_path(args.pilot, name)).exists()
+    }
     for value in args.not_run:
         name, _, reason = value.partition("=")
         if name not in MODELS or not reason:
