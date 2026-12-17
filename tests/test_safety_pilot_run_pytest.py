@@ -94,7 +94,7 @@ def test_a_model_the_device_cannot_hold_is_skipped_with_the_reason(monkeypatch):
     assert run.skip_reason(run.MODELS["vela2-4b"], "cpu") is None
     reason = run.skip_reason(run.MODELS["vela2-9b"], "cpu")
     assert reason is not None
-    assert "36 GB" in reason
+    assert "31.8 GB" in reason
     assert "25.8 GB" in reason
 
 

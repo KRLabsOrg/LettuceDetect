@@ -153,7 +153,7 @@ def build_data(
                 "hub_id": run.MODELS[name].hub_id,
                 "dialect": run.MODELS[name].dialect,
                 "package": run.MODELS[name].package,
-                "needs_gb": run.MODELS[name].needs_gb,
+                "weights_gb": run.MODELS[name].weights_gb,
             }
             for name in names
         ],

@@ -91,7 +91,9 @@ class Model:
     """A model the runner knows: where to load it and what it needs to run.
 
     :param hub_id: the model's id in the library's registry; its dialect is the registry's.
-    :param needs_gb: rough memory to hold the weights and read an 8K-token text, in gigabytes.
+    :param weights_gb: the memory the weights take once loaded, in gigabytes (1e9 bytes): the
+        parameter count times the bytes of the dtype the model loads in, base model included.
+        The runner adds :data:`TEXT_ROOM_GB` to it for reading a text.
     :param package: whether it is a local package, loaded from a folder, and not a hub model.
     :param standing: how the model stands on the source families of each row group, by group:
         ``IN_DOMAIN`` (checked against what the model was trained on, and trained on them) or
@@ -100,7 +102,7 @@ class Model:
     """
 
     hub_id: str
-    needs_gb: float
+    weights_gb: float
     package: bool = False
     standing: Mapping[str, str] = field(default_factory=dict)
 
@@ -140,34 +142,43 @@ _VELA3_STANDING: dict[str, str] = {"pii": IN_DOMAIN, "attack_heldout": ZERO_SHOT
 _AUDIT_STANDING: dict[str, str] = {"toxic_prompt": IN_DOMAIN, "toxic_response": IN_DOMAIN}
 
 
-# The memory is the card's FP32 parameter memory (about 3, 17 and 32 GB for the Vela 2.0 decoders;
-# 6.6 GB for the whole Vela 3 fast package, 1.91B parameters for 3.1 fast, 153M and 381M for the two pico sizes) plus room
-# to read an 8K-token text. The Vela 3 models on d3 hold their base model (1.7, 9.1, 16.8 and
-# 52.2 GB download) and adapters (0.2, 1.1, 4.0 and 6.2 GB), plus about 5 GB of room.
+# Room to read one 8K-token text on top of the weights, in gigabytes. It is an estimate, unlike the
+# weights: the cache of an 8K-token text is under 1 GB on every model here, and the rest is
+# activations and the allocator's slack.
+TEXT_ROOM_GB = 5.0
+
+# The weights are measured, not estimated: the parameters in each repository's safetensors headers,
+# times the bytes of the dtype the model loads in, at the commit this run loaded (or, for a local
+# package, the hub's main commit on 2026-12-17; the sizes match the local cache byte for byte where
+# it holds the model). The Vela 2.0 decoders store BF16 and FP32 tensors and load in FP32, their
+# config's dtype. The Vela 3 fast, Vela 3.1 and audit-small packages store and load FP32. A model on
+# d3 (Vela 3 lite, mini, flash and turbo, audit-large, audit-9b) holds its d3 base, which loads in
+# BF16 only and refuses a cast, plus its adapters as stored, so its weights are its stored bytes:
+#   vela3-lite   0.222 + d3-lite 1.707     vela3-flash  4.031 + d3-flash 16.790
+#   vela3-mini   1.142 + d3-mini 9.081     vela3-turbo  6.159 + d3-turbo 52.176
+#   audit-large  3.108 + d3-mini 9.081     audit-9b     6.149 + d3-flash 16.790
 MODELS: dict[str, Model] = {
-    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", 2, standing=_VELA2_STANDING),
-    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", 4, standing=_VELA2_STANDING),
-    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", 20, standing=_VELA2_STANDING),
-    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", 36, standing=_VELA2_STANDING),
-    "vela3-fast": Model("vllm-sr/vela3-fast", 10, package=True, standing=_VELA3_STANDING),
-    "vela3.1-fast": Model("vllm-sr/vela3.1-fast", 10, package=True, standing=_VELA3_STANDING),
+    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", 1.236, standing=_VELA2_STANDING),
+    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", 3.023, standing=_VELA2_STANDING),
+    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", 16.856, standing=_VELA2_STANDING),
+    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", 31.799, standing=_VELA2_STANDING),
+    "vela3-fast": Model("vllm-sr/vela3-fast", 6.590, package=True, standing=_VELA3_STANDING),
+    "vela3.1-fast": Model("vllm-sr/vela3.1-fast", 7.652, package=True, standing=_VELA3_STANDING),
     "vela3.1-pico-150m": Model(
-        "vllm-sr/vela3.1-pico-150m", 2, package=True, standing=_VELA3_STANDING
+        "vllm-sr/vela3.1-pico-150m", 0.613, package=True, standing=_VELA3_STANDING
     ),
     "vela3.1-pico-380m": Model(
-        "vllm-sr/vela3.1-pico-380m", 3, package=True, standing=_VELA3_STANDING
+        "vllm-sr/vela3.1-pico-380m", 1.524, package=True, standing=_VELA3_STANDING
     ),
     # The cards do not list the attack families they were trained on, so no attack group is listed
-    # for them: none is called in-domain or zero-shot. audit-large and audit-9b hold their d3 base
-    # model (9.1 and 16.8 GB download) and adapters (2.9 and 5.7 GB with the vela3 span code),
-    # plus about 5 GB of room.
-    "audit-small": Model("KRLabsOrg/audit-small", 3, package=True, standing=_AUDIT_STANDING),
-    "audit-large": Model("KRLabsOrg/audit-large", 17, package=True, standing=_AUDIT_STANDING),
-    "audit-9b": Model("KRLabsOrg/audit-9b", 28, package=True, standing=_AUDIT_STANDING),
-    "vela3-lite": Model("vllm-sr/vela3-lite", 7, standing=_VELA3_STANDING),
-    "vela3-mini": Model("vllm-sr/vela3-mini", 15, standing=_VELA3_STANDING),
-    "vela3-flash": Model("vllm-sr/vela3-flash", 26, standing=_VELA3_STANDING),
-    "vela3-turbo": Model("vllm-sr/vela3-turbo", 64, standing=_VELA3_STANDING),
+    # for them: none is called in-domain or zero-shot.
+    "audit-small": Model("KRLabsOrg/audit-small", 1.524, package=True, standing=_AUDIT_STANDING),
+    "audit-large": Model("KRLabsOrg/audit-large", 12.189, package=True, standing=_AUDIT_STANDING),
+    "audit-9b": Model("KRLabsOrg/audit-9b", 22.939, package=True, standing=_AUDIT_STANDING),
+    "vela3-lite": Model("vllm-sr/vela3-lite", 1.929, standing=_VELA3_STANDING),
+    "vela3-mini": Model("vllm-sr/vela3-mini", 10.223, standing=_VELA3_STANDING),
+    "vela3-flash": Model("vllm-sr/vela3-flash", 20.821, standing=_VELA3_STANDING),
+    "vela3-turbo": Model("vllm-sr/vela3-turbo", 58.335, standing=_VELA3_STANDING),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another
@@ -368,8 +379,11 @@ def skip_reason(model: Model, device: str, package: Path | None = None) -> str |
     available = device_memory_gb(device)
     if available is None:
         return f"device {device} is not available"
-    if model.needs_gb > available:
-        return f"it needs about {model.needs_gb:g} GB and {device} has {available:.1f} GB"
+    if model.weights_gb + TEXT_ROOM_GB > available:
+        return (
+            f"its weights take {model.weights_gb:.1f} GB, about {model.weights_gb + TEXT_ROOM_GB:.0f}"
+            f" GB with room to read a text, and {device} has {available:.1f} GB"
+        )
     return None
 
 
