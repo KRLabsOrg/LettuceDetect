@@ -264,13 +264,13 @@ class VelaConfig(BaseModel):
     :param pii_threshold: probability above which a personal-data span is returned. ``None`` uses
         the model's calibrated threshold.
     :param toxic_threshold: the same for toxic spans.
-    :param attack_threshold: the same for the attack score, on a model that has one, or for attack
-        spans. Vela 2.0 has no score threshold, so setting it there raises ``ConfigurationError``;
-        where attack is asked as spans too, it applies to the spans only.
+    :param attack_threshold: the threshold of attack spans, sent whenever attack is asked as spans.
+        No model has a threshold for the attack score, so setting it while attack is asked only as
+        a score raises ``ConfigurationError``.
     :param attack_output: how attack is asked: ``"score"`` (the default), ``"spans"`` or
-        ``"both"``. Spans are the injected instructions themselves; over sources, one span list
-        per chunk. A model that has no attack spans rejects ``"spans"`` and ``"both"`` when the
-        detector is built.
+        ``"both"``. Spans are the injected instructions themselves; over sources, each span says
+        which chunk it is in. Only audit-small is trained for them; Vela 2.0 and the Vela 3 models
+        give them zero-shot, as untrained cells that need ``allow_untrained=True``.
     :param unsafe_threshold: the same for the unsafe score; Vela 2.0 has none either.
     :param pii_labels: the personal-data types to ask, a subset of what the model was trained on.
         ``None`` asks all of them.

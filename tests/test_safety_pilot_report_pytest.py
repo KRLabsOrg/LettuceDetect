@@ -88,7 +88,7 @@ def test_a_span_cell_gives_span_f1_typed_f1_and_example_f1_with_its_row_count():
 
 
 def test_a_request_score_cell_gives_auroc_and_f1_with_positives_counted_from_gold_spans():
-    line = line_of(build(), "vela2-0.3b", "attack_heldout")
+    line = line_of(build(), "vela2-0.3b", "attack_heldout", "| attack/request")
     assert "| 2 |" in line
     assert "1.000" in line  # AUROC: the gold-span row scores above the one with none
     # The held-out attack families are unseen by the model, so the number is a zero-shot one.
@@ -114,7 +114,7 @@ def test_a_cell_the_model_cannot_give_is_not_supported():
 
 
 def test_a_model_not_run_is_listed_with_the_reason_and_never_with_numbers():
-    line = line_of(build(), "vela2-4b", "attack_heldout")
+    line = line_of(build(), "vela2-4b", "attack_heldout", "| attack/request")
     assert "NOT RUN" in line
     assert "needs a GPU host" in line
     assert "0.985" in line  # the card number stays beside the cell
@@ -186,10 +186,10 @@ def test_the_indirect_attack_score_and_spans_are_two_cells_never_pooled_with_the
     assert "attack_heldout" not in score + spans
 
 
-def test_a_model_without_attack_spans_has_no_attack_span_cell():
+def test_a_vela_model_has_a_zero_shot_attack_span_cell():
     text = report.build_report(INDIRECT_ROWS, {}, {}, names=["vela2-0.3b"])
 
-    assert "attack-spans" not in text
+    assert "ZERO-SHOT, UNTRAINED PART" in line_of(text, "vela2-0.3b", "attack-spans/source")
 
 
 def test_a_span_cell_gives_its_gold_positive_rows_so_that_a_cell_without_negatives_is_visible():
@@ -208,7 +208,9 @@ def test_a_cell_the_run_model_has_no_prediction_for_is_not_reported_as_zero_rows
     only_pii = {"vela2-0.3b": [p for p in PREDICTIONS["vela2-0.3b"] if p["id"] == "r-pii"]}
     text = report.build_report(ROWS, only_pii, {}, names=["vela2-0.3b"])
 
-    assert "no predictions found" in line_of(text, "vela2-0.3b", "attack_heldout")
+    assert "no predictions found" in line_of(
+        text, "vela2-0.3b", "attack_heldout", "| attack/request"
+    )
     assert "| 0 |" not in text
 
 

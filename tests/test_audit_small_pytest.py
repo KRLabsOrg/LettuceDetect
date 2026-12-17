@@ -359,12 +359,12 @@ def test_attack_output_without_the_attack_signal_is_rejected():
 
 @pytest.mark.parametrize("dialect", ["vela2", "vela3", "vela3_d3"])
 @pytest.mark.parametrize("output", ["spans", "both"])
-def test_attack_spans_from_a_model_that_has_none_raise_at_construction(dialect, output):
+def test_attack_spans_from_a_model_not_trained_for_them_need_the_opt_in(dialect, output):
     config = VelaConfig(signals=("attack",), attack_output=output)
 
     with pytest.raises(ConfigurationError) as info:
         VelaDetector(FakeAudit(), config=config, dialect=dialect)
-    assert info.value.code == "unsupported_signal"
+    assert info.value.code == "untrained_part"
 
 
 def test_an_attack_score_over_the_joined_sources_is_untrained_and_needs_the_opt_in():

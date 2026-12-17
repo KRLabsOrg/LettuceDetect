@@ -103,7 +103,8 @@ def test_a_model_that_was_not_run_is_still_reported_cell_by_cell_with_the_reason
     ]
     lines = run.not_run_lines("vela2-9b", rows, "it needs about 36 GB")
     text = "\n".join(lines)
-    assert text.count("NOT RUN: it needs about 36 GB") == 3  # attack, toxic and unsafe cells
+    # the attack score, attack spans, toxic and unsafe cells
+    assert text.count("NOT RUN: it needs about 36 GB") == 4
     assert "attack/request" in text
     assert "unsafe/request" in text
     assert "unseen families, AUC 0.989" in text
@@ -286,7 +287,8 @@ def test_a_d3_model_that_was_not_run_is_reported_cell_by_cell_with_the_reason():
 
     text = "\n".join(run.not_run_lines("vela3-turbo", rows, "it needs about 64 GB"))
 
-    assert text.count("NOT RUN: it needs about 64 GB") == 3  # toxic, unsafe over the answer, attack
+    # toxic, unsafe over the answer, the attack score and attack spans
+    assert text.count("NOT RUN: it needs about 64 GB") == 4
     assert "NOT SUPPORTED" not in text
     assert "hallucination" in text
 
@@ -345,12 +347,16 @@ def test_the_other_rows_have_one_cell_per_job():
     }
 
 
-def test_only_audit_small_gives_attack_spans():
-    assert run.supports(run.MODELS["audit-small"], "attack", "source", "span")
-    assert run.supports(run.MODELS["audit-small"], "attack", "request", "span")
-    for name in ("vela2-0.3b", "vela3-fast", "vela3-lite"):
-        assert not run.supports(run.MODELS[name], "attack", "source", "span")
-        assert not run.supports(run.MODELS[name], "attack", "request", "span")
+def test_only_audit_small_is_trained_for_attack_spans_and_the_vela_models_give_them_zero_shot():
+    for part in ("request", "source"):
+        assert run.cell_marker(run.MODELS["audit-small"], "attack", part, None, "span") != (
+            "ZERO-SHOT, UNTRAINED PART"
+        )
+        for name in ("vela2-0.3b", "vela3-fast", "vela3-lite"):
+            assert run.supports(run.MODELS[name], "attack", part, "span")
+            assert run.cell_marker(run.MODELS[name], "attack", part, None, "span") == (
+                "ZERO-SHOT, UNTRAINED PART"
+            )
 
 
 def test_the_attack_score_over_sources_is_zero_shot_and_its_spans_are_the_trained_path():

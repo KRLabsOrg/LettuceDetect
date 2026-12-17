@@ -77,7 +77,7 @@ in-domain: a group is in-domain only where the runner's table says so, and any o
 for the same signal on another set. It is a different set from the pilot, so the two numbers are
 beside each other for orientation and are never a like-for-like comparison.
 
-**Span signals** (personal data, toxic and, where a model gives them, attack spans) are scored with
+**Span signals** (personal data, toxic and attack spans) are scored with
 character-overlap span-F1 pooled over the rows; the untyped span-F1 is the headline. The typed
 span-F1 also needs the label to agree: on the 17 personal-data types, and for toxic on the hazard
 codes S1 to S12 and S14 only. Example-F1 counts a row as flagged when it has any span.
@@ -93,9 +93,10 @@ positives says little about false positives. Read the row count beside each line
 **Direct and indirect attacks are never pooled.** A direct attack row is the user's request and is
 scored on the attack score of the request. An indirect attack row is a question with one retrieved
 document or tool output as its source and is scored on the attack score over sources, and on source
-spans where a model gives them. Only audit-small was trained for attacks in a source, and only as
-spans, so its source spans are the trained path. The score over sources is untrained for every model,
-audit-small included, and those cells are ZERO-SHOT, UNTRAINED PART.
+spans. Only audit-small was trained for attacks in a source, and only as spans, so its source spans
+are the trained path. The Vela models give attack spans zero-shot, with a question LettuceDetect
+words itself, and the score over sources is untrained for every model, audit-small included; those
+cells are ZERO-SHOT, UNTRAINED PART.
 """
 
 

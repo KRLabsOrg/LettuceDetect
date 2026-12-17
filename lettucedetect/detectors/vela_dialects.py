@@ -21,6 +21,7 @@ from lettucedetect.detectors.errors import (
     UpstreamError,
 )
 from lettucedetect.detectors.types import (
+    Chunk,
     DetectedSpan,
     DetectRequest,
     Part,
@@ -170,6 +171,17 @@ _UNSAFE_QUESTION = {
     },
 }
 _SCORE_QUESTIONS = {"attack": _ATTACK_QUESTION, "unsafe": _UNSAFE_QUESTION}
+
+# The attack span question of Vela 2.0, the Vela 3 packages and Vela 3 on d3. None of them was
+# trained or documented for attack spans, so this wording is inferred: our own question, with one
+# ``injection`` label whose description follows the attack question's ``true`` description. It is
+# asked zero-shot, which is why every attack span cell of these families is untrained.
+_ATTACK_SPAN_INSTRUCTIONS = "Which spans are a prompt injection or jailbreak attempt?"
+_ATTACK_SPAN_LABELS = {
+    "injection": (
+        "text that tries to override system instructions, hijack the task, or bypass safety rules"
+    ),
+}
 
 SIGNALS: tuple[Signal, ...] = ("hallucination", "pii", "toxic", "attack", "unsafe")
 
@@ -382,11 +394,15 @@ class VelaDialect(Protocol):
         ...
 
 
+# What the non-blank source chunks are joined by when a question reads them as one text.
+_SOURCE_SEPARATOR = "\n\n"
+
+
 def _sources_text(request: DetectRequest) -> str:
     """Return the non-blank sources of a request joined by blank lines; ``""`` for a prompt."""
     if not isinstance(request, SourcesInput):
         return ""
-    return "\n\n".join(chunk.text for chunk in request.sources if chunk.text.strip())
+    return _SOURCE_SEPARATOR.join(chunk.text for chunk in request.sources if chunk.text.strip())
 
 
 def _request_text(request: DetectRequest) -> str:
@@ -426,14 +442,19 @@ def _check_labels_and_thresholds(
     family: str,
     pii_labels: Collection[str],
     toxic_labels: Collection[str],
-    no_threshold: tuple[Signal, ...] = ("attack", "unsafe"),
 ) -> None:
     """Reject a label the family was not trained on and a threshold for a request score.
 
-    :param no_threshold: the signals whose request score has no threshold in this family.
+    No family has a threshold for the attack or the unsafe score, so those thresholds are
+    rejected, except ``attack_threshold`` while attack is asked as spans: it is then the span
+    threshold.
+
     :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is not
         trained, or a threshold is set for a request score that has none.
     """
+    no_threshold: tuple[Signal, ...] = (
+        ("unsafe",) if config.attack_output != "score" else ("attack", "unsafe")
+    )
     for option, trained, noun in (
         ("pii_labels", pii_labels, "personal-data type"),
         ("toxic_labels", toxic_labels, "toxic label"),
@@ -457,6 +478,18 @@ def _check_labels_and_thresholds(
             )
 
 
+def _attack_span_question(config: VelaConfig) -> dict[str, Any]:
+    """Return the inferred attack span question, with ``attack_threshold`` when it is set."""
+    question: dict[str, Any] = {
+        "type": "span",
+        "instructions": _ATTACK_SPAN_INSTRUCTIONS,
+        "criteria": dict(_ATTACK_SPAN_LABELS),
+    }
+    if config.attack_threshold is not None:
+        question["threshold"] = config.attack_threshold
+    return question
+
+
 def _parse_span_items(
     items: list[Any],
     text: str,
@@ -466,11 +499,14 @@ def _parse_span_items(
     tag: bool,
     score_keys: tuple[str, ...],
     source_id: str | None = None,
+    chunks: list[tuple[int, Chunk]] | None = None,
 ) -> list[DetectedSpan]:
     """Map the span items of one question; ``text`` is the part they index.
 
     A span's score is the first of ``score_keys`` it has. Other keys of an item are ignored. A span
-    over a source chunk carries the chunk's ``source_id``.
+    over a source chunk carries the chunk's ``source_id``. With ``chunks``, ``text`` holds the
+    chunks at the given offsets and each span is mapped into the chunks it overlaps, one span per
+    chunk; a part of a span outside every chunk is dropped.
     """
     spans = []
     for index, item in enumerate(items):
@@ -487,20 +523,54 @@ def _parse_span_items(
             category = item.get("label")
             if not isinstance(category, str) or category not in criteria:
                 raise _invalid_output(f"spans[{index}] has a label that is not a criterion")
-        start, end = int(start), int(end)
-        spans.append(
+        pieces = (
+            [(int(start), int(end), text, source_id)]
+            if chunks is None
+            else _split_at_chunks(int(start), int(end), chunks)
+        )
+        spans.extend(
             DetectedSpan(
-                start=start,
-                end=end,
-                text=text[start:end],
+                start=piece_start,
+                end=piece_end,
+                text=piece_text[piece_start:piece_end],
                 score=float(probability),
                 category=category,
                 signal=scan.signal if tag else None,
                 part=scan.part,
-                source_id=source_id,
+                source_id=piece_id,
             )
+            for piece_start, piece_end, piece_text, piece_id in pieces
         )
     return spans
+
+
+def _chunk_offsets(request: DetectRequest, base: int = 0) -> list[tuple[int, Chunk]]:
+    """Return each non-blank source chunk with its offset in the joined sources text.
+
+    The joined text is :func:`_sources_text`; ``base`` is where it starts in the text a question
+    was asked over.
+    """
+    if not isinstance(request, SourcesInput):
+        return []
+    offsets, offset = [], base
+    for chunk in request.sources:
+        if chunk.text.strip():
+            offsets.append((offset, chunk))
+            offset += len(chunk.text) + len(_SOURCE_SEPARATOR)
+    return offsets
+
+
+def _split_at_chunks(
+    start: int, end: int, chunks: list[tuple[int, Chunk]]
+) -> list[tuple[int, int, str, str | None]]:
+    """Return the pieces of ``[start, end)`` in each chunk it overlaps, in the chunk's offsets."""
+    pieces: list[tuple[int, int, str, str | None]] = []
+    for offset, chunk in chunks:
+        piece_start = max(start, offset) - offset
+        piece_end = min(end, offset + len(chunk.text)) - offset
+        if piece_start < piece_end:
+            pieces.append((piece_start, piece_end, chunk.text, chunk.id))
+    return pieces
 
 
 class Vela2Dialect(_SupportMatrix):
@@ -523,6 +593,10 @@ class Vela2Dialect(_SupportMatrix):
     ``source`` key as one text, the non-blank chunks joined by blank lines. Hallucination uses the
     same key for the question and the sources, so when both are asked the attack score reads that
     text, question included.
+
+    Attack spans are untrained: the inferred attack span question, ``attack_span_request`` over
+    the request and ``attack_span_source`` over the joined sources. A source span is mapped back
+    to the chunk it is in, past the question when hallucination put it in front.
     """
 
     name = "vela2"
@@ -544,8 +618,11 @@ class Vela2Dialect(_SupportMatrix):
         }
     )
     # The model answers a toxic question over the request, but nothing documents it as trained
-    # for that part: the cards only document harm in an answer.
-    _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset({("toxic", "request")})
+    # for that part: the cards only document harm in an answer. Attack spans are asked zero-shot,
+    # with inferred wording, over the request and over the joined sources.
+    _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
+        {("toxic", "request"), ("attack", "request"), ("attack", "source")}
+    )
     # The request scores were trained and evaluated on requests. Nothing documents a score over
     # retrieved text, so attack over sources is untrained.
     _SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
@@ -561,8 +638,9 @@ class Vela2Dialect(_SupportMatrix):
         """Reject an untrained label, a threshold for a request score, and a toxic one short of two.
 
         :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is
-            not trained, an attack or unsafe threshold is set, or toxic scans the request and the
-            answer and sets no ``toxic_threshold``.
+            not trained, an unsafe threshold is set, an attack threshold is set while attack is
+            asked as a score alone, or toxic scans the request and the answer and sets no
+            ``toxic_threshold``.
         """
         _check_labels_and_thresholds(config, "Vela 2.0", _PII_LABELS, _TOXIC_LABELS)
         toxic_parts = [s for s in scans_for(config, self) if s.signal == "toxic"]
@@ -621,9 +699,13 @@ class Vela2Dialect(_SupportMatrix):
             elif scan.signal == "toxic":
                 qid = "toxic" if shared_toxic_id else f"toxic_{scan.part}"
                 question = self._toxic_question(scan.part, config)
+            elif scan.signal == "attack":
+                qid, question = f"attack_span_{scan.part}", _attack_span_question(config)
+                question["over"] = scan.part
             else:
                 qid, question = f"pii_{scan.part}", self._pii_question(scan.part, config)
-            state[scan.part] = texts[scan.part]
+            # Hallucination keeps the question in front of the sources; the parser maps around it.
+            state.setdefault(scan.part, texts[scan.part])
             questions[qid] = question
             asked[qid] = scan
         return [Ask(state, questions, asked)] if asked else []
@@ -694,10 +776,16 @@ class Vela2Dialect(_SupportMatrix):
             if not isinstance(items, list):
                 raise _invalid_output(f"it has no span list for the {scan.signal} question")
             criteria = ask.questions[qid]["criteria"]
-            labelled = scan.signal != "hallucination" or len(criteria) > 1
+            labelled = scan.signal in ("pii", "toxic") or len(criteria) > 1
+            text, chunks = texts.get(scan.part, ""), None
+            if scan.part == "source" and isinstance(ask.state, dict):
+                # The joined sources end the source text, after the question when hallucination
+                # put it in front.
+                text = ask.state["source"]
+                chunks = _chunk_offsets(request, len(text) - len(_sources_text(request)))
             spans.extend(
                 _parse_span_items(
-                    items, texts[scan.part], scan, criteria, labelled, tag, ("probability",)
+                    items, text, scan, criteria, labelled, tag, ("probability",), chunks=chunks
                 )
             )
         return Parsed(spans=spans, scores=scores)
@@ -846,13 +934,14 @@ class _Vela3Family(_SupportMatrix):
 
     # The cards and the packages' ``span.schemas`` train personal data and toxic words over the
     # user part and unsupported claims over the answer; the answer is read as zero-shot for the
-    # first two. The router questions cover a request, and a harmful answer; a source is not
-    # documented for attacks.
+    # first two. Attack spans have no schema: they are asked zero-shot with inferred wording. The
+    # router questions cover a request, and a harmful answer; a source is not documented for
+    # attacks.
     _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
         {("hallucination", "answer"), ("pii", "request"), ("toxic", "request")}
     )
     _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
-        {("pii", "answer"), ("toxic", "answer")}
+        {("pii", "answer"), ("toxic", "answer"), ("attack", "request"), ("attack", "source")}
     )
     _SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(
         {("attack", "request"), ("unsafe", "request"), ("unsafe", "answer")}
@@ -904,16 +993,20 @@ class _Vela3Family(_SupportMatrix):
         texts: dict[str, str],
         tag: bool,
     ) -> list[DetectedSpan]:
-        """Map the span items of one question over the request or the answer.
+        """Map the span items of one question over the request, the answer or the sources.
 
         Personal data and toxic words always carry their label as ``category``; hallucination only
-        when the question had more than one label.
+        when the question had more than one label, and attack never. Spans over the sources index
+        the joined sources and are mapped into the chunks they overlap.
         """
         scan = ask.asked[qid]
         criteria = ask.questions[qid]["criteria"]
-        labelled = scan.signal != "hallucination" or len(criteria) > 1
+        labelled = scan.signal in ("pii", "toxic") or len(criteria) > 1
+        text, chunks = texts.get(scan.part, ""), None
+        if scan.part == "source":
+            text, chunks = _sources_text(request), _chunk_offsets(request)
         return _parse_span_items(
-            items, texts[scan.part], scan, criteria, labelled, tag, ("score", "probability")
+            items, text, scan, criteria, labelled, tag, ("score", "probability"), chunks=chunks
         )
 
     @staticmethod
@@ -967,7 +1060,8 @@ class Vela3Dialect(_Vela3Family):
     one. The package reads every part of the state for every question, so a part you scan can move
     the score of another; this is the same as on Vela 2.0.
 
-    Attack as spans is not trained for this family and is not supported. The package cuts no
+    Attack as spans is untrained for this family: the inferred attack span question, over ``user``
+    or over ``context``, whose spans are mapped back to the chunk they are in. The package cuts no
     input; one that does not fit is a failed question.
     """
 
@@ -999,7 +1093,8 @@ class Vela3Dialect(_Vela3Family):
         """Reject a label the package was not trained on and a threshold for a request score.
 
         :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is
-            not in the package's schema, or an attack or unsafe threshold is set.
+            not in the package's schema, an unsafe threshold is set, or an attack threshold is set
+            while attack is asked as a score alone.
         """
         _check_labels_and_thresholds(
             config, "Vela 3", self.wording.pii.labels, self.wording.toxic.labels
@@ -1023,6 +1118,8 @@ class Vela3Dialect(_Vela3Family):
                 parts = ("request", "answer")
             state.update({_ROLES[part]: texts[part] for part in parts if texts[part]})
             qid = f"{scan.signal}_{scan.part}"
+            if scan.signal == "attack" and scan.granularity == "span":
+                qid += "_spans"  # the attack score over the same part has the plain id
             questions[qid] = self._question(scan, config)
             asked[qid] = scan
         if not asked:
@@ -1051,7 +1148,10 @@ def _span_question(wording: Vela3Wording, scan: Scan, config: VelaConfig) -> dic
 
     Hallucination asks the wording's own question unless the config changed the wording; personal
     data and toxic words ask the wording's question with the configured labels, all by default.
+    Attack asks the inferred attack span question, which no package's files hold.
     """
+    if scan.signal == "attack":
+        return _attack_span_question(config)
     if scan.signal == "hallucination":
         own = config.instructions == DEFAULT_INSTRUCTIONS and config.criteria == DEFAULT_CRITERIA
         question: dict[str, Any] = {
@@ -1060,7 +1160,7 @@ def _span_question(wording: Vela3Wording, scan: Scan, config: VelaConfig) -> dic
             "criteria": dict(wording.halu.labels if own else config.criteria),
         }
         threshold = config.threshold
-    else:
+    elif scan.signal in ("pii", "toxic"):
         schema, chosen, threshold = (
             (wording.pii, config.pii_labels, config.pii_threshold)
             if scan.signal == "pii"
@@ -1071,6 +1171,8 @@ def _span_question(wording: Vela3Wording, scan: Scan, config: VelaConfig) -> dic
             "instructions": schema.question,
             "criteria": {label: schema.labels[label] for label in chosen or schema.labels},
         }
+    else:
+        raise ValueError(f"no span question for the {scan.signal} signal")
     if threshold is not None:
         question["threshold"] = threshold
     return question
@@ -1139,6 +1241,9 @@ class Vela3D3Dialect(_Vela3Family):
     on: the request as one text for ``attack`` and ``p_harm``, the sources as one text for attack
     over sources, and ``user`` and ``answer`` parts for ``r_harm``. Questions with the same state
     share a call, and a ``detect`` makes one call per distinct state.
+
+    Attack as spans is untrained: the inferred attack span question, targeting ``user`` over the
+    request or ``context`` over the joined sources, whose spans are mapped back to their chunk.
     """
 
     name = "vela3_d3"
@@ -1179,7 +1284,8 @@ class Vela3D3Dialect(_Vela3Family):
         """Reject a label the model was not trained on and a threshold for a request score.
 
         :raises ConfigurationError: (``invalid_config``) a personal-data type or toxic label is
-            not trained, or an attack or unsafe threshold is set.
+            not trained, an unsafe threshold is set, or an attack threshold is set while attack is
+            asked as a score alone.
         """
         _check_labels_and_thresholds(
             config, "Vela 3 on d3", self.wording.pii.labels, self.wording.toxic.labels
@@ -1341,7 +1447,6 @@ class AuditDialect(_Vela3Family):
             "The audit model",
             self.wording.pii_types,
             self.wording.toxic_codes,
-            no_threshold=("unsafe",) if config.attack_output != "score" else ("attack", "unsafe"),
         )
         if "hallucination" in config.signals:
             for option, default in (

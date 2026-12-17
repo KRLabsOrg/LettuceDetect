@@ -14,8 +14,9 @@ result its model card publishes for the signal on another set listed beside it. 
 NOT SUPPORTED. A span signal gets untyped span-F1 (the headline),
 typed span-F1 on the signal's labels, and example-F1. A request score (attack, and unsafe on the
 safety-prompt rows) gets AUROC and F1 at 0.5, with the gold "the row has any gold span of the
-signal". The direct and the indirect attack rows are separate groups and never pooled, and a model
-that gives attack spans (audit-small) is also scored on them, as ``attack-spans``. A model the
+signal". The direct and the indirect attack rows are separate groups and never pooled, and every
+model is also scored on attack spans, as ``attack-spans``: trained on audit-small, zero-shot on the
+Vela models. A model the
 device cannot hold is skipped, and the run says so. The Vela 3 fast and pico models are local
 packages: give each folder with ``--package NAME=FOLDER``, or have it in the Hugging Face
 cache. Two packages cannot share a process, so a run takes one of them; run the next in

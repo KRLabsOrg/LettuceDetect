@@ -117,8 +117,10 @@ def test_the_attack_spans_of_a_model_that_gives_them_are_a_cell_of_their_own() -
     assert spans["config"]["attack_output"] == "spans"
     assert spans["spans"] == []
     assert cell_of(data, "r-atk", "audit-small", "attack", "score")["score"] == 0.1
-    # a model without attack spans has no such cell
-    assert [c["granularity"] for c in cells_of(data, "r-atk", "vela2-0.3b")] == ["score"]
+    # Vela 2.0 gives attack spans zero-shot, as an untrained cell; this run saved none
+    zero_shot = cell_of(data, "r-atk", "vela2-0.3b", "attack", "span")
+    assert zero_shot["standing"] == "ZERO-SHOT, UNTRAINED PART"
+    assert zero_shot["state"] == "no prediction"
 
 
 def test_an_untrained_part_is_marked_zero_shot() -> None:
