@@ -572,7 +572,7 @@ def hub_files(tmp_path, monkeypatch):
 def loader(hub_files):
     """Patch ``AutoModel.from_pretrained`` to return a fake d3 model; yield the model and the mock.
 
-    ``accelerate`` counts as installed, so these tests do not depend on the machine.
+    ``accelerate`` and ``PIL`` count as installed, so these tests do not depend on the machine.
     """
     model = MagicMock()
     model.system_one.side_effect = FakeD3().system_one
@@ -580,7 +580,7 @@ def loader(hub_files):
     real = importlib.util.find_spec
 
     def find_spec(name: str, *args: Any) -> object:  # noqa: ANN401
-        return object() if name == "accelerate" else real(name, *args)
+        return object() if name in ("accelerate", "PIL") else real(name, *args)
 
     with (
         patch("lettucedetect.detectors.vela.AutoModel.from_pretrained", model_loader),
