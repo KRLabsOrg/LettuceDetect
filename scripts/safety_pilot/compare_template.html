@@ -227,7 +227,7 @@ function dataCell(l) {
   if (!l.data) return el("td", {text: "-"});
   const d = l.data;
   return el("td", {class: "data"}, chip(d.label, d.value.startsWith("rows seen") || d.value === "same source" ? "zero" : ""),
-    el("div", {class: "muted", text: d.reason}), d.source ? el("div", {class: "src", text: d.source}) : null);
+    d.reason ? el("div", {class: "muted", text: d.reason}) : null, d.source ? el("div", {class: "src", text: d.source}) : null);
 }
 function unseenCell(l, span) {
   if (l.state !== "ok") return el("td", {class: "num", text: "-"});

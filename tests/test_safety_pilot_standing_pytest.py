@@ -55,7 +55,7 @@ def test_nothing_written_is_unknown_and_unchecked():
     data = Standing.empty().of("m", "pii", "pii", ["a"])
 
     assert data.value == UNKNOWN
-    assert data.reason == "nothing written says either way"
+    assert data.reason == ""
     assert data.seen is None
 
 

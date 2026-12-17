@@ -148,7 +148,7 @@ class Standing:
             said = next((item for item in found if item.value == UNKNOWN), None)
             if said is not None:
                 return TrainingData(UNKNOWN, said.reason, said.source, seen=seen)
-            return TrainingData(UNKNOWN, "nothing written says either way", seen=seen)
+            return TrainingData(UNKNOWN, "", seen=seen)
         winner, *rest = known
         disagrees = tuple(
             f"{KINDS[item.kind]} says {item.value}"

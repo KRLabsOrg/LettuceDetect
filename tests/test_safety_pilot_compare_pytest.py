@@ -286,7 +286,7 @@ def test_the_summary_scores_the_unseen_rows_apart(monkeypatch) -> None:
     assert line["data"] == {
         "label": "unknown",
         "value": "unknown",
-        "reason": "nothing written says either way",
+        "reason": "",
         "source": "",
         "checked": True,
         "seen": 0,

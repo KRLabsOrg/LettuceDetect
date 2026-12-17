@@ -97,7 +97,7 @@ def test_a_span_cell_gives_span_f1_typed_f1_and_example_f1_with_its_row_count():
     line = line_of(build(), "vela2-0.3b", "pii", "request")
     assert "| 1 |" in line  # the row count
     assert "1.000" in line  # span-F1, typed span-F1 and example-F1 of a perfect hit
-    assert tail_of(line) == ["not checked", "trained", "unknown: nothing written says either way"]
+    assert tail_of(line) == ["not checked", "trained", "unknown"]
 
 
 def test_a_request_score_cell_gives_auroc_and_f1_with_positives_counted_from_gold_spans():

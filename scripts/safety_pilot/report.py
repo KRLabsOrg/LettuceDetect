@@ -235,8 +235,8 @@ Cell = Callable[[str, list[dict[str, Any]], dict[tuple[str, str, str], Any]], tu
 
 
 def data_text(data: TrainingData) -> str:
-    """Return the training-data cell of a report line: the value and the reason as written."""
-    return f"{data.label}: {data.reason}"
+    """Return the training-data cell of a report line: the value and the reason as written, if any."""
+    return f"{data.label}: {data.reason}" if data.reason else data.label
 
 
 def _unseen(
