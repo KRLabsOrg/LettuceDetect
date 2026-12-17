@@ -185,23 +185,75 @@ Every span says which `signal` it belongs to and which `part` its offsets index:
 
 **Support matrix.** Each cell is *trained* (the model was trained and documented for it), *untrained* (the model answers, but nobody trained or evaluated it for that part) or *unsupported*. An unsupported combination raises `ConfigurationError` (`unsupported_signal`) when the detector is built. An untrained one raises it too (`untrained_part`), unless you set `allow_untrained=True`; then every result carries a warning with the code `untrained_part` that names the signal and the part, and its scores are zero-shot. A signal whose part is blank (a request with no text, an answer of spaces) is not asked, and every result says so with a `part_empty` warning that names the signal and the blank part, so an unchecked part is never read as a clean one. An answer score that is read with its request (unsafe over the answer on audit-small) is skipped when the request is blank, and its warning names the request. Hallucination is left out of this: a blank answer returns no spans without a warning, as before.
 
-| Signal | Part | Granularity | 0.3B | 0.8B | 4B | 9B | Vela 3 fast | 3.1 fast | 3.1 pico | Vela 3 lite | Vela 3 mini | Vela 3 flash | Vela 3 turbo | audit-small |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| hallucination | answer | span | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
-| pii | request | span | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
-| pii | answer | span | trained | trained | trained | trained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained |
-| toxic | request | span | untrained | untrained | untrained | untrained | trained | trained | trained | trained | trained | trained | trained | trained |
-| toxic | answer | span | trained¹ | trained¹ | trained¹ | trained¹ | untrained | untrained | untrained | untrained | untrained | untrained | untrained | trained |
-| attack | request | span | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | trained |
-| attack | source | span | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | unsupported | trained |
-| attack | request | request score | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
-| attack | source | request score | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained | untrained |
-| unsafe | request | request score | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained | trained |
-| unsafe | answer | request score | unsupported | unsupported | unsupported | unsupported | trained | trained | trained | trained | trained | trained | trained | trained |
+There is one table per model family, under the name of its dialect (the `dialect` or `family` you load it with), and each starts with the models it covers.
+
+**`vela2`**: Vela 2.0 0.3B, 0.8B, 4B and 9B.
+
+| Signal | Part | Granularity | Cell |
+|---|---|---|---|
+| hallucination | answer | span | trained |
+| pii | request | span | trained |
+| pii | answer | span | trained |
+| toxic | request | span | untrained |
+| toxic | answer | span | trained¹ |
+| attack | request | span | unsupported |
+| attack | source | span | unsupported |
+| attack | request | request score | trained |
+| attack | source | request score | untrained |
+| unsafe | request | request score | trained |
+| unsafe | answer | request score | unsupported |
+
+**`vela3`**: Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico, the local packages.
+
+| Signal | Part | Granularity | Cell |
+|---|---|---|---|
+| hallucination | answer | span | trained |
+| pii | request | span | trained |
+| pii | answer | span | untrained |
+| toxic | request | span | trained |
+| toxic | answer | span | untrained |
+| attack | request | span | unsupported |
+| attack | source | span | unsupported |
+| attack | request | request score | trained |
+| attack | source | request score | untrained |
+| unsafe | request | request score | trained |
+| unsafe | answer | request score | trained |
+
+**`vela3_d3`**: Vela 3 lite, mini, flash and turbo, built on the d3 decision models.
+
+| Signal | Part | Granularity | Cell |
+|---|---|---|---|
+| hallucination | answer | span | trained |
+| pii | request | span | trained |
+| pii | answer | span | untrained |
+| toxic | request | span | trained |
+| toxic | answer | span | untrained |
+| attack | request | span | unsupported |
+| attack | source | span | unsupported |
+| attack | request | request score | trained |
+| attack | source | request score | untrained |
+| unsafe | request | request score | trained |
+| unsafe | answer | request score | trained |
+
+**`audit`**: audit-small.
+
+| Signal | Part | Granularity | Cell |
+|---|---|---|---|
+| hallucination | answer | span | trained |
+| pii | request | span | trained |
+| pii | answer | span | untrained |
+| toxic | request | span | trained |
+| toxic | answer | span | trained |
+| attack | request | span | trained |
+| attack | source | span | trained |
+| attack | request | request score | trained |
+| attack | source | request score | untrained |
+| unsafe | request | request score | trained |
+| unsafe | answer | request score | trained |
 
 ¹ The Vela 2.0 cards report toxic spans in an answer, so the cell is trained, but they do not document the question's wording or labels: the wording LettuceDetect sends is inferred (see [Toxic spans on Vela 2.0](#safety-mode)).
 
-The four Vela 2.0 sizes share one dialect, and so do the three Vela 3 packages and, with the same cells, the four Vela 3 models on d3 (lite, mini, flash, turbo), so each family shares its columns (audit-small has one of its own); a model that gains or loses training for a cell gets its own entry. Unsafe over the answer is unsupported on every Vela 2.0 size. Attack as spans is trained only on audit-small; asking the others for it raises `ConfigurationError` (`unsupported_signal`) at construction. audit-small is its own dialect (`audit`), so it has its own column; see [audit-small](#audit-small).
+Each family is one dialect, and every model in it has the same cells; a model that gains or loses training for a cell gets its own entry. Unsafe over the answer is unsupported on every Vela 2.0 size. Attack as spans is trained only on audit-small; asking the others for it raises `ConfigurationError` (`unsupported_signal`) at construction. See [audit-small](#audit-small) for its own dialect.
 
 On Vela 2.0 personal data is asked once per part, as `pii_request` and `pii_answer`, and the model applies its own length-dependent threshold unless you set `pii_threshold`. Vela 2.0 picks that threshold by the labels of the question: a question whose labels are all among the 17 trained types gets it, whatever the question id, and this holds for the question ids `pii_request` and `pii_answer` on every Vela 2.0 size. For safety signals the question or prompt is sent twice: once in the context the hallucination question was trained on and once as the request that personal data is asked over. Read request and answer spans as separate results.
 

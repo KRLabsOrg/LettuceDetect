@@ -10,7 +10,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import torch
 import transformers
@@ -397,7 +397,270 @@ def _classify(dialect: VelaDialect, config: VelaConfig) -> list[ResultWarning]:
     return warnings
 
 
-class VelaDetector(BaseDetector):
+class _VelaDetectorBase(BaseDetector):
+    """The machinery the Vela detectors share, whatever builds the model.
+
+    It holds the dialect, the config checked against the dialect's support matrix, the scoring
+    lock, the result warnings, the usage entry and the mapping of a model's errors to typed ones.
+    A public detector builds on it and adds the loaders of its model families.
+    """
+
+    supports_tokens = False
+    supports_detail = False
+    accepts_missing_answer = True
+    model_id: str | None = None
+    model_version: str | None = None
+
+    def __init__(
+        self,
+        model: Any,  # noqa: ANN401
+        *,
+        config: VelaConfig | None = None,
+        model_id: str | None = None,
+        model_version: str | None = None,
+        dialect: str | VelaDialect = DEFAULT_DIALECT,
+    ) -> None:
+        """Build the detector from a loaded model."""
+        self._dialect = get_dialect(dialect) if isinstance(dialect, str) else dialect
+        self.config = config if config is not None else VelaConfig()
+        self._scans = scans_for(self.config, self._dialect)
+        self._untrained = _classify(self._dialect, self.config)
+        # Set by the loaders that run a model's own code; a detector built from a model you
+        # loaded yourself has nothing to say about where it came from.
+        self._load_warnings: tuple[ResultWarning, ...] = ()
+        self.model = model
+        self.model_id = model_id
+        self.model_version = model_version
+        # Scoring lock is created here, not lazily as in EncoderDetector: every loader
+        # calls cls(), so __init__ always runs and no first-call race exists. A plain Lock is
+        # enough because only _detect takes it, once per call. A model that says it is
+        # thread_safe, such as SystemOneClient, is called without it.
+        self._scoring_lock = threading.Lock()
+        self._lock_calls = not getattr(model, "thread_safe", False)
+        # What the dialect needs on top of the state and the questions, looked for once.
+        self._call_options = self._dialect.call_options(model)
+        logger.debug(
+            "vela detector built: model_id=%s criteria=%d threshold=%s max_length=%d",
+            model_id,
+            len(self.config.criteria),
+            self.config.threshold,
+            self.config.max_length,
+        )
+
+    @property
+    def dialect(self) -> str:
+        """The name of the dialect the detector was built with."""
+        return self._dialect.name
+
+    def close(self) -> None:
+        """Close the model's connections, if it has any.
+
+        A detector that calls a server closes its HTTP client; for a local model this does
+        nothing. Calling it more than once is safe.
+        """
+        close = getattr(self.model, "close", None)
+        if callable(close):
+            close()
+
+    def __enter__(self) -> Self:
+        """Return the detector, for use in a ``with`` block."""
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Close the model's connections at the end of a ``with`` block."""
+        self.close()
+
+    # ------------------------------------------------------------------
+    # Detection
+    # ------------------------------------------------------------------
+
+    def _detect(
+        self, request: DetectRequest, *, include_tokens: bool, include_detail: bool
+    ) -> Detection:
+        """Ask Vela the span question and return its spans, usage and warnings.
+
+        :param request: the sources (or prompt) and the answer to check.
+        :param include_tokens: unused, there are no token scores.
+        :param include_detail: unused, there is no detail.
+        :returns: the detection result.
+        :raises InvalidInputError: (``answer_required``) hallucination is asked and the request
+            has no answer; (``empty_context``) the request has no context to check against;
+            (``input_too_long``) Vela could not cut the input into its token window.
+        :raises UpstreamError: (``invalid_model_output``) Vela rejected the request, or the reply
+            does not have the span shape.
+            A detector that calls a server also raises the errors of
+            :meth:`SystemOneClient.system_one`.
+        """
+        answer = request.answer
+        if "hallucination" in self.config.signals:
+            require_answer(
+                request,
+                "Hallucination is checked against an answer; pass one, or leave hallucination "
+                "out of VelaConfig.signals.",
+            )
+        units: dict[str, int] = {"answer_chars": len(answer or "")}
+        if isinstance(request, SourcesInput):
+            units["sources"] = len(request.sources)
+            units["source_chars"] = sum(len(chunk.text) for chunk in request.sources)
+            # The question is sent only when a signal scans the request, so a hallucination-only
+            # call keeps the units it always had. A prompt is counted as ``source_chars``.
+            if request.question and any(scan.part == "request" for scan in self._scans):
+                units["question_chars"] = len(request.question)
+        else:
+            units["source_chars"] = len(request.prompt)
+        asks = self._dialect.ask(request, self._scans, self.config)
+        empty = _empty_part_warnings(self._scans, asks, request)
+        if not asks:
+            # Vela rejects an empty part, and there is nothing to flag in a blank one.
+            logger.debug("detect skipped: there is no text to scan")
+            return Detection(
+                usage=[self._usage(units)],
+                warnings=[*self._untrained, *self._load_warnings, *empty],
+            )
+
+        requested = time.perf_counter()
+        with self._scoring_lock if self._lock_calls else contextlib.nullcontext():
+            started = time.perf_counter()
+            logger.debug(
+                "detect started: kind=%s model_id=%s lock_wait_ms=%.1f",
+                request.kind,
+                self.model_id,
+                (started - requested) * 1000,
+            )
+            # Each ask is a call of its own state; its questions may go as several calls.
+            sent = [
+                [self._system_one(ask.state, questions) for questions in self._call_groups(ask)]
+                for ask in asks
+            ]
+            scoring_ms = (time.perf_counter() - started) * 1000
+
+        replies = [reply for group in sent for reply in group]
+        spans: list[DetectedSpan] = []
+        scores: dict[str, float] = {}
+        for ask, group in zip(asks, sent, strict=True):
+            reply = group[0] if len(group) == 1 else self._merge_replies(group)
+            parsed = self._dialect.parse(reply, request, ask, self.config)
+            spans.extend(parsed.spans)
+            scores.update(parsed.scores)
+        counts = [self._dialect.input_tokens(each) for each in replies]
+        input_tokens = None if all(n is None for n in counts) else sum(n or 0 for n in counts)
+        warnings: list[ResultWarning] = [*self._untrained, *self._load_warnings, *empty]
+        if any(self._dialect.grouped_span_pass(each) for each in replies):
+            warnings.append(_GROUPED_SPAN_PASS)
+        if input_tokens is not None:
+            units["input_tokens"] = input_tokens
+            # Vela cuts one part of the input until the sequence is exactly max_length tokens, and
+            # scores a long answer in windows whose tokens add up past it. An input that fits
+            # exactly is reported too: the reply has no way to tell the two apart.
+            # With split calls each call is held against the budget on its own.
+            if self._dialect.truncates_input and any(
+                (n or 0) >= self.config.max_length for n in counts
+            ):
+                # The reply counts tokens after the cut, so the input's size is logged in chars.
+                logger.warning(
+                    "input_truncated: the input was cut to max_length=%d tokens "
+                    "(source_chars=%d answer_chars=%d)",
+                    self.config.max_length,
+                    units["source_chars"],
+                    units["answer_chars"],
+                )
+                warnings.append(
+                    ResultWarning(
+                        code="input_truncated",
+                        message=(
+                            "The input reached the model's token budget, so part of it may not "
+                            "have been scored. An input that fits exactly, or a long answer "
+                            "scored in windows, is reported the same way."
+                        ),
+                    )
+                )
+        logger.debug(
+            "detect finished: spans=%d input_tokens=%s truncated=%s scoring_ms=%.1f",
+            len(spans),
+            input_tokens,
+            any(w.code == "input_truncated" for w in warnings),
+            scoring_ms,
+        )
+        return Detection(spans=spans, scores=scores, usage=[self._usage(units)], warnings=warnings)
+
+    def _call_groups(self, ask: Ask) -> list[dict[str, dict[str, Any]]]:
+        """Return the questions of each ``system_one`` call: all of them in one call.
+
+        With ``split_span_questions``, each span question is a call of its own, and the other
+        questions are one more call, left out when there are none.
+        """
+        if not self.config.split_span_questions:
+            return [ask.questions]
+        spans = [{qid: q} for qid, q in ask.questions.items() if q.get("type") == "span"]
+        rest = {qid: q for qid, q in ask.questions.items() if q.get("type") != "span"}
+        return [*spans, *([rest] if rest else [])]
+
+    def _system_one(
+        self, state: str | dict[str, str], questions: dict[str, dict[str, Any]]
+    ) -> dict:
+        """Call the model once and return its reply object.
+
+        :raises InvalidInputError: (``input_too_long``) the input does not fit the model's window.
+        :raises UpstreamError: (``invalid_model_output``) the model rejected the request, or its
+            reply is not an object.
+        """
+        try:
+            reply = self.model.system_one(state=state, questions=questions, **self._call_options)
+        except LettuceDetectError:
+            # A model that already raises typed errors (InvalidInputError is a ValueError)
+            # passes them through as they are.
+            raise
+        except ValueError as exc:
+            # Vela raises its SystemOneError (a ValueError) for a request it rejects. Its
+            # message may quote the input, so it is chained but never repeated.
+            if getattr(exc, "type", None) == "too_long":
+                # With one source part Vela can cut the input, so this is left for questions
+                # that alone do not fit the window.
+                raise InvalidInputError(
+                    "The input does not fit the model's token window; pass a shorter input.",
+                    code="input_too_long",
+                    param="request",
+                ) from exc
+            raise UpstreamError(
+                "Vela rejected the request. Check that the model speaks SystemOne.",
+                code="invalid_model_output",
+                service="vela",
+            ) from exc
+        if not isinstance(reply, dict):
+            raise UpstreamError(
+                "Vela returned an unreadable reply: the reply is not an object. "
+                "Check that the model speaks SystemOne.",
+                code="invalid_model_output",
+                service="vela",
+            )
+        return reply
+
+    def _merge_replies(self, replies: list[dict[str, Any]]) -> dict[str, Any]:
+        """Return one reply with the mappings of every reply merged and the input tokens summed.
+
+        The mappings are the per-question parts of a reply, such as ``answers`` (every dialect)
+        and ``spans`` (Vela 2.0), each keyed by question id, so calls that asked different
+        questions never overlap. Anything else in a reply, such as ``model``, is dropped.
+        """
+        merged: dict[str, Any] = {}
+        tokens: int | None = None
+        for reply in replies:
+            for key, value in reply.items():
+                if key != "usage" and isinstance(value, dict):
+                    merged.setdefault(key, {}).update(value)
+            count = self._dialect.input_tokens(reply)
+            if count is not None:
+                tokens = (tokens or 0) + count
+        if tokens is not None:
+            merged["usage"] = {"input_tokens": tokens}
+        return merged
+
+    def _usage(self, units: dict[str, int]) -> Usage:
+        """Return the usage entry of the Vela model."""
+        return Usage(model_id=self.model_id, model_version=self.model_version, units=units)
+
+
+class VelaDetector(_VelaDetectorBase):
     r"""Detect hallucinations with a Vela 2.0 model the caller already holds.
 
     Vela answers typed SystemOne questions about a request, a context and an answer. This detector
@@ -467,48 +730,6 @@ class VelaDetector(BaseDetector):
         dialect that holds the wording of the package it loaded.
     :raises ConfigurationError: (``invalid_config``, ``param="dialect"``) the dialect is unknown.
     """
-
-    supports_tokens = False
-    supports_detail = False
-    accepts_missing_answer = True
-    model_id: str | None = None
-    model_version: str | None = None
-
-    def __init__(
-        self,
-        model: Any,  # noqa: ANN401
-        *,
-        config: VelaConfig | None = None,
-        model_id: str | None = None,
-        model_version: str | None = None,
-        dialect: str | VelaDialect = DEFAULT_DIALECT,
-    ) -> None:
-        """Build the detector from a loaded model."""
-        self._dialect = get_dialect(dialect) if isinstance(dialect, str) else dialect
-        self.config = config if config is not None else VelaConfig()
-        self._scans = scans_for(self.config, self._dialect)
-        self._untrained = _classify(self._dialect, self.config)
-        # Set by the loaders that run a model's own code; a detector built from a model you
-        # loaded yourself has nothing to say about where it came from.
-        self._load_warnings: tuple[ResultWarning, ...] = ()
-        self.model = model
-        self.model_id = model_id
-        self.model_version = model_version
-        # Scoring lock is created here, not lazily as in EncoderDetector: from_pretrained
-        # calls cls(), so __init__ always runs and no first-call race exists. A plain Lock is
-        # enough because only _detect takes it, once per call. A model that says it is
-        # thread_safe, such as SystemOneClient, is called without it.
-        self._scoring_lock = threading.Lock()
-        self._lock_calls = not getattr(model, "thread_safe", False)
-        # What the dialect needs on top of the state and the questions, looked for once.
-        self._call_options = self._dialect.call_options(model)
-        logger.debug(
-            "vela detector built: model_id=%s criteria=%d threshold=%s max_length=%d",
-            model_id,
-            len(self.config.criteria),
-            self.config.threshold,
-            self.config.max_length,
-        )
 
     @classmethod
     def from_pretrained(
@@ -735,215 +956,3 @@ class VelaDetector(BaseDetector):
         loaded_on = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         _log_model_loaded(name, model_version, loaded_on, started, module_logger=logger)
         return detector
-
-    @property
-    def dialect(self) -> str:
-        """The name of the dialect the detector was built with."""
-        return self._dialect.name
-
-    def close(self) -> None:
-        """Close the model's connections, if it has any.
-
-        A detector from :meth:`from_server` closes its HTTP client; for a local model this does
-        nothing. Calling it more than once is safe.
-        """
-        close = getattr(self.model, "close", None)
-        if callable(close):
-            close()
-
-    def __enter__(self) -> VelaDetector:
-        """Return the detector, for use in a ``with`` block."""
-        return self
-
-    def __exit__(self, *exc_info: object) -> None:
-        """Close the model's connections at the end of a ``with`` block."""
-        self.close()
-
-    # ------------------------------------------------------------------
-    # Detection
-    # ------------------------------------------------------------------
-
-    def _detect(
-        self, request: DetectRequest, *, include_tokens: bool, include_detail: bool
-    ) -> Detection:
-        """Ask Vela the span question and return its spans, usage and warnings.
-
-        :param request: the sources (or prompt) and the answer to check.
-        :param include_tokens: unused, there are no token scores.
-        :param include_detail: unused, there is no detail.
-        :returns: the detection result.
-        :raises InvalidInputError: (``answer_required``) hallucination is asked and the request
-            has no answer; (``empty_context``) the request has no context to check against;
-            (``input_too_long``) Vela could not cut the input into its token window.
-        :raises UpstreamError: (``invalid_model_output``) Vela rejected the request, or the reply
-            does not have the span shape.
-            A detector from :meth:`from_server` also raises the errors of
-            :meth:`SystemOneClient.system_one`.
-        """
-        answer = request.answer
-        if "hallucination" in self.config.signals:
-            require_answer(
-                request,
-                "Hallucination is checked against an answer; pass one, or leave hallucination "
-                "out of VelaConfig.signals.",
-            )
-        units: dict[str, int] = {"answer_chars": len(answer or "")}
-        if isinstance(request, SourcesInput):
-            units["sources"] = len(request.sources)
-            units["source_chars"] = sum(len(chunk.text) for chunk in request.sources)
-            # The question is sent only when a signal scans the request, so a hallucination-only
-            # call keeps the units it always had. A prompt is counted as ``source_chars``.
-            if request.question and any(scan.part == "request" for scan in self._scans):
-                units["question_chars"] = len(request.question)
-        else:
-            units["source_chars"] = len(request.prompt)
-        asks = self._dialect.ask(request, self._scans, self.config)
-        empty = _empty_part_warnings(self._scans, asks, request)
-        if not asks:
-            # Vela rejects an empty part, and there is nothing to flag in a blank one.
-            logger.debug("detect skipped: there is no text to scan")
-            return Detection(
-                usage=[self._usage(units)],
-                warnings=[*self._untrained, *self._load_warnings, *empty],
-            )
-
-        requested = time.perf_counter()
-        with self._scoring_lock if self._lock_calls else contextlib.nullcontext():
-            started = time.perf_counter()
-            logger.debug(
-                "detect started: kind=%s model_id=%s lock_wait_ms=%.1f",
-                request.kind,
-                self.model_id,
-                (started - requested) * 1000,
-            )
-            # Each ask is a call of its own state; its questions may go as several calls.
-            sent = [
-                [self._system_one(ask.state, questions) for questions in self._call_groups(ask)]
-                for ask in asks
-            ]
-            scoring_ms = (time.perf_counter() - started) * 1000
-
-        replies = [reply for group in sent for reply in group]
-        spans: list[DetectedSpan] = []
-        scores: dict[str, float] = {}
-        for ask, group in zip(asks, sent, strict=True):
-            reply = group[0] if len(group) == 1 else self._merge_replies(group)
-            parsed = self._dialect.parse(reply, request, ask, self.config)
-            spans.extend(parsed.spans)
-            scores.update(parsed.scores)
-        counts = [self._dialect.input_tokens(each) for each in replies]
-        input_tokens = None if all(n is None for n in counts) else sum(n or 0 for n in counts)
-        warnings: list[ResultWarning] = [*self._untrained, *self._load_warnings, *empty]
-        if any(self._dialect.grouped_span_pass(each) for each in replies):
-            warnings.append(_GROUPED_SPAN_PASS)
-        if input_tokens is not None:
-            units["input_tokens"] = input_tokens
-            # Vela cuts one part of the input until the sequence is exactly max_length tokens, and
-            # scores a long answer in windows whose tokens add up past it. An input that fits
-            # exactly is reported too: the reply has no way to tell the two apart.
-            # With split calls each call is held against the budget on its own.
-            if self._dialect.truncates_input and any(
-                (n or 0) >= self.config.max_length for n in counts
-            ):
-                # The reply counts tokens after the cut, so the input's size is logged in chars.
-                logger.warning(
-                    "input_truncated: the input was cut to max_length=%d tokens "
-                    "(source_chars=%d answer_chars=%d)",
-                    self.config.max_length,
-                    units["source_chars"],
-                    units["answer_chars"],
-                )
-                warnings.append(
-                    ResultWarning(
-                        code="input_truncated",
-                        message=(
-                            "The input reached the model's token budget, so part of it may not "
-                            "have been scored. An input that fits exactly, or a long answer "
-                            "scored in windows, is reported the same way."
-                        ),
-                    )
-                )
-        logger.debug(
-            "detect finished: spans=%d input_tokens=%s truncated=%s scoring_ms=%.1f",
-            len(spans),
-            input_tokens,
-            any(w.code == "input_truncated" for w in warnings),
-            scoring_ms,
-        )
-        return Detection(spans=spans, scores=scores, usage=[self._usage(units)], warnings=warnings)
-
-    def _call_groups(self, ask: Ask) -> list[dict[str, dict[str, Any]]]:
-        """Return the questions of each ``system_one`` call: all of them in one call.
-
-        With ``split_span_questions``, each span question is a call of its own, and the other
-        questions are one more call, left out when there are none.
-        """
-        if not self.config.split_span_questions:
-            return [ask.questions]
-        spans = [{qid: q} for qid, q in ask.questions.items() if q.get("type") == "span"]
-        rest = {qid: q for qid, q in ask.questions.items() if q.get("type") != "span"}
-        return [*spans, *([rest] if rest else [])]
-
-    def _system_one(
-        self, state: str | dict[str, str], questions: dict[str, dict[str, Any]]
-    ) -> dict:
-        """Call the model once and return its reply object.
-
-        :raises InvalidInputError: (``input_too_long``) the input does not fit the model's window.
-        :raises UpstreamError: (``invalid_model_output``) the model rejected the request, or its
-            reply is not an object.
-        """
-        try:
-            reply = self.model.system_one(state=state, questions=questions, **self._call_options)
-        except LettuceDetectError:
-            # A model that already raises typed errors (InvalidInputError is a ValueError)
-            # passes them through as they are.
-            raise
-        except ValueError as exc:
-            # Vela raises its SystemOneError (a ValueError) for a request it rejects. Its
-            # message may quote the input, so it is chained but never repeated.
-            if getattr(exc, "type", None) == "too_long":
-                # With one source part Vela can cut the input, so this is left for questions
-                # that alone do not fit the window.
-                raise InvalidInputError(
-                    "The input does not fit the model's token window; pass a shorter input.",
-                    code="input_too_long",
-                    param="request",
-                ) from exc
-            raise UpstreamError(
-                "Vela rejected the request. Check that the model speaks SystemOne.",
-                code="invalid_model_output",
-                service="vela",
-            ) from exc
-        if not isinstance(reply, dict):
-            raise UpstreamError(
-                "Vela returned an unreadable reply: the reply is not an object. "
-                "Check that the model speaks SystemOne.",
-                code="invalid_model_output",
-                service="vela",
-            )
-        return reply
-
-    def _merge_replies(self, replies: list[dict[str, Any]]) -> dict[str, Any]:
-        """Return one reply with the mappings of every reply merged and the input tokens summed.
-
-        The mappings are the per-question parts of a reply, such as ``answers`` (every dialect)
-        and ``spans`` (Vela 2.0), each keyed by question id, so calls that asked different
-        questions never overlap. Anything else in a reply, such as ``model``, is dropped.
-        """
-        merged: dict[str, Any] = {}
-        tokens: int | None = None
-        for reply in replies:
-            for key, value in reply.items():
-                if key != "usage" and isinstance(value, dict):
-                    merged.setdefault(key, {}).update(value)
-            count = self._dialect.input_tokens(reply)
-            if count is not None:
-                tokens = (tokens or 0) + count
-        if tokens is not None:
-            merged["usage"] = {"input_tokens": tokens}
-        return merged
-
-    def _usage(self, units: dict[str, int]) -> Usage:
-        """Return the usage entry of the Vela model."""
-        return Usage(model_id=self.model_id, model_version=self.model_version, units=units)
