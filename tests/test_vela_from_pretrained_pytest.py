@@ -42,7 +42,10 @@ def hub(tmp_path, monkeypatch):
 
     def download(repo_id: str, **kwargs: Any) -> str:  # noqa: ANN401
         calls.append({"repo_id": repo_id, **kwargs})
-        Path(kwargs["local_dir"]).mkdir(parents=True, exist_ok=True)
+        folder = Path(kwargs["local_dir"])
+        folder.mkdir(parents=True, exist_ok=True)
+        model_type = "vela2-decoder" if repo_id in DECODER_REPOS else "vela2-unified"
+        (folder / "config.json").write_text(f'{{"model_type": "{model_type}"}}')
         return kwargs["local_dir"]
 
     monkeypatch.setattr(socket.socket, "connect", no_network)
@@ -177,6 +180,8 @@ def test_old_transformers_raises_missing_dependency(loader):
 # The transformers each Vela 2.0 size needs: the 0.3B encoder keeps 4.57, the decoders need 5.17.
 ENCODER_SIZES = ["vllm-sr/Vela-2.0-0.3B"]
 DECODER_SIZES = ["vllm-sr/Vela-2.0-0.8B", "vllm-sr/Vela-2.0-4B", "vllm-sr/Vela-2.0-9B"]
+# The repos the fake hub serves with a decoder's config.json; any other gets the encoder's.
+DECODER_REPOS = {*DECODER_SIZES, "org/my-mirror"}
 
 
 def _model_folder(folder: Path) -> None:
@@ -213,26 +218,14 @@ def test_a_decoder_needs_transformers_5_17(loader, model_id):
     model_loader.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "model_id",
-    [
-        "vllm-sr/Vela-2.0-4B/",
-        "org/vela-2.0-9b",
-        "org/Vela-2-0.8B",
-        "org/vela_2.0_4b",
-        "Vela-2.0-9B",
-    ],
-)
-def test_a_mirror_or_a_variant_of_a_decoder_name_is_still_a_decoder(loader, model_id):
+def test_a_hub_model_is_a_decoder_by_the_model_type_it_downloads_not_its_name(loader):
     with pytest.raises(ConfigurationError) as exc:
-        _load_with_transformers("5.16.0", model_id)
+        _load_with_transformers("5.16.0", "org/my-mirror")
     assert "transformers>=5.17" in exc.value.message
 
 
-@pytest.mark.parametrize(
-    "model_id", ["org/foo-Vela-2.0-0.3B", "org/vela-2.0-0.3b-4bit", "org/name"]
-)
-def test_any_other_name_keeps_the_encoder_minimum(loader, model_id):
+@pytest.mark.parametrize("model_id", ["org/vela-2.0-9b", "org/name"])
+def test_a_hub_model_that_downloads_an_encoder_keeps_the_encoder_minimum(loader, model_id):
     assert _load_with_transformers("4.57.0", model_id).model_id == model_id
 
 

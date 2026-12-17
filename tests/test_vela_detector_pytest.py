@@ -121,7 +121,7 @@ def test_config_defaults_are_velas_documented_question():
     assert config.instructions == "Which spans of the answer are not supported by the context?"
     assert config.criteria == {"unsupported": "a claim not supported by the context"}
     assert config.threshold is None
-    assert config.max_length == 8192
+    assert config.max_length is None
 
 
 def test_config_is_frozen():
@@ -436,6 +436,50 @@ def test_input_truncated_when_the_model_used_its_whole_budget(input_tokens, trun
 def test_input_truncated_follows_the_configured_budget():
     result = _detector(FakeVela(input_tokens=600), max_length=512).detect(SOURCES)
     assert [w.code for w in result.warnings] == ["input_truncated"]
+
+
+class _Engine:
+    max_len = 16384
+
+
+class FakeDecoder(FakeVela):
+    """A Vela 2.0 decoder: its engine reads 16,384 tokens."""
+
+    vela2_engine = _Engine()
+
+
+@pytest.mark.parametrize(("input_tokens", "truncated"), [(10_000, False), (16_384, True)])
+def test_input_truncated_follows_the_models_own_window(input_tokens, truncated):
+    result = _detector(FakeDecoder(input_tokens=input_tokens)).detect(SOURCES)
+    assert [w.code for w in result.warnings] == (["input_truncated"] if truncated else [])
+
+
+def test_a_configured_budget_wins_over_the_models_window():
+    result = _detector(FakeDecoder(input_tokens=10_000), max_length=8192).detect(SOURCES)
+    assert [w.code for w in result.warnings] == ["input_truncated"]
+
+
+def test_a_model_without_a_window_is_held_to_8192_tokens():
+    assert [w.code for w in _detector(FakeVela(input_tokens=8192)).detect(SOURCES).warnings] == [
+        "input_truncated"
+    ]
+
+
+class FakeBrokenEngine(FakeVela):
+    """A Vela 2.0 model whose engine cannot be built."""
+
+    @property
+    def vela2_engine(self) -> object:  # noqa: D102
+        raise RuntimeError("out of memory")
+
+
+def test_a_model_whose_engine_cannot_be_built_fails_the_build_instead_of_falling_back():
+    with pytest.raises(RuntimeError, match="out of memory"):
+        _detector(FakeBrokenEngine(input_tokens=8192))
+
+
+def test_only_a_dialect_that_truncates_asks_the_model_for_its_window():
+    VelaDetector(FakeBrokenEngine(), dialect="vela3")  # never builds the engine
 
 
 def test_no_warning_when_the_model_does_not_report_input_tokens():

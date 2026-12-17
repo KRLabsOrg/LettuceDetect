@@ -496,7 +496,7 @@ def _parse_span_items(
     scan: Scan,
     criteria: Collection[str],
     labelled: bool,
-    tag: bool,
+    safety_mode: bool,
     score_keys: tuple[str, ...],
     source_id: str | None = None,
     chunks: list[tuple[int, Chunk]] | None = None,
@@ -535,7 +535,7 @@ def _parse_span_items(
                 text=piece_text[piece_start:piece_end],
                 score=float(probability),
                 category=category,
-                signal=scan.signal if tag else None,
+                signal=scan.signal if safety_mode else None,
                 part=scan.part,
                 source_id=piece_id,
             )
@@ -764,7 +764,7 @@ class Vela2Dialect(_SupportMatrix):
         spans_by_question = reply.get("spans")
         if not isinstance(spans_by_question, dict):
             spans_by_question = {}
-        tag = config.signals != ("hallucination",)
+        safety_mode = config.safety_mode
         texts = {"request": _request_text(request), "answer": request.answer or ""}
         spans: list[DetectedSpan] = []
         scores: dict[str, float] = {}
@@ -785,7 +785,14 @@ class Vela2Dialect(_SupportMatrix):
                 chunks = _chunk_offsets(request, len(text) - len(_sources_text(request)))
             spans.extend(
                 _parse_span_items(
-                    items, text, scan, criteria, labelled, tag, ("probability",), chunks=chunks
+                    items,
+                    text,
+                    scan,
+                    criteria,
+                    labelled,
+                    safety_mode,
+                    ("probability",),
+                    chunks=chunks,
                 )
             )
         return Parsed(spans=spans, scores=scores)
@@ -965,7 +972,7 @@ class _Vela3Family(_SupportMatrix):
         answers = reply.get("answers")
         if not isinstance(answers, dict):
             raise _invalid_output("it has no answers")
-        tag = config.signals != ("hallucination",)
+        safety_mode = config.safety_mode
         texts = {"request": _request_text(request), "answer": request.answer or ""}
         spans: list[DetectedSpan] = []
         scores: dict[str, float] = {}
@@ -981,7 +988,7 @@ class _Vela3Family(_SupportMatrix):
             items = answer.get("spans")
             if not isinstance(items, list):
                 raise _invalid_output(f"it has no span list for the {scan.signal} question")
-            spans.extend(self._parse_spans(items, request, ask, qid, texts, tag))
+            spans.extend(self._parse_spans(items, request, ask, qid, texts, safety_mode))
         return Parsed(spans=spans, scores=scores)
 
     def _parse_spans(
@@ -991,7 +998,7 @@ class _Vela3Family(_SupportMatrix):
         ask: Ask,
         qid: str,
         texts: dict[str, str],
-        tag: bool,
+        safety_mode: bool,
     ) -> list[DetectedSpan]:
         """Map the span items of one question over the request, the answer or the sources.
 
@@ -1006,7 +1013,14 @@ class _Vela3Family(_SupportMatrix):
         if scan.part == "source":
             text, chunks = _sources_text(request), _chunk_offsets(request)
         return _parse_span_items(
-            items, text, scan, criteria, labelled, tag, ("score", "probability"), chunks=chunks
+            items,
+            text,
+            scan,
+            criteria,
+            labelled,
+            safety_mode,
+            ("score", "probability"),
+            chunks=chunks,
         )
 
     @staticmethod
@@ -1574,7 +1588,7 @@ class AuditDialect(_Vela3Family):
         ask: Ask,
         qid: str,
         texts: dict[str, str],
-        tag: bool,
+        safety_mode: bool,
     ) -> list[DetectedSpan]:
         """Map the span items of one question over the request, the answer or one source chunk.
 
@@ -1591,7 +1605,7 @@ class AuditDialect(_Vela3Family):
             "pii": self.wording.pii_types,
         }.get(scan.signal, ())
         return _parse_span_items(
-            items, text, scan, labels, bool(labels), tag, ("score",), source_id
+            items, text, scan, labels, bool(labels), safety_mode, ("score",), source_id
         )
 
 

@@ -18,12 +18,13 @@ from packaging.version import Version
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from transformers import AutoModel
 
-from lettucedetect.detectors.base import BaseDetector, require_answer
-from lettucedetect.detectors.encoder import (
-    _finish_load,
-    _log_model_loaded,
-    _model_load_error,
+from lettucedetect.detectors._loading import (
+    default_device,
+    log_model_loaded,
+    model_load_error,
+    place_model,
 )
+from lettucedetect.detectors.base import BaseDetector, require_answer
 from lettucedetect.detectors.errors import (
     ConfigurationError,
     InvalidInputError,
@@ -105,7 +106,6 @@ _MIN_TRANSFORMERS_DECODER = "5.17"
 # The local Vela 3 packages pin transformers 5.17.0 in their requirements.txt, where they were tested.
 _MIN_TRANSFORMERS_PACKAGE = "5.17"
 _DECODER_MODEL_TYPE = "vela2-decoder"
-_DECODER_NAME = re.compile(r"vela[-_]?2(?:\.0)?[-_]?(?:0\.8|4|9)b", re.IGNORECASE)
 _RUNTIME_PACKAGES = ("safetensors", "tokenizers")
 # The d3 base model places its weights with accelerate.
 _D3_RUNTIME_PACKAGES = (*_RUNTIME_PACKAGES, "accelerate")
@@ -126,48 +126,45 @@ def _transformers_version() -> str:
 
 
 def _unreadable_config(folder: Path) -> ConfigurationError:
-    """Build the error for a local model folder whose ``config.json`` cannot be read."""
+    """Build the error for a Vela 2.0 model folder whose ``config.json`` cannot be read."""
     return ConfigurationError(
         f"The folder {folder.name!r} has no config.json that can be read as a JSON object, so it "
-        "is not a model folder; pass the folder the model was saved to.",
+        "is not a Vela 2.0 model; pass the folder the model was saved to, or the model's "
+        "dialect if it is not Vela 2.0.",
         code="invalid_config",
         param="model_id",
     )
 
 
-def _is_decoder(model_id: str) -> bool:
-    """Return whether the model is a Vela 2.0 decoder (0.8B, 4B, 9B) rather than the encoder.
+def _is_decoder(folder: Path) -> bool:
+    """Return whether the Vela 2.0 model in ``folder`` is a decoder (0.8B, 4B, 9B), not the encoder.
 
-    A local folder is told by the ``model_type`` of its ``config.json``, a hub id by its last path
-    segment, which must read like Vela 2.0 0.8B, 4B or 9B (a mirror with another name is not
-    recognised: use a local folder for it). Any other name is taken for the encoder, and the model
-    loader reports what is wrong with it.
+    The size is the ``model_type`` of the folder's ``config.json``, whether the folder is the
+    caller's or a hub download, so a mirror under any name is told apart.
 
-    :raises ConfigurationError: (``invalid_config``) a local folder has no ``config.json`` that can
-        be read as a JSON object, so which model it holds cannot be told.
+    :raises ConfigurationError: (``invalid_config``) the folder has no ``config.json`` that can be
+        read as a JSON object, so which model it holds cannot be told.
     """
-    folder = Path(model_id)
-    if folder.is_dir():
-        try:
-            config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise _unreadable_config(folder) from exc
-        if not isinstance(config, dict):
-            raise _unreadable_config(folder)
-        return config.get("model_type") == _DECODER_MODEL_TYPE
-    name = model_id.rstrip("/").rsplit("/", 1)[-1]
-    return _DECODER_NAME.search(name) is not None
+    try:
+        config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _unreadable_config(folder) from exc
+    if not isinstance(config, dict):
+        raise _unreadable_config(folder)
+    return config.get("model_type") == _DECODER_MODEL_TYPE
 
 
-def _check_runtime(model_id: str) -> None:
-    """Raise :class:`ConfigurationError` if a package the Vela remote code needs is missing.
+def _check_runtime(folder: Path, name: str) -> None:
+    """Raise :class:`ConfigurationError` if a package the Vela 2.0 remote code needs is missing.
 
-    :param model_id: Hugging Face id or local directory; its size sets the transformers minimum.
+    :param folder: the model's folder; its size sets the transformers minimum.
+    :param name: the model, for the message.
     :raises ConfigurationError: (``missing_dependency``) transformers is too old for this model or
-        a package is not installed.
+        a package is not installed; (``invalid_config``) the folder's ``config.json`` cannot be
+        read.
     """
-    minimum = _MIN_TRANSFORMERS_DECODER if _is_decoder(model_id) else _MIN_TRANSFORMERS
-    _require_runtime(minimum, Path(model_id).name or model_id)
+    minimum = _MIN_TRANSFORMERS_DECODER if _is_decoder(folder) else _MIN_TRANSFORMERS
+    _require_runtime(minimum, name)
 
 
 def _require_runtime(
@@ -250,7 +247,9 @@ class VelaConfig(BaseModel):
     :param max_length: the model's input budget in tokens. It does not change the model; a reply
         that used the whole budget is reported with the ``input_truncated`` warning. The reply
         cannot tell a cut input from one that fits exactly or a long answer scored in windows,
-        so those are reported too.
+        so those are reported too. ``None`` uses the window the model reports (8,192 tokens for
+        the 0.3B encoder, 16,384 for the 0.8B, 4B and 9B decoders), or 8,192 for a model that
+        reports none, such as a server.
     :param signals: what to ask, from ``hallucination``, ``pii``, ``toxic``, ``attack`` and
         ``unsafe``. The default, hallucination alone, is the detector without safety mode; naming
         more, or another signal, turns safety mode on, and every span then says which ``signal``
@@ -292,7 +291,7 @@ class VelaConfig(BaseModel):
     instructions: str = Field(default=DEFAULT_INSTRUCTIONS, min_length=1)
     criteria: dict[str, str] = Field(default_factory=lambda: dict(DEFAULT_CRITERIA), min_length=1)
     threshold: float | None = Field(default=None, ge=0.0, le=1.0)
-    max_length: int = Field(default=8192, gt=0)
+    max_length: int | None = Field(default=None, gt=0)
     signals: tuple[Signal, ...] = Field(default=("hallucination",), min_length=1)
     parts: dict[Signal, tuple[Part, ...]] = Field(default_factory=dict)
     pii_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -304,6 +303,11 @@ class VelaConfig(BaseModel):
     attack_output: Literal["score", "spans", "both"] = "score"
     allow_untrained: bool = False
     split_span_questions: bool = False
+
+    @property
+    def safety_mode(self) -> bool:
+        """Whether a signal other than hallucination alone is asked, so each span names its ``signal``."""
+        return self.signals != ("hallucination",)
 
     @model_validator(mode="wrap")
     @classmethod
@@ -342,6 +346,23 @@ _GROUPED_SPAN_PASS = ResultWarning(
         "question in its own call."
     ),
 )
+
+
+# The token budget held against a model that does not report its window: the 0.3B encoder's.
+_DEFAULT_MAX_LENGTH = 8192
+
+
+def _model_window(model: object) -> int | None:
+    """Return the token window a loaded Vela 2.0 model reads, ``None`` for any other model.
+
+    The window is ``max_len`` of the model's inference engine, which the model's ``config.json``
+    sets (``max_length``). Asking for the engine builds it, as the first call would, so a model
+    whose engine cannot be built fails here, with the model's own error, instead of later.
+    """
+    window = getattr(getattr(model, "vela2_engine", None), "max_len", None)
+    return (
+        window if isinstance(window, int) and not isinstance(window, bool) and window > 0 else None
+    )
 
 
 _UNPINNED_REVISION = ResultWarning(
@@ -446,12 +467,7 @@ def _fetch(
     try:
         return download_model(model_id, revision=revision, local_dir=local_dir, **hub)
     except (OSError, ValueError) as exc:
-        raise _model_load_error(model_id, Path(model_id).is_dir()) from exc
-
-
-def _placed(device: torch.device | str | None) -> torch.device:
-    """Return the device a package or a d3 model is placed on: CUDA when available, else CPU."""
-    return torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        raise model_load_error(model_id, Path(model_id).is_dir()) from exc
 
 
 def _refuse_audit(what: str, param: str = "dialect") -> ConfigurationError:
@@ -497,6 +513,13 @@ class _VelaDetectorBase(BaseDetector):
         self.model = model
         self.model_id = model_id
         self.model_version = model_version
+        # The budget the input_truncated warning is held against: the config's, else the model's.
+        # Only a dialect that truncates asks: asking builds the engine, which others skip.
+        self._max_length = (
+            self.config.max_length
+            or (_model_window(model) if self._dialect.truncates_input else None)
+            or _DEFAULT_MAX_LENGTH
+        )
         # Scoring lock is created here, not lazily as in EncoderDetector: every loader
         # calls cls(), so __init__ always runs and no first-call race exists. A plain Lock is
         # enough because only _detect takes it, once per call. A model that says it is
@@ -510,7 +533,7 @@ class _VelaDetectorBase(BaseDetector):
             model_id,
             len(self.config.criteria),
             self.config.threshold,
-            self.config.max_length,
+            self._max_length,
         )
 
     @property
@@ -619,14 +642,12 @@ class _VelaDetectorBase(BaseDetector):
             # scores a long answer in windows whose tokens add up past it. An input that fits
             # exactly is reported too: the reply has no way to tell the two apart.
             # With split calls each call is held against the budget on its own.
-            if self._dialect.truncates_input and any(
-                (n or 0) >= self.config.max_length for n in counts
-            ):
+            if self._dialect.truncates_input and any((n or 0) >= self._max_length for n in counts):
                 # The reply counts tokens after the cut, so the input's size is logged in chars.
                 logger.warning(
                     "input_truncated: the input was cut to max_length=%d tokens "
                     "(source_chars=%d answer_chars=%d)",
-                    self.config.max_length,
+                    self._max_length,
                     units["source_chars"],
                     units["answer_chars"],
                 )
@@ -897,10 +918,11 @@ class VelaDetector(_VelaDetectorBase):
             _require_runtime(_MIN_TRANSFORMERS_PACKAGE, title)
         elif chosen.wording_in_model_files:
             _require_runtime(_MIN_TRANSFORMERS_PACKAGE, title, _D3_RUNTIME_PACKAGES)
-        else:
-            _check_runtime(model_id)
         is_local = Path(model_id).is_dir()
         folder, commit = _fetch(model_id, revision, local_dir, loader_kwargs)
+        if chosen.loads_from != "package" and not chosen.wording_in_model_files:
+            # A Vela 2.0 size is read from the files it downloaded, not guessed from its name.
+            _check_runtime(folder, title)
         started = time.perf_counter()
         reported = model_id
         if chosen.loads_from == "package":
@@ -910,13 +932,13 @@ class VelaDetector(_VelaDetectorBase):
             _classify(built, config or VelaConfig())
             if is_local:
                 reported = package_name
-            placed = _placed(device)
+            placed = default_device(device)
             try:
                 model = package.load(folder, device)
             except ImportError as exc:
                 raise _missing_dependency("a package its model code imports") from exc
             except OSError as exc:
-                raise _model_load_error(model_id, is_local) from exc
+                raise model_load_error(model_id, is_local) from exc
         else:
             kwargs: dict[str, Any] = {**loader_kwargs, "trust_remote_code": True}
             built = chosen
@@ -924,18 +946,18 @@ class VelaDetector(_VelaDetectorBase):
                 # Read what the model was trained with before its code runs.
                 wording, router = read_d3_package(folder)
                 built = Vela3D3Dialect(wording, router)
-                placed = _placed(device)
+                placed = default_device(device)
                 kwargs["device"] = str(placed)
             try:
                 model = AutoModel.from_pretrained(str(folder), **kwargs)
             except ImportError as exc:
                 raise _missing_dependency("a package its model code imports") from exc
             except OSError as exc:
-                raise _model_load_error(model_id, is_local) from exc
+                raise model_load_error(model_id, is_local) from exc
             if chosen.wording_in_model_files:
                 model.eval()
             else:
-                placed, _ = _finish_load(model, device, None, None, None)
+                placed = place_model(model, device)
                 # Vela builds its inference engine on first use; build it now so a call does not.
                 getattr(model, "vela2_engine", None)
         version = model_version if is_local else (commit or model_version)
@@ -943,7 +965,7 @@ class VelaDetector(_VelaDetectorBase):
             model, config=config, model_id=reported, model_version=version, dialect=built
         )
         detector._load_warnings = _unpinned(model_version if is_local else revision)
-        _log_model_loaded(reported, version, placed, started, module_logger=logger)
+        log_model_loaded(logger, reported, version, placed, started)
         return detector
 
     @classmethod
@@ -1111,12 +1133,12 @@ class AuditDetector(_VelaDetectorBase):
         except ImportError as exc:
             raise _missing_dependency("a package its model code imports") from exc
         except OSError as exc:
-            raise _model_load_error(model_id, is_local) from exc
+            raise model_load_error(model_id, is_local) from exc
         reported = name if is_local else model_id
         version = model_version if is_local else (commit or model_version)
         detector = cls(
             model, config=config, model_id=reported, model_version=version, dialect=dialect
         )
         detector._load_warnings = _unpinned(model_version if is_local else revision)
-        _log_model_loaded(reported, version, _placed(device), started, module_logger=logger)
+        log_model_loaded(logger, reported, version, default_device(device), started)
         return detector

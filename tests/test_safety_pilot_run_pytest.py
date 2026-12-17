@@ -250,6 +250,55 @@ def test_each_model_of_a_run_is_scored_in_its_own_process(monkeypatch):
     assert "--package" not in started[0]
 
 
+def test_relative_folders_reach_a_child_process_as_absolute_paths(monkeypatch, tmp_path):
+    started: list[list[str]] = []
+
+    def fake_run(command, check, cwd):
+        started.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(run.subprocess, "run", fake_run)
+    monkeypatch.chdir(tmp_path)
+
+    run.main(["--models", "vela2-0.3b", "audit-small", "--pilot", "pilot"])
+    run.main(["--models", "vela2-0.3b", "audit-small", "--package", "audit-small=audit"])
+
+    assert started[0][started[0].index("--pilot") + 1] == str(tmp_path.resolve() / "pilot")
+    assert f"audit-small={tmp_path.resolve() / 'audit'}" in started[3]
+
+
+def test_the_default_pilot_reaches_a_child_process_under_the_repository_root(monkeypatch, tmp_path):
+    started: list[list[str]] = []
+    monkeypatch.setattr(
+        run.subprocess,
+        "run",
+        lambda command, check, cwd: (
+            started.append(command) or subprocess.CompletedProcess(command, 0)
+        ),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    run.main(["--models", "vela2-0.3b", "audit-small"])
+
+    assert started[0][started[0].index("--pilot") + 1] == str(run._REPO_ROOT / run.DEFAULT_OUT)
+
+
+def test_a_home_folder_reaches_a_child_process_expanded(monkeypatch, tmp_path):
+    started: list[list[str]] = []
+    monkeypatch.setattr(
+        run.subprocess,
+        "run",
+        lambda command, check, cwd: (
+            started.append(command) or subprocess.CompletedProcess(command, 0)
+        ),
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    run.main(["--models", "vela2-0.3b", "audit-small", "--package", "audit-small=~/audit"])
+
+    assert f"audit-small={tmp_path.resolve() / 'audit'}" in started[1]
+
+
 def test_a_model_whose_process_fails_is_reported_and_the_others_still_run(monkeypatch, capsys):
     started: list[str] = []
 
@@ -478,3 +527,32 @@ def test_an_attack_spans_cell_lists_no_card_result_since_the_cards_publish_only_
     spans_at = next(i for i, line in enumerate(lines) if "attack-spans/request" in line)
     assert not lines[spans_at + 1].startswith(" ")  # card lines are the indented ones
     assert sum("unseen families" in line for line in lines) == 1  # beside the score cell only
+
+
+def test_a_pilot_model_takes_its_dialect_from_the_library_registry():
+    assert run.MODELS["vela2-0.3b"].dialect == "vela2"
+    assert run.MODELS["vela3-lite"].dialect == "vela3_d3"
+    assert run.MODELS["audit-small"].dialect == "audit"
+
+
+def test_a_pilot_model_with_an_unregistered_id_is_refused():
+    with pytest.raises(ValueError, match="not a registered"):
+        run.Model("org/unknown", 1)
+
+
+def test_a_hub_model_is_loaded_by_its_registered_id(monkeypatch):
+    built: list[str] = []
+
+    class Loaded:
+        model_version = "c" * 40
+        _dialect = "vela2"
+
+    def fake_load_detector(model_id, **options):
+        built.append(model_id)
+        return Loaded()
+
+    monkeypatch.setattr(run, "load_detector", fake_load_detector)
+
+    run._load("vela2-0.3b", run.MODELS["vela2-0.3b"], run.VelaConfig(), "cpu", None)
+
+    assert built == ["vllm-sr/Vela-2.0-0.3B"]

@@ -935,6 +935,18 @@ def test_an_answer_that_does_not_fit_fails_alone_in_a_batch(local_wordpiece_toke
     assert sizes == [2]  # the two requests that fit still share one padded pass
 
 
+def test_a_request_without_an_answer_fails_alone_in_a_batch(local_wordpiece_tokenizer):
+    det = _batch_detector(local_wordpiece_tokenizer, 16)
+    ok = PromptInput(prompt="the capital of france", answer="paris is the capital")
+    no_answer = PromptInput(prompt="the capital of france")
+
+    results = det.detect_batch([ok, no_answer, ok])
+
+    assert [result.ok for result in results] == [True, False, True]
+    assert isinstance(results[1].error, InvalidInputError)
+    assert results[1].error.code == "answer_required"
+
+
 # -- model output that is no valid result ---------------------------------------------------
 
 PARIS_ID = 10

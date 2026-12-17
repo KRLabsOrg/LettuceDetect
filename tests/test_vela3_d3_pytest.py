@@ -674,7 +674,7 @@ def test_a_loader_that_cannot_find_the_model_raises_model_load_failed(loader):
     assert info.value.code == "model_load_failed"
 
 
-def test_a_d3_model_needs_accelerate_and_a_vela_2_model_does_not(loader):
+def test_a_d3_model_needs_accelerate_and_a_vela_2_model_does_not(loader, hub_files):
     real = importlib.util.find_spec
 
     def without_accelerate(name: str, *args: Any) -> object:  # noqa: ANN401
@@ -688,6 +688,7 @@ def test_a_d3_model_needs_accelerate_and_a_vela_2_model_does_not(loader):
 
     assert info.value.code == "missing_dependency"
     assert "accelerate" in info.value.message
+    hub_files["files"]["config.json"] = {"model_type": "vela2-unified"}  # a Vela 2.0 encoder
     with patch("lettucedetect.detectors.vela.importlib.util.find_spec", without_accelerate):
         VelaDetector.from_pretrained("org/name")  # Vela 2.0 loads without it
 

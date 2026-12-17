@@ -45,7 +45,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from lettucedetect.detectors import AuditDetector, VelaConfig, VelaDetector
+from lettucedetect.detectors import AuditDetector, VelaConfig, VelaDetector, load_detector
 from lettucedetect.detectors.types import (
     DetectedSpan,
     DetectRequest,
@@ -54,6 +54,7 @@ from lettucedetect.detectors.types import (
     Signal,
     SourcesInput,
 )
+from lettucedetect.detectors.vela import AUDIT_MODELS, VELA_MODELS
 from lettucedetect.detectors.vela_dialects import (
     _PII_LABELS,
     _TOXIC_LABELS,
@@ -82,10 +83,9 @@ TYPED_LABELS: dict[str, frozenset[str]] = {
 
 @dataclass(frozen=True)
 class Model:
-    """A model the runner knows: where to load it, its dialect and what it needs to run.
+    """A model the runner knows: where to load it and what it needs to run.
 
-    :param hub_id: Hugging Face id of the model.
-    :param dialect: the Vela dialect the model speaks.
+    :param hub_id: the model's id in the library's registry; its dialect is the registry's.
     :param needs_gb: rough memory to hold the weights and read an 8K-token text, in gigabytes.
     :param package: whether it is a local package, loaded from a folder, and not a hub model.
     :param standing: how the model stands on the source families of each row group, by group:
@@ -95,10 +95,19 @@ class Model:
     """
 
     hub_id: str
-    dialect: str
     needs_gb: float
     package: bool = False
     standing: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Refuse an id the library's registry does not hold, so the two tables cannot drift."""
+        if self.hub_id not in VELA_MODELS and self.hub_id not in AUDIT_MODELS:
+            raise ValueError(f"{self.hub_id} is not a registered Vela or audit model id")
+
+    @property
+    def dialect(self) -> str:
+        """The dialect the registry holds for the model."""
+        return AuditDialect.name if self.hub_id in AUDIT_MODELS else VELA_MODELS[self.hub_id]
 
 
 IN_DOMAIN = "in-domain"
@@ -127,30 +136,25 @@ _VELA3_STANDING: dict[str, str] = {"pii": IN_DOMAIN, "attack_heldout": ZERO_SHOT
 # to read an 8K-token text. The Vela 3 models on d3 hold their base model (1.7, 9.1, 16.8 and
 # 52.2 GB download) and adapters (0.2, 1.1, 4.0 and 6.2 GB), plus about 5 GB of room.
 MODELS: dict[str, Model] = {
-    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", "vela2", 2, standing=_VELA2_STANDING),
-    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", "vela2", 4, standing=_VELA2_STANDING),
-    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", "vela2", 20, standing=_VELA2_STANDING),
-    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", "vela2", 36, standing=_VELA2_STANDING),
-    "vela3-fast": Model("vllm-sr/vela3-fast", "vela3", 10, package=True, standing=_VELA3_STANDING),
-    "vela3.1-fast": Model(
-        "vllm-sr/vela3.1-fast", "vela3", 10, package=True, standing=_VELA3_STANDING
-    ),
-    "vela3.1-pico": Model(
-        "vllm-sr/vela3.1-pico-150m", "vela3", 2, package=True, standing=_VELA3_STANDING
-    ),
+    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", 2, standing=_VELA2_STANDING),
+    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", 4, standing=_VELA2_STANDING),
+    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", 20, standing=_VELA2_STANDING),
+    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", 36, standing=_VELA2_STANDING),
+    "vela3-fast": Model("vllm-sr/vela3-fast", 10, package=True, standing=_VELA3_STANDING),
+    "vela3.1-fast": Model("vllm-sr/vela3.1-fast", 10, package=True, standing=_VELA3_STANDING),
+    "vela3.1-pico": Model("vllm-sr/vela3.1-pico-150m", 2, package=True, standing=_VELA3_STANDING),
     # The card does not list the attack families it was trained on, so no attack group is listed
     # for it: none is called in-domain or zero-shot.
     "audit-small": Model(
-        "audit-small",
-        "audit",
+        "KRLabsOrg/audit-small",
         3,
         package=True,
         standing={"toxic_prompt": IN_DOMAIN, "toxic_response": IN_DOMAIN},
     ),
-    "vela3-lite": Model("vllm-sr/vela3-lite", "vela3_d3", 7, standing=_VELA3_STANDING),
-    "vela3-mini": Model("vllm-sr/vela3-mini", "vela3_d3", 15, standing=_VELA3_STANDING),
-    "vela3-flash": Model("vllm-sr/vela3-flash", "vela3_d3", 26, standing=_VELA3_STANDING),
-    "vela3-turbo": Model("vllm-sr/vela3-turbo", "vela3_d3", 64, standing=_VELA3_STANDING),
+    "vela3-lite": Model("vllm-sr/vela3-lite", 7, standing=_VELA3_STANDING),
+    "vela3-mini": Model("vllm-sr/vela3-mini", 15, standing=_VELA3_STANDING),
+    "vela3-flash": Model("vllm-sr/vela3-flash", 26, standing=_VELA3_STANDING),
+    "vela3-turbo": Model("vllm-sr/vela3-turbo", 64, standing=_VELA3_STANDING),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another
@@ -319,7 +323,7 @@ def _package_args(values: list[str]) -> dict[str, Path]:
         if not folder or name not in MODELS or not MODELS[name].package:
             packages = sorted(n for n, m in MODELS.items() if m.package)
             raise SystemExit(f"--package takes NAME=FOLDER with NAME one of {packages}.")
-        given[name] = Path(folder)
+        given[name] = Path(folder).expanduser()
     return given
 
 
@@ -529,17 +533,24 @@ def _load(
     The dialect is the loaded detector's own: a package's is worded by its own files, so the jobs
     that follow ask with the same wording.
     """
-    source: str | Path = model.hub_id if package is None else package
     version = None
     if package is not None and re.fullmatch(r"[0-9a-f]{40}", package.name):
         version = package.name
-    if model.dialect == AuditDialect.name:
-        detector: VelaDetector | AuditDetector = AuditDetector.from_pretrained(
-            source, device=device, config=config, model_version=version
+    detector: VelaDetector | AuditDetector
+    if package is None:
+        # A registered id: the registry picks the detector and the dialect.
+        detector = cast(
+            "VelaDetector | AuditDetector",
+            load_detector(model.hub_id, device=device, config=config),
+        )
+    elif model.dialect == AuditDialect.name:
+        # A folder is not in the registry, so it is built by its own detector class.
+        detector = AuditDetector.from_pretrained(
+            package, device=device, config=config, model_version=version
         )
     else:
         detector = VelaDetector.from_pretrained(
-            source, device=device, config=config, model_version=version, dialect=model.dialect
+            package, device=device, config=config, model_version=version, dialect=model.dialect
         )
     where = f"at commit {detector.model_version}" if package is None else f"from {package.name}"
     print(f"{name:<12} loaded {model.hub_id} {where}")
@@ -656,15 +667,19 @@ def _run_each_in_its_own_process(
 
     Two local packages cannot share a process, and a model's memory is given back when its process
     ends, so every model gets one, package or not. The children start from the repository root,
-    where ``scripts`` is importable, whatever folder the run was started from. A model whose process fails is reported and the others still run; the
-    return code is then non-zero.
+    where ``scripts`` is importable, whatever folder the run was started from, so the pilot and
+    package folders are passed on as absolute paths: the default pilot folder under the
+    repository root, as the children found it before, and a folder you gave under the folder
+    the run was started from. A model whose process fails is reported and the others still run;
+    the return code is then non-zero.
     """
+    pilot = _REPO_ROOT / DEFAULT_OUT if pilot == DEFAULT_OUT else pilot.expanduser().resolve()
     failed = []
     for name in names:
         command = [sys.executable, "-m", "scripts.safety_pilot.run", "--models", name]
         command += ["--pilot", str(pilot), "--device", device]
         if name in given:
-            command += ["--package", f"{name}={given[name]}"]
+            command += ["--package", f"{name}={given[name].resolve()}"]
         # The command is this module run again, on one model name the parser checked.
         if subprocess.run(command, check=False, cwd=_REPO_ROOT).returncode != 0:  # noqa: S603
             failed.append(name)

@@ -22,9 +22,8 @@ import torch
 from transformers import AutoModel, AutoTokenizer
 
 from lettucedetect.detectors._deprecation import _UNSET, _message, _warn
+from lettucedetect.detectors._loading import log_model_loaded, model_load_error
 from lettucedetect.detectors.encoder import (
-    _log_model_loaded,
-    _model_load_error,
     _resolved_commit,
     _state_without_lock,
     _tokenizer_lock,
@@ -234,7 +233,7 @@ class TaxonomyTyper:
             encoder = AutoModel.from_pretrained(model_id, **loader_kwargs)
         except (OSError, ValueError) as exc:
             # The loaders raise ValueError for a directory that holds no model they know.
-            raise _model_load_error(model_id, is_local) from exc
+            raise model_load_error(model_id, is_local) from exc
         device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         encoder = encoder.to(device).eval()
         version = model_version
@@ -250,7 +249,7 @@ class TaxonomyTyper:
             model_version=version,
         )
         typer.device = device
-        _log_model_loaded(model_id, version, device, started, logger)
+        log_model_loaded(logger, model_id, version, device, started)
         return typer
 
     @torch.no_grad()
