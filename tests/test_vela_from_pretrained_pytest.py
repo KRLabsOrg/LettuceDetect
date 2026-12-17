@@ -1,4 +1,8 @@
-"""Tests for ``VelaDetector.from_pretrained``: offline with a fake loader, plus one real-model test."""
+"""Tests for ``VelaDetector.from_pretrained``: offline with a fake hub and loader, plus one real-model test.
+
+The download itself (real files, one folder per repo, its commit) is tested in
+``test_vela_loading_pytest``; here the fake hub only makes the folder.
+"""
 
 from __future__ import annotations
 
@@ -28,7 +32,29 @@ VELA_03B_REVISION = "d6f03aa9baca4f9017fa8f8e9c2764d3bed3f409"
 
 
 @pytest.fixture
-def loader():
+def hub(tmp_path, monkeypatch):
+    """Fake the hub download with the network blocked: it makes the folder; yield its calls."""
+
+    def no_network(*args: object, **kwargs: object) -> None:
+        raise AssertionError("network used")
+
+    calls: list[dict[str, Any]] = []
+
+    def download(repo_id: str, **kwargs: Any) -> str:  # noqa: ANN401
+        calls.append({"repo_id": repo_id, **kwargs})
+        Path(kwargs["local_dir"]).mkdir(parents=True, exist_ok=True)
+        return kwargs["local_dir"]
+
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    monkeypatch.setattr("lettucedetect.detectors.vela_package.snapshot_download", download)
+    monkeypatch.setattr(
+        "lettucedetect.detectors.vela_package.DEFAULT_MODELS_DIR", tmp_path / "models"
+    )
+    return calls
+
+
+@pytest.fixture
+def loader(hub):
     """Patch ``AutoModel.from_pretrained`` to return a fake model; yield the model and the mock."""
     model = MagicMock()
     model.system_one.side_effect = FakeVela().system_one
@@ -37,26 +63,7 @@ def loader():
         yield model, model_loader
 
 
-@pytest.fixture
-def offline_cache(tmp_path, monkeypatch):
-    """Build a Hugging Face cache with ``org/name`` at two revisions, with the network blocked."""
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-
-    def no_network(*args: object, **kwargs: object) -> None:
-        raise AssertionError("network used")
-
-    monkeypatch.setattr(socket.socket, "connect", no_network)
-    repo = tmp_path / "hub" / "models--org--name"
-    for sha in (SHA_MAIN, SHA_V1):
-        (repo / "snapshots" / sha).mkdir(parents=True)
-        (repo / "snapshots" / sha / "config.json").write_text("{}")
-    (repo / "refs").mkdir()
-    (repo / "refs" / "main").write_text(SHA_MAIN)
-    (repo / "refs" / "v1").write_text(SHA_V1)
-    return tmp_path / "hub"
-
-
-def test_loads_with_trust_remote_code_and_revision_and_moves_the_model(loader):
+def test_loads_with_trust_remote_code_from_the_folder_and_moves_the_model(loader, hub, tmp_path):
     model, model_loader = loader
     detector = VelaDetector.from_pretrained(
         "org/name",
@@ -66,9 +73,10 @@ def test_loads_with_trust_remote_code_and_revision_and_moves_the_model(loader):
         local_files_only=True,
         trust_remote_code=False,
     )
-    model_loader.assert_called_once_with(
-        "org/name", local_files_only=True, revision="v1", trust_remote_code=True
-    )
+    folder = tmp_path / "models" / "org" / "name"
+    (call,) = hub
+    assert (call["revision"], call["local_files_only"]) == ("v1", True)
+    model_loader.assert_called_once_with(str(folder), local_files_only=True, trust_remote_code=True)
     model.to.assert_called_once_with(torch.device("cpu"))
     model.eval.assert_called_once_with()
     assert detector.model is model
@@ -123,40 +131,27 @@ def test_a_detector_built_from_a_loaded_model_has_nothing_to_pin():
     assert "unpinned_revision" not in _codes(detector)
 
 
-def test_hub_id_reports_the_resolved_commit(loader, offline_cache):
-    detector = VelaDetector.from_pretrained("org/name", cache_dir=str(offline_cache))
-    assert detector.model_version == SHA_MAIN
-    assert detector.detect(REQUEST).usage[0].model_version == SHA_MAIN
-
-
-def test_hub_id_follows_the_requested_revision(loader, offline_cache):
-    detector = VelaDetector.from_pretrained(
-        "org/name", revision="v1", model_version="mine", cache_dir=str(offline_cache)
-    )
+def test_a_hub_id_pinned_to_a_commit_reports_that_commit(loader):
+    detector = VelaDetector.from_pretrained("org/name", revision=SHA_V1, model_version="mine")
     assert detector.model_version == SHA_V1
+    assert detector.detect(REQUEST).usage[0].model_version == SHA_V1
 
 
-def test_callers_version_is_the_fallback_when_nothing_is_cached(loader, offline_cache):
-    kwargs: dict[str, Any] = {"cache_dir": str(offline_cache)}
-    assert VelaDetector.from_pretrained("other/model", **kwargs).model_version is None
-    assert (
-        VelaDetector.from_pretrained("other/model", model_version="v7", **kwargs).model_version
-        == "v7"
-    )
+def test_callers_version_is_the_fallback_when_the_download_records_no_commit(loader):
+    assert VelaDetector.from_pretrained("other/model").model_version is None
+    assert VelaDetector.from_pretrained("other/model", model_version="v7").model_version == "v7"
 
 
-def test_local_path_uses_the_callers_version_and_no_cache_lookup(loader, tmp_path):
+def test_local_path_uses_the_callers_version_and_downloads_nothing(loader, hub, tmp_path):
     _model_folder(tmp_path)
-    boom = MagicMock(side_effect=AssertionError("cache consulted"))
-    with patch("lettucedetect.detectors.encoder.try_to_load_from_cache", boom):
-        detector = VelaDetector.from_pretrained(str(tmp_path), model_version="2026-11")
+    detector = VelaDetector.from_pretrained(str(tmp_path), model_version="2026-11")
     assert detector.model_version == "2026-11"
-    boom.assert_not_called()
+    assert hub == []
 
 
-def test_model_loaded_is_logged_exactly_once_at_info(loader, offline_cache, caplog):
+def test_model_loaded_is_logged_exactly_once_at_info(loader, caplog):
     caplog.set_level(logging.DEBUG)
-    detector = VelaDetector.from_pretrained("org/name", device="cpu", cache_dir=str(offline_cache))
+    detector = VelaDetector.from_pretrained("org/name", revision=SHA_MAIN, device="cpu")
     detector.detect(PromptInput(prompt=SECRET_PROMPT, answer=SECRET_ANSWER))
     loud = [r for r in caplog.records if r.levelno >= logging.INFO]
     assert len(loud) == 1

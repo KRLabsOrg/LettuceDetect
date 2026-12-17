@@ -37,9 +37,10 @@ from lettucedetect.detectors.types import (
     TokenScore,
     Usage,
 )
-from lettucedetect.detectors.vela import VelaConfig, VelaDetector
+from lettucedetect.detectors.vela import AuditDetector, VelaConfig, VelaDetector
 
 __all__ = [
+    "AuditDetector",
     "BaseDetector",
     "BatchResult",
     "Chunk",

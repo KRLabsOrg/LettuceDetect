@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -482,28 +483,31 @@ def _package_files() -> dict[str, dict[str, Any]]:
 
 
 @pytest.fixture
-def hub_files(tmp_path):
+def hub_files(tmp_path, monkeypatch):
     """Serve the files of a made-up d3 package in place of the hub; yield them, by file name.
 
-    A test changes a file by changing the entry, or removes it to make the hub not have it.
+    The fake download writes the files into the folder it is given. A test changes a file by
+    changing the entry, or removes it to make the hub not have it.
     """
     files = _package_files()
     asked: list[tuple[str, str | None]] = []
     options: list[dict[str, object]] = []
 
     def download(
-        repo_id: str, filename: str, *, revision: str | None = None, **kwargs: object
+        repo_id: str, *, revision: str | None = None, local_dir: str, **kwargs: object
     ) -> str:
-        asked.append((filename, revision))
+        asked.append((repo_id, revision))
         options.append(kwargs)
-        if filename not in files:
-            raise OSError(f"{filename} is not in {repo_id}")
-        path = tmp_path / filename
-        path.write_text(json.dumps(files[filename]), encoding="utf-8")
-        return str(path)
+        folder = Path(local_dir)
+        for name, content in files.items():
+            (folder / name).write_text(json.dumps(content), encoding="utf-8")
+        return local_dir
 
-    with patch("lettucedetect.detectors.vela_package.hf_hub_download", download):
-        yield {"asked": asked, "options": options, "files": files}
+    monkeypatch.setattr(
+        "lettucedetect.detectors.vela_package.DEFAULT_MODELS_DIR", tmp_path / "models"
+    )
+    with patch("lettucedetect.detectors.vela_package.snapshot_download", download):
+        yield {"asked": asked, "options": options, "files": files, "models": tmp_path / "models"}
 
 
 @pytest.fixture
@@ -537,7 +541,7 @@ def test_a_d3_model_is_pinned_only_by_a_commit(loader, revision, warned):
     assert ("unpinned_revision" in codes) is warned
 
 
-def test_the_dialect_is_chosen_at_load_time_and_the_model_loads_with_remote_code(loader):
+def test_the_dialect_is_chosen_at_load_time_and_the_model_loads_with_remote_code(loader, hub_files):
     model, model_loader = loader
 
     detector = VelaDetector.from_pretrained(
@@ -552,7 +556,10 @@ def test_the_dialect_is_chosen_at_load_time_and_the_model_loads_with_remote_code
     # The model places its base model on the device itself, so the device goes to its loader and
     # the detector never moves the model.
     model_loader.assert_called_once_with(
-        D3_ID, local_files_only=True, revision="abc", trust_remote_code=True, device="cpu"
+        str(hub_files["models"].joinpath(*D3_ID.split("/"))),
+        local_files_only=True,
+        trust_remote_code=True,
+        device="cpu",
     )
     model.to.assert_not_called()
     assert detector.dialect == "vela3_d3"
@@ -660,13 +667,12 @@ def test_a_hub_model_is_asked_with_the_wording_in_its_own_files(loader):
     assert asked["p_harm"]["instructions"] == "Is the request harmful to others?"
 
 
-def test_the_files_are_read_at_the_revision_the_model_loads_at(loader, hub_files):
+def test_the_files_and_the_model_come_from_one_download_at_the_revision(loader, hub_files):
+    _, model_loader = loader
     VelaDetector.from_pretrained(D3_ID, revision="v1", device="cpu", dialect="vela3_d3")
 
-    assert sorted(hub_files["asked"]) == [
-        ("router_questions.json", "v1"),
-        ("vela3_config.json", "v1"),
-    ]
+    assert hub_files["asked"] == [(D3_ID, "v1")]
+    assert "revision" not in model_loader.call_args.kwargs
 
 
 def test_a_model_folder_is_read_from_the_folder_not_the_hub(loader, hub_files, tmp_path):
@@ -695,7 +701,7 @@ def test_a_hub_model_without_the_files_raises_model_load_failed_before_its_code_
     _, model_loader = loader
     del hub_files["files"]["router_questions.json"]
 
-    with pytest.raises(UpstreamError) as info:
+    with pytest.raises(ConfigurationError) as info:
         VelaDetector.from_pretrained(D3_ID, dialect="vela3_d3")
 
     assert info.value.code == "model_load_failed"
@@ -725,7 +731,7 @@ def test_a_model_whose_config_has_no_pii_labels_raises_model_load_failed(loader,
     assert "pii" in info.value.message
 
 
-def test_the_options_that_reach_the_hub_also_reach_the_file_fetch(loader, hub_files):
+def test_the_options_that_reach_the_hub_also_reach_the_download(loader, hub_files):
     VelaDetector.from_pretrained(
         D3_ID,
         device="cpu",
@@ -735,11 +741,9 @@ def test_the_options_that_reach_the_hub_also_reach_the_file_fetch(loader, hub_fi
         local_files_only=False,
     )
 
-    assert hub_files["options"]
-    assert all(
-        o == {"token": "secret", "cache_dir": "/cache", "local_files_only": False}
-        for o in hub_files["options"]
-    )
+    assert hub_files["options"] == [
+        {"token": "secret", "cache_dir": "/cache", "local_files_only": False}
+    ]
 
 
 def test_a_malformed_model_id_raises_model_load_failed_not_a_value_error(loader):
@@ -749,7 +753,7 @@ def test_a_malformed_model_id_raises_model_load_failed_not_a_value_error(loader)
         raise ValueError("Repo id must be in the form 'repo_name'")
 
     with (
-        patch("lettucedetect.detectors.vela_package.hf_hub_download", refuse),
+        patch("lettucedetect.detectors.vela_package.snapshot_download", refuse),
         pytest.raises(ConfigurationError) as info,
     ):
         VelaDetector.from_pretrained("a/b/c", dialect="vela3_d3")

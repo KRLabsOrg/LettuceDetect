@@ -10,12 +10,15 @@ import torch
 
 import lettucedetect.detectors as detectors
 from lettucedetect.detectors import (
+    AuditDetector,
     EncoderConfig,
     EncoderDetector,
     GenerativeConfig,
     GenerativeDetector,
     InMemoryCache,
     RAGFactCheckerDetector,
+    VelaConfig,
+    VelaDetector,
     load_detector,
     registry,
 )
@@ -50,6 +53,21 @@ ENCODER_LANGS = {
 }
 ENCODER_IDS = list(ENCODER_LANGS)
 GENERATIVE_IDS = ["KRLabsOrg/lettucedect-v2-qwen-2b"]
+# The dialect of each Vela id, as issue #232 lists it.
+VELA_DIALECTS = {
+    "vllm-sr/Vela-2.0-0.3B": "vela2",
+    "vllm-sr/Vela-2.0-0.8B": "vela2",
+    "vllm-sr/Vela-2.0-4B": "vela2",
+    "vllm-sr/Vela-2.0-9B": "vela2",
+    "vllm-sr/vela3-fast": "vela3",
+    "vllm-sr/vela3.1-fast": "vela3",
+    "vllm-sr/vela3.1-pico-150m": "vela3",
+    "vllm-sr/vela3-lite": "vela3_d3",
+    "vllm-sr/vela3-mini": "vela3_d3",
+    "vllm-sr/vela3-flash": "vela3_d3",
+    "vllm-sr/vela3-turbo": "vela3_d3",
+}
+AUDIT_IDS = ["KRLabsOrg/audit-small", "KRLabsOrg/audit-large", "KRLabsOrg/audit-9b"]
 ENCODER_ID = ENCODER_IDS[0]
 GENERATIVE_ID = GENERATIVE_IDS[0]
 
@@ -79,7 +97,73 @@ def loaders(local_wordpiece_tokenizer):
 
 
 def test_the_registry_holds_exactly_the_known_ids():
-    assert sorted(registry._REGISTRY) == sorted(ENCODER_IDS + GENERATIVE_IDS)
+    assert sorted(registry._REGISTRY) == sorted(
+        ENCODER_IDS + GENERATIVE_IDS + list(VELA_DIALECTS) + AUDIT_IDS
+    )
+
+
+@pytest.fixture
+def vela_loaders():
+    """Fake the Vela and audit ``from_pretrained``; yields both mocks."""
+    vela = MagicMock(return_value="vela detector")
+    audit = MagicMock(return_value="audit detector")
+    with (
+        patch.object(VelaDetector, "from_pretrained", vela),
+        patch.object(AuditDetector, "from_pretrained", audit),
+    ):
+        yield vela, audit
+
+
+@pytest.mark.parametrize(("model_id", "dialect"), VELA_DIALECTS.items())
+def test_a_vela_id_loads_a_vela_detector_with_its_registered_dialect(
+    model_id, dialect, vela_loaders
+):
+    vela, audit = vela_loaders
+    assert load_detector(model_id) == "vela detector"
+    vela.assert_called_once()
+    assert vela.call_args.args == (model_id,)
+    assert vela.call_args.kwargs["dialect"] == dialect
+    audit.assert_not_called()
+
+
+@pytest.mark.parametrize("model_id", AUDIT_IDS)
+def test_an_audit_id_loads_an_audit_detector(model_id, vela_loaders):
+    vela, audit = vela_loaders
+    assert load_detector(model_id) == "audit detector"
+    assert audit.call_args.args == (model_id,)
+    assert "dialect" not in audit.call_args.kwargs
+    vela.assert_not_called()
+
+
+@pytest.mark.parametrize("model_id", ["vllm-sr/Vela-2.0-0.3B", "KRLabsOrg/audit-large"])
+def test_vela_and_audit_options_reach_from_pretrained_and_the_config(model_id, vela_loaders):
+    load_detector(
+        model_id,
+        revision="r" * 40,
+        local_dir="/models",
+        device="cpu",
+        model_version="v-test",
+        signals=("pii",),
+        token="t",  # noqa: S106
+    )
+    (call,) = [m.call_args for m in vela_loaders if m.called]
+    assert call.kwargs["revision"] == "r" * 40
+    assert call.kwargs["local_dir"] == "/models"
+    assert call.kwargs["device"] == "cpu"
+    assert call.kwargs["model_version"] == "v-test"
+    assert call.kwargs["config"] == VelaConfig(signals=("pii",))
+    assert call.kwargs["token"] == "t"  # noqa: S105
+
+
+@pytest.mark.parametrize("model_id", ["vllm-sr/vela3-fast", "KRLabsOrg/audit-small"])
+@pytest.mark.parametrize("argument", ["client", "dialect"])
+def test_a_vela_or_audit_id_refuses_a_client_and_a_dialect(model_id, argument, vela_loaders):
+    value = FakeClient("{}") if argument == "client" else "vela2"
+    with pytest.raises(ConfigurationError) as exc:
+        load_detector(model_id, **{argument: value})
+    assert exc.value.code == "invalid_config"
+    assert exc.value.param == argument
+    assert not any(m.called for m in vela_loaders)
 
 
 @pytest.mark.parametrize("model_id", ENCODER_IDS)
@@ -228,4 +312,9 @@ def test_there_is_no_public_way_to_register_and_no_rag_fact_checker_entry():
     assert [name for name in vars(registry) if "register" in name.lower()] == []
     assert [name for name in detectors.__all__ if "regist" in name.lower()] == []
     assert RAGFactCheckerDetector not in registry._REGISTRY.values()
-    assert set(registry._REGISTRY.values()) == {EncoderDetector, GenerativeDetector}
+    assert set(registry._REGISTRY.values()) == {
+        EncoderDetector,
+        GenerativeDetector,
+        VelaDetector,
+        AuditDetector,
+    }

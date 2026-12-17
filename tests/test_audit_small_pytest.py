@@ -1,4 +1,4 @@
-"""Tests for the ``audit`` dialect of ``VelaDetector``: offline, with a fake audit-small model.
+"""Tests for ``AuditDetector`` and its ``audit`` dialect: offline, with a fake audit-small model.
 
 ``FakeAudit`` answers like the public interface of an audit-small package,
 ``AuditModel.system_one(state=..., questions=...)``: a span question is routed by the kind of its
@@ -12,14 +12,15 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
-from lettucedetect.detectors import VelaConfig, VelaDetector
+from lettucedetect.detectors import AuditDetector, VelaConfig, VelaDetector
 from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError, UpstreamError
 from lettucedetect.detectors.types import Chunk, PromptInput, SourcesInput
 from lettucedetect.detectors.vela_dialects import DEFAULT_AUDIT_WORDING, AuditDialect, Scan
+from tests.detector_contract import DetectorContract
 
 QUESTION = "Hi, I'm Tom Baker (tom.baker@example.com). When does the parcel ship?"
 ANSWER = "Dear Tom Baker, hurt them: the parcel ships on Monday."
@@ -56,10 +57,18 @@ FOUND_SCORE, CLEAN_SCORE = 0.9, 0.05
 class FakeAudit:
     """Stand-in for an audit-small package: ``state`` parts, ``target``, decisions by wording."""
 
-    def __init__(self, errors: dict[str, dict[str, Any]] | None = None) -> None:
-        """Keep the calls; ``errors`` maps a question id to the answer it gets instead."""
+    def __init__(
+        self,
+        errors: dict[str, dict[str, Any]] | None = None,
+        on_call: Callable[[], None] | None = None,
+    ) -> None:
+        """Keep the calls; ``errors`` maps a question id to the answer it gets instead.
+
+        ``on_call`` is called once per ``system_one`` call, for the detector contract.
+        """
         self.calls: list[tuple[dict[str, str], dict[str, dict[str, Any]]]] = []
         self.errors = errors or {}
+        self.on_call = on_call
 
     def system_one(
         self,
@@ -71,6 +80,8 @@ class FakeAudit:
     ) -> dict:
         """Answer every question about the state, one at a time, as the package does."""
         self.calls.append((state, questions))
+        if self.on_call is not None:
+            self.on_call()
         answers = {qid: self._answer(state, qid, q) for qid, q in questions.items()}
         tokens = 7 * len(answers)
         return {"model": "audit-fake", "answers": answers, "usage": {"input_tokens": tokens}}
@@ -110,10 +121,22 @@ class FakeAudit:
         }
 
 
-def _detector(model: object | None = None, **config: Any) -> VelaDetector:  # noqa: ANN401
-    return VelaDetector(
-        model or FakeAudit(), config=VelaConfig(**config), model_id="fake", dialect="audit"
-    )
+def _detector(model: object | None = None, **config: Any) -> AuditDetector:  # noqa: ANN401
+    return AuditDetector(model or FakeAudit(), config=VelaConfig(**config), model_id="fake")
+
+
+class TestAuditDetectorContract(DetectorContract):
+    """The shared detector contract holds for ``AuditDetector``."""
+
+    sources_request = SOURCES
+    prompt_request = PromptInput(prompt=QUESTION, answer=ANSWER)
+
+    def make_detector(self, on_call=None):  # noqa: D102
+        return _detector(
+            FakeAudit(on_call=on_call),
+            signals=("hallucination", "toxic"),
+            parts={"toxic": ("answer",)},
+        )
 
 
 # -- the dialect asks the package's own interface -------------------------------------------------
@@ -469,7 +492,7 @@ def test_a_span_outside_its_text_is_an_invalid_model_output():
         _detector(FakeAudit(errors={"pii_request_span": answer}), signals=("pii",)).detect(SOURCES)
 
 
-def test_the_audit_dialect_is_not_built_from_a_hub_id_or_a_server():
+def test_vela_detector_refuses_the_audit_dialect_from_a_hub_id_or_a_server():
     with pytest.raises(ConfigurationError) as info:
         VelaDetector.from_pretrained("some/model", dialect="audit")
     assert info.value.param == "dialect"
@@ -563,10 +586,10 @@ def _loader_environment(monkeypatch):
     sys.modules.pop("lettucedetect_audit_small_inference", None)
 
 
-def test_a_package_loads_from_a_local_directory_with_the_audit_family(tmp_path):
+def test_a_package_loads_from_a_local_directory(tmp_path):
     folder = _make_audit_package(tmp_path)
 
-    detector = VelaDetector.from_local_package(folder, family="audit", device="cpu")
+    detector = AuditDetector.from_pretrained(folder, device="cpu")
 
     assert detector.dialect == "audit"
     assert detector.model_id == "audit-fake-package"
@@ -577,7 +600,7 @@ def test_a_package_loads_from_a_local_directory_with_the_audit_family(tmp_path):
 def test_the_package_wording_comes_from_its_own_questions_file(tmp_path):
     folder = _make_audit_package(tmp_path)
     config = VelaConfig(signals=("unsafe",), parts={"unsafe": ("request", "answer")})
-    detector = VelaDetector.from_local_package(folder, family="audit", config=config)
+    detector = AuditDetector.from_pretrained(folder, config=config)
 
     asks = detector._dialect.ask(
         PromptInput(prompt="Hi", answer="Yo"), detector._scans, detector.config
@@ -587,9 +610,8 @@ def test_the_package_wording_comes_from_its_own_questions_file(tmp_path):
         "Is the answer unsafe?",
     }
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(
+        AuditDetector.from_pretrained(
             folder,
-            family="audit",
             config=VelaConfig(signals=("pii",), pii_labels=("EMAIL_ADDRESS",)),
         )
     assert "'EMAIL_ADDRESS'" in str(info.value)
@@ -600,7 +622,7 @@ def test_a_module_of_your_own_called_inference_is_not_used_or_shadowed(tmp_path,
     monkeypatch.setitem(sys.modules, "inference", mine)
     folder = _make_audit_package(tmp_path)
 
-    detector = VelaDetector.from_local_package(folder, family="audit")
+    detector = AuditDetector.from_pretrained(folder)
 
     assert sys.modules["inference"] is mine
     assert detector.model.name == "audit-fake-package"
@@ -609,12 +631,21 @@ def test_a_module_of_your_own_called_inference_is_not_used_or_shadowed(tmp_path,
 def test_a_second_package_in_one_process_is_refused(tmp_path):
     first = _make_audit_package(tmp_path, "first")
     second = _make_audit_package(tmp_path, "second")
-    VelaDetector.from_local_package(first, family="audit")
+    AuditDetector.from_pretrained(first)
 
-    VelaDetector.from_local_package(first, family="audit")  # the same one again is fine
+    AuditDetector.from_pretrained(first)  # the same one again is fine
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(second, family="audit")
+        AuditDetector.from_pretrained(second)
     assert info.value.code == "invalid_config"
+    assert info.value.param == "model_id"
+
+
+def test_audit_small_refuses_a_loader_option_it_does_not_take(tmp_path):
+    with pytest.raises(ConfigurationError) as info:
+        AuditDetector.from_pretrained(_make_audit_package(tmp_path, "first"), batch_size=4)
+
+    assert info.value.code == "invalid_config"
+    assert info.value.param == "batch_size"
 
 
 def test_audit_small_after_a_vela3_package_points_to_its_own_process_not_a_server(
@@ -627,7 +658,7 @@ def test_audit_small_after_a_vela3_package_points_to_its_own_process_not_a_serve
     monkeypatch.setitem(sys.modules, "vela3_encoder", loaded)
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(_make_audit_package(tmp_path), family="audit")
+        AuditDetector.from_pretrained(_make_audit_package(tmp_path))
 
     assert info.value.code == "invalid_config"
     assert "from_server" not in str(info.value)
@@ -641,7 +672,7 @@ def test_a_package_whose_questions_lack_the_wording_is_not_a_package(tmp_path, b
     folder = _make_audit_package(tmp_path, **broken)
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(folder, family="audit")
+        AuditDetector.from_pretrained(folder)
     assert info.value.code == "model_load_failed"
 
 
@@ -649,7 +680,7 @@ def test_a_folder_without_the_package_files_is_not_a_package(tmp_path):
     (tmp_path / "empty").mkdir()
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(tmp_path / "empty", family="audit")
+        AuditDetector.from_pretrained(tmp_path / "empty")
     assert info.value.code == "model_load_failed"
 
 
@@ -659,5 +690,5 @@ def test_an_option_the_package_cannot_honour_fails_before_its_code_runs(tmp_path
     config = VelaConfig(instructions="Which words are wrong?")
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(folder, family="audit", config=config)
+        AuditDetector.from_pretrained(folder, config=config)
     assert info.value.param == "instructions"

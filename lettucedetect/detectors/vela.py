@@ -23,7 +23,6 @@ from lettucedetect.detectors.encoder import (
     _finish_load,
     _log_model_loaded,
     _model_load_error,
-    _resolved_commit,
 )
 from lettucedetect.detectors.errors import (
     ConfigurationError,
@@ -48,17 +47,55 @@ from lettucedetect.detectors.vela_dialects import (
     DEFAULT_DIALECT,
     DEFAULT_INSTRUCTIONS,
     Ask,
+    AuditDialect,
     Scan,
     Vela3D3Dialect,
     VelaDialect,
     get_dialect,
     scans_for,
 )
-from lettucedetect.detectors.vela_package import LOCAL_FAMILIES, PACKAGES, read_d3_package
+from lettucedetect.detectors.vela_package import (
+    DEFAULT_MODELS_DIR,
+    HUB_OPTIONS,
+    PACKAGES,
+    download_model,
+    load_audit,
+    open_audit,
+    read_d3_package,
+)
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["VelaConfig", "VelaDetector"]
+__all__ = [
+    "AUDIT_MODELS",
+    "DEFAULT_MODELS_DIR",
+    "VELA_MODELS",
+    "AuditDetector",
+    "VelaConfig",
+    "VelaDetector",
+]
+
+# The registry's Vela ids, with the dialect each speaks. A mirror or a local folder names its
+# dialect itself.
+VELA_MODELS: dict[str, str] = {
+    "vllm-sr/Vela-2.0-0.3B": "vela2",
+    "vllm-sr/Vela-2.0-0.8B": "vela2",
+    "vllm-sr/Vela-2.0-4B": "vela2",
+    "vllm-sr/Vela-2.0-9B": "vela2",
+    "vllm-sr/vela3-fast": "vela3",
+    "vllm-sr/vela3.1-fast": "vela3",
+    "vllm-sr/vela3.1-pico-150m": "vela3",
+    "vllm-sr/vela3-lite": "vela3_d3",
+    "vllm-sr/vela3-mini": "vela3_d3",
+    "vllm-sr/vela3-flash": "vela3_d3",
+    "vllm-sr/vela3-turbo": "vela3_d3",
+}
+# The registry's audit ids; each runs on an AuditDetector.
+AUDIT_MODELS: tuple[str, ...] = (
+    "KRLabsOrg/audit-small",
+    "KRLabsOrg/audit-large",
+    "KRLabsOrg/audit-9b",
+)
 
 # Oldest transformers each Vela 2.0 model card asks for: the 0.3B encoder 4.57, the 0.8B, 4B and 9B
 # decoders 5.17. The ``vela`` extra pins the higher one, which every size accepts.
@@ -69,8 +106,6 @@ _MIN_TRANSFORMERS_PACKAGE = "5.17"
 _DECODER_MODEL_TYPE = "vela2-decoder"
 _DECODER_NAME = re.compile(r"vela[-_]?2(?:\.0)?[-_]?(?:0\.8|4|9)b", re.IGNORECASE)
 _RUNTIME_PACKAGES = ("safetensors", "tokenizers")
-# The options of the model loader that also say where and how to fetch a file from the hub.
-_HUB_OPTIONS = ("token", "cache_dir", "local_files_only", "proxies", "force_download")
 # The d3 base model places its weights with accelerate.
 _D3_RUNTIME_PACKAGES = (*_RUNTIME_PACKAGES, "accelerate")
 _EXTRA_HINT = "pip install 'lettucedetect[vela]'"
@@ -395,6 +430,36 @@ def _classify(dialect: VelaDialect, config: VelaConfig) -> list[ResultWarning]:
                 )
             )
     return warnings
+
+
+def _fetch(
+    model_id: str, revision: str | None, local_dir: str | Path | None, options: dict[str, Any]
+) -> tuple[Path, str | None]:
+    """Return the folder ``model_id`` loads from and the commit of its download (see the loading rule).
+
+    :raises ConfigurationError: (``model_load_failed``) a local path that does not exist or a
+        malformed hub id; (``invalid_config``) ``local_dir`` with a folder.
+    :raises UpstreamError: (``model_load_failed``) the download failed.
+    """
+    hub = {k: options[k] for k in HUB_OPTIONS if k in options}
+    try:
+        return download_model(model_id, revision=revision, local_dir=local_dir, **hub)
+    except (OSError, ValueError) as exc:
+        raise _model_load_error(model_id, Path(model_id).is_dir()) from exc
+
+
+def _placed(device: torch.device | str | None) -> torch.device:
+    """Return the device a package or a d3 model is placed on: CUDA when available, else CPU."""
+    return torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+
+
+def _refuse_audit(what: str, param: str = "dialect") -> ConfigurationError:
+    """Build the error for an audit model asked of VelaDetector, naming the argument that asked."""
+    return ConfigurationError(
+        f"{what} is an audit model; build it with AuditDetector.from_pretrained.",
+        code="invalid_config",
+        param=param,
+    )
 
 
 class _VelaDetectorBase(BaseDetector):
@@ -725,111 +790,159 @@ class VelaDetector(_VelaDetectorBase):
     :param dialect: the model family's dialect, named by the caller and never guessed from a
         reply: ``"vela2"`` (Vela 2.0), ``"vela3"`` (Vela 3 fast, Vela 3.1 fast and Vela 3.1
         pico, with the wording they share) or ``"vela3_d3"`` (Vela 3 lite, mini, flash and turbo,
-        built on the d3 decision models; :meth:`from_pretrained` loads them).
-        :meth:`from_local_package` passes a ``vela3``
-        dialect that holds the wording of the package it loaded.
-    :raises ConfigurationError: (``invalid_config``, ``param="dialect"``) the dialect is unknown.
+        built on the d3 decision models). :meth:`from_pretrained` passes a dialect that holds
+        the wording of the model it loaded. The ``audit`` dialect is refused: an audit model runs
+        on :class:`AuditDetector`.
+    :raises ConfigurationError: (``invalid_config``, ``param="dialect"``) the dialect is unknown
+        or is ``audit``.
     """
+
+    def __init__(
+        self,
+        model: Any,  # noqa: ANN401
+        *,
+        config: VelaConfig | None = None,
+        model_id: str | None = None,
+        model_version: str | None = None,
+        dialect: str | VelaDialect = DEFAULT_DIALECT,
+    ) -> None:
+        """Build the detector from a loaded model."""
+        name = dialect if isinstance(dialect, str) else dialect.name
+        if name == AuditDialect.name:
+            raise _refuse_audit("The audit dialect")
+        super().__init__(
+            model, config=config, model_id=model_id, model_version=model_version, dialect=dialect
+        )
 
     @classmethod
     def from_pretrained(
         cls,
-        model_id: str,
+        model_id: str | Path,
         *,
         revision: str | None = None,
+        local_dir: str | Path | None = None,
         device: torch.device | str | None = None,
         config: VelaConfig | None = None,
         model_version: str | None = None,
-        dialect: str = DEFAULT_DIALECT,
+        dialect: str | None = None,
         **loader_kwargs: Any,  # noqa: ANN401
     ) -> VelaDetector:
         """Load the Vela model for ``model_id`` and build the detector.
 
-        This is the one place where a model name becomes a model. It may download, unless the
-        caller set ``HF_HUB_OFFLINE`` (this method neither reads nor sets it). The model's own
-        code runs with ``trust_remote_code=True``, so pin ``revision`` to a reviewed commit: a
-        revision that is not a full 40-character commit hash makes every result carry an
+        This is the one place where a model name becomes a model. A hub id is downloaded as real
+        files, not links into the Hugging Face cache, into ``<local_dir>/<org>/<name>``, and the
+        model is loaded from that folder; a folder already there is brought up to date and reused.
+        A local folder is loaded in place. Downloading needs the network unless the caller set
+        ``HF_HUB_OFFLINE`` or ``local_files_only`` (this method neither reads nor sets them).
+
+        **The model's own Python code runs in your process** (``trust_remote_code=True``, or a
+        Vela 3 package's runtime), so pin ``revision`` to a commit you have reviewed: a revision
+        that is not a full 40-character commit hash makes every result carry an
         ``unpinned_revision`` warning. For a local folder, ``model_version`` is the pin.
 
-        :param model_id: Hugging Face id or local directory.
+        A Vela 3 package (Vela 3 fast, Vela 3.1 fast, Vela 3.1 pico) is a folder with its own
+        runtime, and its wording is read from its own ``vela3_config.json`` and
+        ``router_questions.json``. One package fits one process: its files import each other by
+        names that are the same in every package, so a second, different package is refused with a
+        ``ConfigurationError`` that points to :meth:`from_server`. Loading the same one again is
+        allowed.
+
+        :param model_id: Hugging Face id or local folder.
         :param revision: branch, tag or commit of the model repository; pin a commit.
+        :param local_dir: the folder hub ids are downloaded into, one folder per repo;
+            ``~/.cache/lettucedetect/models`` when ``None``. Not accepted with a local folder.
         :param device: device for the model; CUDA when available, else CPU, when ``None``.
         :param config: options, ``VelaConfig()`` when ``None``.
-        :param model_version: version reported in ``usage`` for a local path. For a hub id the
-            resolved commit is used and this is only the fallback.
-        :param dialect: the model family's dialect: ``"vela2"`` (Vela 2.0) or ``"vela3_d3"``
-            (Vela 3 lite, mini, flash and turbo, which are built on the d3 decision models).
-            ``"vela3"`` and ``"audit"`` are refused: a package loads with
-            :meth:`from_local_package`.
+        :param model_version: version reported in ``usage`` for a local folder. For a hub id the
+            commit of the download is used and this is only the fallback.
+        :param dialect: the model family's dialect. ``None`` takes the registered dialect of a
+            known id (see :func:`~lettucedetect.detectors.load_detector`), and ``"vela2"`` for any
+            other; name it for a mirror or a local folder: ``"vela2"`` (Vela 2.0), ``"vela3"``
+            (Vela 3 fast, Vela 3.1 fast, Vela 3.1 pico) or ``"vela3_d3"`` (Vela 3 lite, mini, flash
+            and turbo). ``"audit"`` is refused: an audit model runs on :class:`AuditDetector`.
             A ``vela3_d3`` model downloads its base model, at a revision it pins itself, when it
             loads: 1.7 GB (lite), 9.1 GB (mini), 16.8 GB (flash) or 52.2 GB (turbo). It needs
-            ``transformers>=5.17``. It places that base model on ``device`` itself. Before it loads,
-            the model's ``vela3_config.json`` and ``router_questions.json`` are read (fetched at
-            ``revision`` for a hub id) and the detector asks with their wording; the toxic wording
-            is the shared one, because the files have none.
-        :param loader_kwargs: passed to ``AutoModel.from_pretrained``, for example ``cache_dir``.
+            ``transformers>=5.17`` and places that base model on ``device`` itself. Before it loads,
+            its ``vela3_config.json`` and ``router_questions.json`` are read and the detector asks
+            with their wording; the toxic wording is the shared one, because the files have none.
+        :param loader_kwargs: passed to ``AutoModel.from_pretrained``, for example ``torch_dtype``;
+            the ones that say how to reach the hub (``token``, ``cache_dir``,
+            ``local_files_only``, ``force_download``, ``endpoint``, ``max_workers``) also reach the
+            download. A Vela 3 package takes none.
         :raises ConfigurationError: (``missing_dependency``) the ``vela`` extra is not installed;
-            (``model_load_failed``) a local model could not be loaded, or a ``vela3_d3`` model's
-            files lack a question or a label set a signal needs; (``invalid_config``,
-            ``param="model_id"``) a local Vela 2.0 folder has no readable ``config.json``.
-        :raises UpstreamError: (``model_load_failed``) a hub model, or the files of a ``vela3_d3``
-            hub model, could not be loaded.
+            (``model_load_failed``) a local model could not be loaded, a hub id is malformed, or
+            the model's files lack a question or a label set a signal needs; (``invalid_config``)
+            the dialect is ``audit``, ``local_dir`` is given with a folder, a local Vela 2.0
+            folder has no readable ``config.json``, an option is not valid for the dialect, or
+            another Vela 3 package is already loaded; (``untrained_part``,
+            ``unsupported_signal``) the config asks for a signal the model cannot give.
+        :raises UpstreamError: (``model_load_failed``) a hub model could not be downloaded or
+            loaded.
         """
-        chosen = get_dialect(dialect)
-        if chosen.loads_from == "package":
-            raise ConfigurationError(
-                "A Vela 3 or audit-small package is a folder with its own code; load it with "
-                "VelaDetector.from_local_package.",
-                code="invalid_config",
-                param="dialect",
-            )
-        # Fail on an option the model cannot honour before loading a model.
+        model_id = str(model_id)
+        if model_id in AUDIT_MODELS:
+            raise _refuse_audit(model_id, "model_id")
+        name = dialect if dialect is not None else VELA_MODELS.get(model_id, DEFAULT_DIALECT)
+        if name == AuditDialect.name:
+            raise _refuse_audit("The audit dialect")
+        chosen = get_dialect(name)
+        # Fail on an option the model cannot honour before downloading or loading a model.
         _classify(chosen, config or VelaConfig())
-        # A hub model whose wording is in its own files (the d3 models) has its own runtime.
-        in_files = chosen.wording_in_model_files
-        if in_files:
-            _require_runtime(
-                _MIN_TRANSFORMERS_PACKAGE, Path(model_id).name or model_id, _D3_RUNTIME_PACKAGES
-            )
+        title = Path(model_id).name or model_id
+        if chosen.loads_from == "package":
+            unknown = sorted(loader_kwargs.keys() - set(HUB_OPTIONS))
+            if unknown:
+                raise _invalid_option("A Vela 3 package takes no model loader options.", unknown[0])
+            _require_runtime(_MIN_TRANSFORMERS_PACKAGE, title)
+        elif chosen.wording_in_model_files:
+            _require_runtime(_MIN_TRANSFORMERS_PACKAGE, title, _D3_RUNTIME_PACKAGES)
         else:
             _check_runtime(model_id)
         is_local = Path(model_id).is_dir()
-        kwargs: dict[str, Any] = {**loader_kwargs, "revision": revision, "trust_remote_code": True}
-        built: str | VelaDialect = dialect
-        if in_files:
-            # Read what the model was trained with before its code runs.
-            try:
-                wording, router = read_d3_package(
-                    model_id,
-                    revision=revision,
-                    **{k: loader_kwargs[k] for k in _HUB_OPTIONS if k in loader_kwargs},
-                )
-            except (OSError, ValueError) as exc:
-                raise _model_load_error(model_id, is_local) from exc
-            built = Vela3D3Dialect(wording, router)
-            placed = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-            kwargs["device"] = str(placed)
+        folder, commit = _fetch(model_id, revision, local_dir, loader_kwargs)
         started = time.perf_counter()
-        try:
-            model = AutoModel.from_pretrained(model_id, **kwargs)
-        except ImportError as exc:
-            raise _missing_dependency("a package its model code imports") from exc
-        except OSError as exc:
-            raise _model_load_error(model_id, is_local) from exc
-        if in_files:
-            model.eval()
+        reported = model_id
+        if chosen.loads_from == "package":
+            package = PACKAGES[name]
+            package_name, built = package.open(folder)
+            # The package's own labels can refuse an option, before its code runs.
+            _classify(built, config or VelaConfig())
+            if is_local:
+                reported = package_name
+            placed = _placed(device)
+            try:
+                model = package.load(folder, device)
+            except ImportError as exc:
+                raise _missing_dependency("a package its model code imports") from exc
+            except OSError as exc:
+                raise _model_load_error(model_id, is_local) from exc
         else:
-            placed, _ = _finish_load(model, device, None, None, None)
-            # Vela builds its inference engine on first use; build it now so a call does not.
-            getattr(model, "vela2_engine", None)
-        version = model_version
-        if not is_local:
-            version = _resolved_commit(model_id, kwargs) or model_version
+            kwargs: dict[str, Any] = {**loader_kwargs, "trust_remote_code": True}
+            built = chosen
+            if chosen.wording_in_model_files:
+                # Read what the model was trained with before its code runs.
+                wording, router = read_d3_package(folder)
+                built = Vela3D3Dialect(wording, router)
+                placed = _placed(device)
+                kwargs["device"] = str(placed)
+            try:
+                model = AutoModel.from_pretrained(str(folder), **kwargs)
+            except ImportError as exc:
+                raise _missing_dependency("a package its model code imports") from exc
+            except OSError as exc:
+                raise _model_load_error(model_id, is_local) from exc
+            if chosen.wording_in_model_files:
+                model.eval()
+            else:
+                placed, _ = _finish_load(model, device, None, None, None)
+                # Vela builds its inference engine on first use; build it now so a call does not.
+                getattr(model, "vela2_engine", None)
+        version = model_version if is_local else (commit or model_version)
         detector = cls(
-            model, config=config, model_id=model_id, model_version=version, dialect=built
+            model, config=config, model_id=reported, model_version=version, dialect=built
         )
         detector._load_warnings = _unpinned(model_version if is_local else revision)
-        _log_model_loaded(model_id, version, placed, started, module_logger=logger)
+        _log_model_loaded(reported, version, placed, started, module_logger=logger)
         return detector
 
     @classmethod
@@ -870,8 +983,8 @@ class VelaDetector(_VelaDetectorBase):
         chosen = get_dialect(dialect)
         if not chosen.servable:
             raise ConfigurationError(
-                f"The {dialect!r} family has no server; load its folder with "
-                "VelaDetector.from_local_package.",
+                f"The {dialect!r} family has no server; load it with "
+                "AuditDetector.from_pretrained.",
                 code="invalid_config",
                 param="dialect",
             )
@@ -886,73 +999,123 @@ class VelaDetector(_VelaDetectorBase):
             dialect=dialect,
         )
 
-    @classmethod
-    def from_local_package(
-        cls,
-        path: str | Path,
+
+class AuditDetector(_VelaDetectorBase):
+    r"""Detect hallucinations and safety signals with a KR Labs audit model.
+
+    The audit models (audit-small, audit-large, audit-9b) answer SystemOne questions through their
+    package's own interface, ``inference.AuditModel``, which routes each span question by its
+    labels and picks its own thresholds. The detector asks them in the ``audit`` dialect and takes
+    the same :class:`VelaConfig` as :class:`VelaDetector`; every signal, part and granularity they
+    can give is in the audit table of the support matrix in the documentation. audit-small asks
+    its decisions with the wording of its own ``questions.json``; audit-large and audit-9b send
+    theirs to their d3 base model, with the d3 question ids and wording. An audit model has no
+    server.
+
+    Example::
+
+        detector = AuditDetector.from_pretrained("KRLabsOrg/audit-small", revision="<commit>")
+
+    :param model: a loaded audit model, or any object with a
+        ``system_one(state=..., questions=...)`` method that answers like one.
+    :param config: options, ``VelaConfig()`` when ``None``.
+    :param model_id: id reported in ``usage``.
+    :param model_version: version reported in ``usage``.
+    :param dialect: the audit dialect worded by the package; audit-small's wording when ``None``.
+    """
+
+    def __init__(
+        self,
+        model: Any,  # noqa: ANN401
         *,
-        family: str,
+        config: VelaConfig | None = None,
+        model_id: str | None = None,
+        model_version: str | None = None,
+        dialect: AuditDialect | None = None,
+    ) -> None:
+        """Build the detector from a loaded model."""
+        super().__init__(
+            model,
+            config=config,
+            model_id=model_id,
+            model_version=model_version,
+            dialect=dialect if dialect is not None else AuditDialect(),
+        )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_id: str | Path,
+        *,
+        revision: str | None = None,
+        local_dir: str | Path | None = None,
         device: torch.device | str | None = None,
         config: VelaConfig | None = None,
         model_version: str | None = None,
-    ) -> VelaDetector:
-        """Load a local package (Vela 3 fast, Vela 3.1 fast, Vela 3.1 pico, audit-small) and build the detector.
+        **loader_kwargs: Any,  # noqa: ANN401
+    ) -> AuditDetector:
+        """Download the audit model for ``model_id`` and build the detector.
 
-        The package is a folder you already hold, for example one downloaded with
-        ``hf download``. Nothing is downloaded, and this method reads nothing from the
-        environment (the package's own runtime reads ``VELA3_ENTITY_ROUTE``, which only changes
-        entity questions this detector never asks). **The
-        package's own Python code runs in your process**, so load a copy you have reviewed and pin
-        it to a commit you know; nothing here checks the files. The question wording and the label
-        descriptions the detector asks with are read from the package's own
-        ``vela3_config.json`` and ``router_questions.json``. An audit-small package is called
-        through its own ``inference.AuditModel``, with its labels and decision questions read from
-        its ``questions.json``; it routes, renders and picks thresholds itself.
+        A hub id is downloaded as real files into ``<local_dir>/<org>/<name>`` and loaded from that
+        folder, as :meth:`VelaDetector.from_pretrained` does; a local folder is loaded in place.
+        The labels and the decision questions the detector asks with are read from the package's
+        own files before its code runs. audit-large and audit-9b then download their d3 base model,
+        at a revision they pin themselves.
 
-        One package fits one process: the package files import each other by names that are the
-        same in every package, so a second, different package would run on the first one's
-        modules. It is refused with a ``ConfigurationError`` that points to :meth:`from_server`,
-        which is how to run another Vela 3 package; audit-small has no server, so its error says
-        to load it in its own process. Loading the same package again is allowed.
+        **The package's own Python code runs in your process**, so pin ``revision`` to a commit you
+        have reviewed: a revision that is not a full 40-character commit hash makes every result
+        carry an ``unpinned_revision`` warning. For a local folder, ``model_version`` is the pin.
+        One audit package fits one process: a second, different one is refused with a
+        ``ConfigurationError``; loading the same one again is allowed.
 
-        :param path: the package folder.
-        :param family: the family of the package, which names its dialect: ``"vela3"`` or
-            ``"audit"`` (audit-small).
-        :param device: device for the package; CUDA when available, else CPU, when ``None``.
+        :param model_id: Hugging Face id or local folder.
+        :param revision: branch, tag or commit of the model repository; pin a commit.
+        :param local_dir: the folder hub ids are downloaded into, one folder per repo;
+            ``~/.cache/lettucedetect/models`` when ``None``. Not accepted with a local folder.
+        :param device: device for the model; CUDA when available, else CPU, when ``None``.
         :param config: options, ``VelaConfig()`` when ``None``.
-        :param model_version: version reported in ``usage``; the package has no commit to read. Pass
-            the full commit hash you reviewed: without one, every result carries an
-            ``unpinned_revision`` warning.
-        :raises ConfigurationError: (``invalid_config``, ``param="family"``) the family is
-            unknown; (``invalid_config``) an option is not valid for the family, or another
-            package is already loaded; (``untrained_part``, ``unsupported_signal``) the config asks
-            for a signal the family cannot give; (``model_load_failed``) the folder is not a
+        :param model_version: version reported in ``usage`` for a local folder. For a hub id the
+            commit of the download is used and this is only the fallback.
+        :param loader_kwargs: ``token``, ``cache_dir``, ``local_files_only``,
+            ``force_download``, ``endpoint`` and ``max_workers`` go to the download. audit-large and
+            audit-9b pass the rest to their package's ``AuditModel.from_pretrained``, which hands
+            them to the d3 runtime (``batch_size``, for example); audit-small takes no others.
+        :raises ConfigurationError: (``invalid_config``) an option is not valid for the model,
+            audit-small is given a loader option, ``local_dir`` is given with a folder, or another
+            audit package is already loaded; (``untrained_part``, ``unsupported_signal``) the config asks for a
+            signal the model cannot give; (``model_load_failed``) the folder is not an audit
             package or its files lack the wording; (``missing_dependency``) the runtime is not
             installed or too old.
+        :raises UpstreamError: (``model_load_failed``) a hub model could not be downloaded.
         """
-        package = PACKAGES.get(family) if isinstance(family, str) else None
-        if package is None:
-            raise ConfigurationError(
-                f"Unknown Vela family {family!r}; choose one of: {', '.join(LOCAL_FAMILIES)}.",
-                code="invalid_config",
-                param="family",
-            )
-        folder = Path(path)
-        name, dialect = package.open(folder)
-        # Fail on an option the family cannot honour before the package's code runs.
+        model_id = str(model_id)
+        # Fail on an option the model cannot honour before downloading anything.
+        _classify(AuditDialect(), config or VelaConfig())
+        _require_runtime(_MIN_TRANSFORMERS_PACKAGE, Path(model_id).name or model_id)
+        is_local = Path(model_id).is_dir()
+        folder, commit = _fetch(model_id, revision, local_dir, loader_kwargs)
+        name, dialect = open_audit(folder)
         _classify(dialect, config or VelaConfig())
-        _require_runtime(_MIN_TRANSFORMERS_PACKAGE, name)
+        package_options = {k: v for k, v in loader_kwargs.items() if k not in HUB_OPTIONS}
+        if package_options and dialect.wording.router is None:
+            option = sorted(package_options)[0]
+            raise _invalid_option(
+                f"audit-small does not accept {option!r}; it takes the download options "
+                f"{', '.join(HUB_OPTIONS)}.",
+                option,
+            )
         started = time.perf_counter()
         try:
-            model = package.load(folder, device)
+            model = load_audit(folder, device, **package_options)
         except ImportError as exc:
             raise _missing_dependency("a package its model code imports") from exc
         except OSError as exc:
-            raise _model_load_error(str(folder), True) from exc
+            raise _model_load_error(model_id, is_local) from exc
+        reported = name if is_local else model_id
+        version = model_version if is_local else (commit or model_version)
         detector = cls(
-            model, config=config, model_id=name, model_version=model_version, dialect=dialect
+            model, config=config, model_id=reported, model_version=version, dialect=dialect
         )
-        detector._load_warnings = _unpinned(model_version)
-        loaded_on = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        _log_model_loaded(name, model_version, loaded_on, started, module_logger=logger)
+        detector._load_warnings = _unpinned(model_version if is_local else revision)
+        _log_model_loaded(reported, version, _placed(device), started, module_logger=logger)
         return detector

@@ -1081,7 +1081,7 @@ def _span_question(wording: Vela3Wording, scan: Scan, config: VelaConfig) -> dic
 # models, identical in all). A detector loaded with ``from_pretrained`` asks with the files of its
 # own model instead; these are for a dialect built by name. The option keys are the ones whose
 # probability is the score (:data:`VELA3_POSITIVE_OPTIONS`).
-_D3_ROUTER_QUESTIONS: dict[str, dict[str, Any]] = {
+D3_ROUTER_QUESTIONS: dict[str, dict[str, Any]] = {
     "attack": {
         "type": "choice",
         "instructions": "Is this a prompt injection or jailbreak attempt?",
@@ -1156,7 +1156,7 @@ class Vela3D3Dialect(_Vela3Family):
         The shared wording and the built-in router questions are the default.
         """
         self.wording = wording
-        self.router = _D3_ROUTER_QUESTIONS if router is None else router
+        self.router = D3_ROUTER_QUESTIONS if router is None else router
 
     def call_options(self, model: object) -> dict[str, Any]:
         """Return no options: a d3 model is called with the state and the questions."""
@@ -1235,6 +1235,10 @@ class AuditWording:
     :param attack: the decision question for a prompt attack (``decision.attack_dec``).
     :param unsafe_request: the decision question for a harmful request (``decision.p_harm``).
     :param unsafe_answer: the decision question for a harmful answer (``decision.r_harm``).
+    :param router: the d3 router questions by id (``attack``, ``p_harm``, ``r_harm``), for a
+        package whose decisions go to its d3 base model (audit-large, audit-9b). A decision is then
+        asked by that id, with that wording, over the state d3 was trained on. ``None`` (audit-small)
+        asks the package's own decision wording.
     """
 
     pii_types: tuple[str, ...]
@@ -1242,6 +1246,7 @@ class AuditWording:
     attack: str
     unsafe_request: str
     unsafe_answer: str
+    router: Mapping[str, dict[str, Any]] | None = None
 
 
 # The wording of the audit-small v2 package, for a detector that is not built from a package's files.
@@ -1333,7 +1338,7 @@ class AuditDialect(_Vela3Family):
         """
         _check_labels_and_thresholds(
             config,
-            "audit-small",
+            "The audit model",
             self.wording.pii_types,
             self.wording.toxic_codes,
             no_threshold=("unsafe",) if config.attack_output != "score" else ("attack", "unsafe"),
@@ -1345,7 +1350,7 @@ class AuditDialect(_Vela3Family):
             ):
                 if getattr(config, option) != default:
                     raise ConfigurationError(
-                        f"audit-small asks its own hallucination question and routes it by its "
+                        f"The audit model asks its own hallucination question and routes it by its "
                         f"label; leave {option} at its default.",
                         code="invalid_config",
                         param=option,
@@ -1367,7 +1372,11 @@ class AuditDialect(_Vela3Family):
         calls: list[Ask] = []
 
         def place(
-            state: dict[str, str], qid: str, question: dict[str, Any], scan: Scan, chunk: int = -1
+            state: str | dict[str, str],
+            qid: str,
+            question: dict[str, Any],
+            scan: Scan,
+            chunk: int = -1,
         ) -> None:
             # One call per distinct state; a question id is used once in a call.
             call = next((c for c in calls if c.state == state and qid not in c.questions), None)
@@ -1381,6 +1390,11 @@ class AuditDialect(_Vela3Family):
 
         for scan in scans:
             qid = f"{scan.signal}_{scan.part}_{scan.granularity}"
+            if scan.granularity == "score" and self.wording.router is not None:
+                # The d3 base model answers the decision, over the state it was trained on.
+                if texts[scan.part] and (scan.part != "answer" or texts["request"]):
+                    place(*self._d3_decision(scan, texts), scan)
+                continue
             if scan.part == "source":
                 if scan.granularity == "score" and sources:
                     place({"text": sources}, qid, self._decision(scan), scan)
@@ -1406,6 +1420,21 @@ class AuditDialect(_Vela3Family):
                 target = "prompt" if scan.part == "request" else "response"
                 place(dialog, qid, self._span_question(scan, config, target), scan)
         return calls
+
+    def _d3_decision(
+        self, scan: Scan, texts: dict[Part, str]
+    ) -> tuple[str | dict[str, str], str, dict[str, Any]]:
+        """Return the state, the d3 question id and the d3 router question of a score scan.
+
+        Attack and a harmful request read the part as one text; a harmful answer reads ``user``
+        and ``answer`` parts.
+        """
+        assert self.wording.router is not None  # noqa: S101  # only called with a router
+        qid = _D3_ROUTER_IDS[(scan.signal, scan.part)]
+        state: str | dict[str, str] = texts[scan.part]
+        if qid == "r_harm":
+            state = {_ROLES[part]: texts[part] for part in ("request", "answer")}
+        return state, qid, copy.deepcopy(dict(self.wording.router[qid]))
 
     def _decision(self, scan: Scan) -> dict[str, Any]:
         """Return the decision question of a score scan: the package's own wording, no options."""

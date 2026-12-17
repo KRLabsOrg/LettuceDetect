@@ -38,7 +38,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from lettucedetect.detectors import VelaConfig, VelaDetector
+from lettucedetect.detectors import AuditDetector, VelaConfig, VelaDetector
 from lettucedetect.detectors.types import (
     DetectedSpan,
     DetectRequest,
@@ -53,10 +53,8 @@ from lettucedetect.detectors.vela_dialects import (
     AuditDialect,
     Granularity,
     Scan,
-    Vela3Dialect,
     get_dialect,
 )
-from lettucedetect.detectors.vela_package import read_audit_package, read_package
 from scripts.safety_pilot.sample import DEFAULT_OUT
 from scripts.safety_pilot.score import (
     PilotSpan,
@@ -511,23 +509,27 @@ def _line(name: str, group: str, signal: str, part: str, body: str, seconds: flo
 
 def _load(
     name: str, model: Model, config: VelaConfig, device: str, package: Path | None
-) -> tuple[VelaDetector, Any]:
-    """Load the model for the first job; return its detector and the dialect to reuse."""
-    if package is None:
-        detector = VelaDetector.from_pretrained(
-            model.hub_id, device=device, config=config, dialect=model.dialect
+) -> tuple[VelaDetector | AuditDetector, Any]:
+    """Load the model for the first job; return its detector and the dialect to reuse.
+
+    The dialect is the loaded detector's own: a package's is worded by its own files, so the jobs
+    that follow ask with the same wording.
+    """
+    source: str | Path = model.hub_id if package is None else package
+    version = None
+    if package is not None and re.fullmatch(r"[0-9a-f]{40}", package.name):
+        version = package.name
+    if model.dialect == AuditDialect.name:
+        detector: VelaDetector | AuditDetector = AuditDetector.from_pretrained(
+            source, device=device, config=config, model_version=version
         )
-        print(f"{name:<12} loaded {model.hub_id} at commit {detector.model_version}")
-        return detector, model.dialect
-    # The package's own files hold its wording; the jobs that follow ask with the same.
-    version = package.name if re.fullmatch(r"[0-9a-f]{40}", package.name) else None
-    detector = VelaDetector.from_local_package(
-        package, family=model.dialect, device=device, config=config, model_version=version
-    )
-    print(f"{name:<12} loaded {model.hub_id} from {package.name}")
-    if model.dialect == "audit":
-        return detector, AuditDialect(read_audit_package(package)[1])
-    return detector, Vela3Dialect(read_package(package)[1])
+    else:
+        detector = VelaDetector.from_pretrained(
+            source, device=device, config=config, model_version=version, dialect=model.dialect
+        )
+    where = f"at commit {detector.model_version}" if package is None else f"from {package.name}"
+    print(f"{name:<12} loaded {model.hub_id} {where}")
+    return detector, detector._dialect
 
 
 def run_model(
@@ -540,7 +542,7 @@ def run_model(
 ) -> None:
     """Score one model on every group of the pilot and print the aggregates."""
     predictions: list[dict[str, Any]] = []
-    loaded: VelaDetector | None = None
+    loaded: VelaDetector | AuditDetector | None = None
     dialect: Any = model.dialect
     for (group, signal, part, granularity), job_rows in cells(rows).items():
         if not supports(model, signal, part, granularity):
@@ -552,7 +554,7 @@ def run_model(
             detector, dialect = _load(name, model, config, device, package)
             loaded = detector
         else:  # the same loaded model, asked another question
-            detector = VelaDetector(
+            detector = type(loaded)(
                 loaded.model,
                 config=config,
                 model_id=loaded.model_id,

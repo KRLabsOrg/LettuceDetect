@@ -1,4 +1,9 @@
-"""Load a local Vela 3 package: its wording from its own files, its runtime from its own code.
+"""Fetch a Vela or audit model's folder, and load a package's wording and runtime.
+
+A package's wording comes from its own files and its runtime from its own code.
+
+Every model follows one loading rule: a hub id is downloaded as real files (not the symlinked hub
+cache) into a folder of its own under ``local_dir``, and the model is loaded from that folder.
 
 A Vela 3 package (Vela 3 fast, Vela 3.1 fast, Vela 3.1 pico) is a folder. Its runtime,
 ``vela3_encoder.Vela3Encoder``, imports the folder's other Python files by bare module name, and
@@ -6,8 +11,8 @@ those names are the same in every package with different code behind them. Pytho
 per name, so a second, different package in a process would silently run on the first one's
 modules. It is refused here instead, and the caller is pointed to a server for the second.
 
-Nothing here downloads, reads the environment or writes a file. What does run is the package's own
-Python code, so load a copy you have reviewed.
+Apart from :func:`download_model`, nothing here downloads, reads the environment or writes a file.
+What does run is the package's own Python code, so load a copy you have reviewed.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ import contextlib
 import importlib
 import importlib.util
 import json
+import re
 import sys
 import threading
 from collections.abc import Callable
@@ -23,10 +29,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from huggingface_hub import hf_hub_download
+from huggingface_hub import snapshot_download
+from huggingface_hub.utils import validate_repo_id
 
 from lettucedetect.detectors.errors import ConfigurationError
 from lettucedetect.detectors.vela_dialects import (
+    D3_ROUTER_QUESTIONS,
+    DEFAULT_AUDIT_WORDING,
     DEFAULT_VELA3_WORDING,
     VELA3_POSITIVE_OPTIONS,
     AuditDialect,
@@ -38,15 +47,98 @@ from lettucedetect.detectors.vela_dialects import (
 )
 
 __all__ = [
-    "LOCAL_FAMILIES",
+    "DEFAULT_MODELS_DIR",
+    "HUB_OPTIONS",
     "PACKAGES",
     "Package",
+    "download_model",
     "load_audit",
     "load_runtime",
+    "open_audit",
+    "read_audit_adapters_package",
     "read_audit_package",
     "read_d3_package",
     "read_package",
 ]
+
+# Where a hub id is downloaded when the caller gives no ``local_dir``: one folder per repo.
+DEFAULT_MODELS_DIR = Path.home() / ".cache" / "lettucedetect" / "models"
+# The options of a download that also say where and how to fetch from the hub.
+HUB_OPTIONS = (
+    "token",
+    "cache_dir",
+    "local_files_only",
+    "force_download",
+    "endpoint",
+    "max_workers",
+)
+_COMMIT = re.compile(r"[0-9a-f]{40}", re.IGNORECASE)
+
+
+def _downloaded_commit(folder: Path) -> str | None:
+    """Return the commit the files of ``folder`` were last downloaded at, ``None`` if unknown.
+
+    The hub records, for every file it writes into a ``local_dir``, the commit and the time in
+    ``.cache/huggingface/download/<file>.metadata``. The latest is the commit of the last download.
+    """
+    latest: tuple[float, str] | None = None
+    for record in (folder / ".cache" / "huggingface" / "download").rglob("*.metadata"):
+        try:
+            commit, _, when = record.read_text(encoding="utf-8").splitlines()[:3]
+            stamp = float(when)
+        except (OSError, ValueError):
+            continue
+        if _COMMIT.fullmatch(commit.strip()) and (latest is None or stamp > latest[0]):
+            latest = (stamp, commit.strip())
+    return latest[1] if latest else None
+
+
+def download_model(
+    model_id: str,
+    *,
+    revision: str | None = None,
+    local_dir: str | Path | None = None,
+    **hub_options: Any,  # noqa: ANN401
+) -> tuple[Path, str | None]:
+    """Return the folder a model loads from, and the commit it holds for a hub id.
+
+    A folder is used in place. A hub id is downloaded as real files, not links into the hub cache,
+    into ``<local_dir>/<org>/<name>``; a folder already there is brought up to date and reused,
+    and the hub fetches only what changed.
+
+    :param model_id: a model folder or a Hugging Face model id.
+    :param revision: the revision to download; pin a full commit hash.
+    :param local_dir: the folder the repos are downloaded into; :data:`DEFAULT_MODELS_DIR`
+        when ``None``.
+    :param hub_options: passed to the download, from :data:`HUB_OPTIONS`.
+    :return: the folder, and the commit of the download (``None`` for a folder, or when it cannot
+        be read).
+    :raises ConfigurationError: (``invalid_config``, ``param="local_dir"``) ``local_dir`` is given
+        with a folder.
+    :raises ValueError: ``model_id`` is neither a folder nor a valid hub id.
+    :raises OSError: the download failed.
+    """
+    folder = Path(model_id)
+    if folder.is_dir():
+        if local_dir is not None:
+            raise ConfigurationError(
+                "local_dir is where a hub id is downloaded to; model_id is already a folder, "
+                "so leave local_dir out.",
+                code="invalid_config",
+                param="local_dir",
+            )
+        return folder, None
+    validate_repo_id(model_id)
+    target = Path(local_dir if local_dir is not None else DEFAULT_MODELS_DIR).joinpath(
+        *model_id.split("/")
+    )
+    target.mkdir(parents=True, exist_ok=True)
+    path = Path(
+        snapshot_download(model_id, revision=revision, local_dir=str(target), **hub_options)
+    )
+    pinned = revision if revision is not None and _COMMIT.fullmatch(revision) else None
+    return path, pinned or _downloaded_commit(path)
+
 
 # The Python files of a package that import each other by bare module name.
 _BARE_MODULES = ("vela3_encoder", "vela3_schema", "ub_d3_common", "render31", "pico_schema")
@@ -161,7 +253,6 @@ _D3_ROUTER = {
     "p_harm": VELA3_POSITIVE_OPTIONS[("unsafe", "request")],
     "r_harm": VELA3_POSITIVE_OPTIONS[("unsafe", "answer")],
 }
-_D3_FILES = ("vela3_config.json", "router_questions.json")
 
 
 def _d3_router_question(trained: dict[str, Any], qid: str) -> dict[str, Any]:
@@ -186,37 +277,17 @@ def _d3_router_question(trained: dict[str, Any], qid: str) -> dict[str, Any]:
     return {"type": "choice", "instructions": instructions, "criteria": dict(criteria)}
 
 
-def read_d3_package(
-    model_id: str,
-    *,
-    revision: str | None = None,
-    **hub_options: Any,  # noqa: ANN401
-) -> tuple[Vela3Wording, dict[str, dict[str, Any]]]:
+def read_d3_package(folder: Path) -> tuple[Vela3Wording, dict[str, dict[str, Any]]]:
     """Return the wording and the router questions of a d3 model, read from its own files.
 
-    A folder is read in place. For a hub id the two small files, ``vela3_config.json`` and
-    ``router_questions.json``, are fetched at ``revision`` into the Hugging Face cache, so the
-    model that loads next finds them there. A d3 package has no toxic schema; the toxic wording is
-    the shared one.
+    A d3 package has no toxic schema; the toxic wording is the shared one.
 
-    :param model_id: a model folder or a Hugging Face model id.
-    :param revision: the revision to read for a hub id.
-    :param hub_options: passed to ``hf_hub_download`` for a hub id, for example ``token``,
-        ``cache_dir`` or ``local_files_only``.
+    :param folder: the model folder.
     :return: the span wording, and the router questions by the id that switches the decision
         adapter on (``attack``, ``p_harm``, ``r_harm``).
-    :raises ConfigurationError: (``model_load_failed``) a file lacks a question or a label set that
-        a signal needs.
-    :raises OSError: a hub file cannot be fetched.
-    :raises ValueError: ``model_id`` is neither a folder nor a valid hub id.
+    :raises ConfigurationError: (``model_load_failed``) a file is missing, or lacks a question or a
+        label set that a signal needs.
     """
-    folder = Path(model_id)
-    if not folder.is_dir():
-        paths = [
-            Path(hf_hub_download(model_id, name, revision=revision, **hub_options))
-            for name in _D3_FILES
-        ]
-        folder = paths[0].parent
     config = _read_json(folder, "vela3_config.json")
     trained = _read_json(folder, "router_questions.json").get("trained_questions")
     if not isinstance(trained, dict):
@@ -234,7 +305,7 @@ def read_d3_package(
 
 
 _SERVE_IT = "Serve this package and call it with VelaDetector.from_server instead."
-_OWN_PROCESS = "audit-small has no server: load it in its own process instead."
+_OWN_PROCESS = "An audit model has no server: load it in its own process instead."
 
 
 def _refuse_a_second_package(
@@ -248,12 +319,17 @@ def _refuse_a_second_package(
     for name in modules:
         file = getattr(sys.modules.get(name), "__file__", None)
         if file and Path(file).parent.resolve() != here:
-            raise ConfigurationError(
-                "Another Vela package is already loaded in this process, and two packages cannot "
-                f"share one: their modules have the same names. {way_out}",
-                code="invalid_config",
-                param="path",
-            )
+            raise _second_package(way_out)
+
+
+def _second_package(way_out: str) -> ConfigurationError:
+    """Build the error for a second, different package in one process."""
+    return ConfigurationError(
+        "Another Vela package is already loaded in this process, and two packages cannot "
+        f"share one: their modules have the same names. {way_out}",
+        code="invalid_config",
+        param="model_id",
+    )
 
 
 def load_runtime(folder: Path, device: object | None = None) -> Any:  # noqa: ANN401
@@ -339,33 +415,92 @@ def read_audit_package(folder: Path) -> tuple[str, AuditWording]:
     )
 
 
-def load_audit(folder: Path, device: object | None = None) -> Any:  # noqa: ANN401
+# What an audit-large or audit-9b package needs: its public interface, its adapters' map and its
+# thresholds. Its decisions go to its d3 base model, so it holds no decision wording of its own.
+_AUDIT_ADAPTERS_FILES = ("inference.py", "task_map.json", "thresholds.json")
+# The thresholds the package picks for the span questions the audit dialect asks.
+_AUDIT_ADAPTERS_THRESHOLDS = ("halu", "safety_P", "safety_R", "attack", "pii")
+
+
+def read_audit_adapters_package(folder: Path) -> tuple[str, AuditWording]:
+    """Return the name and the wording of an audit-large or audit-9b package in ``folder``.
+
+    The package routes span questions by their labels as audit-small does, so its span questions
+    are audit-small's. Its decision questions go to its d3 base model, so they are the d3 router
+    questions, by their ids and with their wording. It reads its own ``thresholds.json``, which
+    must hold a threshold for each span question the dialect asks.
+
+    :param folder: the package folder.
+    :return: the package's name (``task_map.json``) and its wording.
+    :raises ConfigurationError: (``model_load_failed``) ``folder`` is not a folder, a file is
+        missing or unreadable, or the thresholds lack a span question's.
+    """
+    if not folder.is_dir():
+        raise _not_a_package("it is not a folder")
+    for file in _AUDIT_ADAPTERS_FILES:
+        if not (folder / file).is_file():
+            raise _not_a_package(f"{file} is missing")
+    name = _read_json(folder, "task_map.json").get("model")
+    if not isinstance(name, str) or not name:
+        raise _not_a_package("task_map.json has no model name")
+    thresholds = _read_json(folder, "thresholds.json")
+    for key in _AUDIT_ADAPTERS_THRESHOLDS:
+        value = thresholds.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise _not_a_package(f"thresholds.json has no number for {key!r}")
+    return name, AuditWording(
+        pii_types=DEFAULT_AUDIT_WORDING.pii_types,
+        toxic_codes=DEFAULT_AUDIT_WORDING.toxic_codes,
+        attack=D3_ROUTER_QUESTIONS["attack"]["instructions"],
+        unsafe_request=D3_ROUTER_QUESTIONS["p_harm"]["instructions"],
+        unsafe_answer=D3_ROUTER_QUESTIONS["r_harm"]["instructions"],
+        router=D3_ROUTER_QUESTIONS,
+    )
+
+
+def open_audit(folder: Path) -> tuple[str, AuditDialect]:
+    """Read an audit package's name and build its dialect with the package's wording.
+
+    An audit-small package holds its wording in ``questions.json``; a package without one is read
+    as audit-large or audit-9b.
+
+    :param folder: the package folder.
+    :return: the package's model name and its dialect.
+    :raises ConfigurationError: (``model_load_failed``) the folder is not an audit package or its
+        files lack the wording.
+    """
+    if (folder / "questions.json").is_file():
+        name, wording = read_audit_package(folder)
+    else:
+        name, wording = read_audit_adapters_package(folder)
+    return name, AuditDialect(wording)
+
+
+def load_audit(folder: Path, device: object | None = None, **options: Any) -> Any:  # noqa: ANN401
     """Load the package's ``inference.AuditModel`` from ``folder``.
 
     The package's ``inference.py`` is run from its file under a private module name, so a module of
     yours called ``inference`` is neither used nor shadowed. This runs the package's own Python
-    code.
+    code. One audit package fits one process, as one Vela 3 package does.
 
     :param folder: the package folder.
     :param device: passed to the package as text; its own default (CUDA if there is one, else
         CPU) when ``None``.
+    :param options: passed to the package's ``AuditModel.from_pretrained``.
     :raises ConfigurationError: (``invalid_config``) another package's modules are loaded.
     :raises ImportError: the package's code imports something that is not installed.
     :raises OSError: a file of the package cannot be read.
     """
     here = folder.resolve()
     with _load_lock:
-        _refuse_a_second_package(folder, _OWN_PROCESS)
+        # audit-small runs on the bare-named Vela 3 runtime; audit-large and audit-9b do not.
+        if (folder / "vela3_encoder.py").is_file():
+            _refuse_a_second_package(folder, _OWN_PROCESS)
         loaded = sys.modules.get(_AUDIT_MODULE)
         if loaded is not None and (
             loaded.__file__ is None or Path(loaded.__file__).parent.resolve() != here
         ):
-            raise ConfigurationError(
-                "Another audit-small package is already loaded in this process, and two packages "
-                "cannot share one. Load the other in its own process.",
-                code="invalid_config",
-                param="path",
-            )
+            raise _second_package(_OWN_PROCESS)
         spec = importlib.util.spec_from_file_location(_AUDIT_MODULE, here / "inference.py")
         if spec is None or spec.loader is None:
             raise _not_a_package("inference.py cannot be loaded")
@@ -377,7 +512,7 @@ def load_audit(folder: Path, device: object | None = None) -> Any:  # noqa: ANN4
                 spec.loader.exec_module(loaded)
                 sys.modules[_AUDIT_MODULE] = loaded
             return loaded.AuditModel.from_pretrained(
-                str(here), **({} if device is None else {"device": str(device)})
+                str(here), **options, **({} if device is None else {"device": str(device)})
             )
         finally:
             if not was_on_path:
@@ -390,12 +525,6 @@ def _open_vela3(folder: Path) -> tuple[str, VelaDialect]:
     """Read a Vela 3 package's name and build its dialect with the package's wording."""
     name, wording = read_package(folder)
     return name, Vela3Dialect(wording)
-
-
-def _open_audit(folder: Path) -> tuple[str, VelaDialect]:
-    """Read an audit-small package's name and build its dialect with the package's wording."""
-    name, wording = read_audit_package(folder)
-    return name, AuditDialect(wording)
 
 
 @dataclass(frozen=True)
@@ -414,6 +543,5 @@ class Package:
 # The families a local package can belong to, by the name of the dialect that talks to them.
 PACKAGES: dict[str, Package] = {
     Vela3Dialect.name: Package(_open_vela3, load_runtime),
-    AuditDialect.name: Package(_open_audit, load_audit),
+    AuditDialect.name: Package(open_audit, load_audit),
 }
-LOCAL_FAMILIES = tuple(PACKAGES)

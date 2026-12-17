@@ -119,7 +119,7 @@ detector = HallucinationDetector(method="rag_fact_checker", model_path="gpt-4o-m
 
 **How it works:** The question and the sources go to Vela as one context, in the format it was trained on (`User request: <question>` followed by the sources). An input over the 8,192-token window is cut, and the result carries the `input_truncated` warning instead of failing.
 
-Run the model in-process. Its code ships in the model repository and runs with `trust_remote_code=True`, so pin `revision` to a full commit hash you have reviewed. A model not pinned to a commit, a local folder whose `model_version` is not one, and a local Vela 3 or audit-small package loaded without a `model_version` that is a commit, make every result carry the `unpinned_revision` warning:
+Run the model in-process. Its code ships in the model repository and runs with `trust_remote_code=True`, so pin `revision` to a full commit hash you have reviewed. A model not pinned to a commit, a local folder whose `model_version` is not one, and a local Vela 3 or audit package folder loaded without a `model_version` that is a commit, make every result carry the `unpinned_revision` warning:
 
 ```python
 from lettucedetect.detectors import Chunk, SourcesInput, VelaDetector
@@ -134,6 +134,25 @@ result = detector.detect(
     min_score=0.5,
 )
 ```
+
+**Loading.** Every Vela and audit model loads by one rule. `from_pretrained` downloads a hub id as real files, not links into the Hugging Face cache, into a folder of its own, `<local_dir>/<org>/<name>`, and loads the model from that folder. `local_dir` defaults to `~/.cache/lettucedetect/models`; a folder already there is brought up to date and reused, so a model is downloaded once. `model_version` in `usage` is the commit of the download. A local folder is loaded in place, and `local_dir` is refused with it. The options that say how to reach the hub (`token`, `cache_dir`, `local_files_only`, `force_download`, `endpoint`, `max_workers`) go to the download; downloading needs the network unless you set `HF_HUB_OFFLINE` or `local_files_only`.
+
+The registry knows every Vela and audit id, so `load_detector` builds them with the right dialect:
+
+```python
+from lettucedetect.detectors import load_detector
+
+detector = load_detector("vllm-sr/vela3-lite", revision="<commit>", signals=("pii", "attack"))
+```
+
+| Model ids | Detector | Dialect |
+|---|---|---|
+| `vllm-sr/Vela-2.0-0.3B`, `-0.8B`, `-4B`, `-9B` | `VelaDetector` | `vela2` |
+| `vllm-sr/vela3-fast`, `vela3.1-fast`, `vela3.1-pico-150m` | `VelaDetector` | `vela3` |
+| `vllm-sr/vela3-lite`, `vela3-mini`, `vela3-flash`, `vela3-turbo` | `VelaDetector` | `vela3_d3` |
+| `KRLabsOrg/audit-small`, `audit-large`, `audit-9b` | `AuditDetector` | `audit` |
+
+`load_detector` passes on `revision`, `local_dir`, `device`, `model_version`, the `VelaConfig` fields (or `config`) and the loader options, and refuses `client` and `dialect`. `VelaDetector.from_pretrained` takes the registered dialect of a known id too; for a mirror or a local folder, name it with `dialect=` (`"vela2"` when you do not). A server is not in the registry.
 
 Or call a SystemOne server (`POST /v1/systemone`), such as the `vela2_serve.py` script in the model repository. The URL and the key come from the caller; nothing is read from the environment:
 
@@ -185,7 +204,7 @@ Every span says which `signal` it belongs to and which `part` its offsets index:
 
 **Support matrix.** Each cell is *trained* (the model was trained and documented for it), *untrained* (the model answers, but nobody trained or evaluated it for that part) or *unsupported*. An unsupported combination raises `ConfigurationError` (`unsupported_signal`) when the detector is built. An untrained one raises it too (`untrained_part`), unless you set `allow_untrained=True`; then every result carries a warning with the code `untrained_part` that names the signal and the part, and its scores are zero-shot. A signal whose part is blank (a request with no text, an answer of spaces) is not asked, and every result says so with a `part_empty` warning that names the signal and the blank part, so an unchecked part is never read as a clean one. An answer score that is read with its request (unsafe over the answer on audit-small) is skipped when the request is blank, and its warning names the request. Hallucination is left out of this: a blank answer returns no spans without a warning, as before.
 
-There is one table per model family, under the name of its dialect (the `dialect` or `family` you load it with), and each starts with the models it covers.
+There is one table per model family, under the name of its dialect (the one the registry gives its id, or the `dialect` you load a folder with), and each starts with the models it covers.
 
 **`vela2`**: Vela 2.0 0.3B, 0.8B, 4B and 9B.
 
@@ -203,7 +222,7 @@ There is one table per model family, under the name of its dialect (the `dialect
 | unsafe | request | request score | trained |
 | unsafe | answer | request score | unsupported |
 
-**`vela3`**: Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico, the local packages.
+**`vela3`**: Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico, the packages.
 
 | Signal | Part | Granularity | Cell |
 |---|---|---|---|
@@ -235,7 +254,7 @@ There is one table per model family, under the name of its dialect (the `dialect
 | unsafe | request | request score | trained |
 | unsafe | answer | request score | trained |
 
-**`audit`**: audit-small.
+**`audit`**: audit-small, audit-large and audit-9b.
 
 | Signal | Part | Granularity | Cell |
 |---|---|---|---|
@@ -272,9 +291,9 @@ print(result.scores)  # {"attack": 0.99, "unsafe": 0.49}: one probability per si
 
 Attack over sources is the indirect-injection check: a retrieved document or tool output that tells the model what to do. It is untrained on Vela 2.0, so it needs `allow_untrained=True`, and then `scores` carries `attack:source`, one score over all the non-blank chunks joined together, and every result carries the `untrained_part` warning. The key is absent when there is nothing to scan: a prompt request, no sources, or only blank ones. Vela reads a request in one sequence, so a part you ask about is not read in isolation: an injection in a source can raise the `attack` score of the request when both are asked in one call. Ask the request and the sources in separate detectors when the two scores must be independent. Hallucination reads the sources together with the question, so with hallucination asked as well the `attack:source` score covers the question too.
 
-### Vela 3 local packages
+### Vela 3 packages
 
-Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico are [packages](https://huggingface.co/vllm-sr), not hub models: a folder with a Python runtime, its weights and its own wording files. Load one from a folder you already hold, into the same detector, and ask every signal:
+Vela 3 fast, Vela 3.1 fast and Vela 3.1 pico are [packages](https://huggingface.co/vllm-sr), not model-library models: a folder with a Python runtime, its weights and its own wording files. Load one by its id, which downloads the folder, or from a folder you already hold, into the same detector, and ask every signal:
 
 ```python
 from lettucedetect.detectors import VelaConfig, VelaDetector
@@ -283,10 +302,11 @@ config = VelaConfig(
     signals=("hallucination", "pii", "toxic", "attack", "unsafe"),
     parts={"unsafe": ("request", "answer")},
 )
-detector = VelaDetector.from_local_package("path/to/vela3.1-fast", family="vela3", config=config)
+detector = VelaDetector.from_pretrained("vllm-sr/vela3.1-fast", revision="<commit>", config=config)
+# or a folder you hold: VelaDetector.from_pretrained("path/to/vela3.1-fast", dialect="vela3")
 ```
 
-`family` names the dialect: `"vela3"` here, and `"audit"` for [audit-small](#audit-small). A Vela 3 package is not a hub model: `from_pretrained(dialect="vela3")` is refused. **The package's own Python code runs in your process**, so load a copy you have reviewed and keep it at a commit you know; nothing checks the files. `from_local_package` downloads nothing, and LettuceDetect reads no environment variable for it (the package's own runtime reads `VELA3_ENTITY_ROUTE`, which only changes the entity questions this detector never asks). It needs `transformers>=5.17` and the `vela` extra, and raises `ConfigurationError` (`missing_dependency`) otherwise.
+The registered ids take the `vela3` dialect themselves; a folder names it. **The package's own Python code runs in your process**, so pin `revision` to a commit you have reviewed (for a folder, keep it at a commit you know and pass it as `model_version`); nothing checks the files. A folder is loaded in place and nothing is downloaded, and LettuceDetect reads no environment variable for it (the package's own runtime reads `VELA3_ENTITY_ROUTE`, which only changes the entity questions this detector never asks). It needs `transformers>=5.17` and the `vela` extra, and raises `ConfigurationError` (`missing_dependency`) otherwise.
 
 **Wording.** The question and the label descriptions come from the package's own `vela3_config.json` (`span.schemas`: 17 personal-data types, 47 toxic labels, and the hallucination question, which is asked unless `VelaConfig.instructions` or `criteria` set another) and `router_questions.json` (the attack, harmful-request and harmful-answer questions). The packages ship the same wording today, and a package whose files lack it is rejected (`model_load_failed`).
 
@@ -302,7 +322,7 @@ detector = VelaDetector.from_local_package("path/to/vela3.1-fast", family="vela3
 
 ### Vela 3 over a server
 
-A Vela 3 package ships `vela3_server.py`, a standard-library HTTP server that loads the package through its own runtime and answers `POST /v1/systemone`. Serving the package is also how a second, different package runs next to the first one. Call it with the `vela3` dialect; it is the same detector, with the same state, signals and errors as a local package. The wording is the one the packages share, since a server cannot hand over a package's files; a package whose files word a question differently needs `from_local_package`:
+A Vela 3 package ships `vela3_server.py`, a standard-library HTTP server that loads the package through its own runtime and answers `POST /v1/systemone`. Serving the package is also how a second, different package runs next to the first one. Call it with the `vela3` dialect; it is the same detector, with the same state, signals and errors as a local package. The wording is the one the packages share, since a server cannot hand over a package's files; a package whose files word a question differently needs `from_pretrained`:
 
 ```python
 detector = VelaDetector.from_server(
@@ -318,7 +338,7 @@ detector = VelaDetector.from_server(
 
 ### Vela 3 on d3: lite, mini, flash and turbo
 
-Vela 3 lite (0.8B), mini (4B), flash (9B) and turbo (27B) are built on the d3 decision models. Unlike the local packages they are model-library models: they load with `from_pretrained` and remote code, like Vela 2.0, with the `vela3_d3` dialect, and ask every signal:
+Vela 3 lite (0.8B), mini (4B), flash (9B) and turbo (27B) are built on the d3 decision models. Unlike the local packages they are model-library models: they load with `from_pretrained` and remote code, like Vela 2.0, with the `vela3_d3` dialect (the registered ids take it themselves; a mirror or a folder names it), and ask every signal:
 
 ```python
 from lettucedetect.detectors import VelaConfig, VelaDetector
@@ -327,16 +347,14 @@ config = VelaConfig(
     signals=("hallucination", "pii", "toxic", "attack", "unsafe"),
     parts={"unsafe": ("request", "answer")},
 )
-detector = VelaDetector.from_pretrained(
-    "vllm-sr/vela3-lite", revision="<commit>", dialect="vela3_d3", config=config
-)
+detector = VelaDetector.from_pretrained("vllm-sr/vela3-lite", revision="<commit>", config=config)
 ```
 
 **Loading.** The model's code runs in your process (`trust_remote_code=True`), so pin `revision` to a full commit hash you have reviewed; without one every result carries the `unpinned_revision` warning. Loading downloads the model's base model at a revision the model pins itself: 1.7 GB (lite), 9.1 GB (mini), 16.8 GB (flash) and 52.2 GB (turbo), plus 0.2, 1.1, 4.0 and 6.2 GB of adapters. It needs `transformers>=5.17` and `accelerate`, which `lettucedetect[vela]` installs, and raises `ConfigurationError` (`missing_dependency`) otherwise, before anything is downloaded. The model places its base model on `device` itself (CUDA when there is one, else CPU), and the detector does not move it. `from_pretrained` rejects an option the dialect cannot honour before it loads.
 
 **What is sent.** The model takes a state that is one text or an object of free-named text parts. The dialect names them `user` (the question, or the prompt), `context` (the non-blank sources, joined by blank lines) and `answer`. A span question names the part its spans index in `target`. Hallucination reads the question, the sources and the answer; personal data and toxic words read only the part they scan, as the one text they were trained on. Attack and unsafe are the model's router questions: it switches its decision adapter on by the question id (`attack`, `p_harm`, `r_harm`), and the dialect asks them with the instructions and criteria they were trained with. A decision cannot target a part, it reads the whole state, so each gets the state it was trained on: the request as one text for `attack` and `p_harm`, `user` and `answer` parts for `r_harm`, and for attack over sources, the source text alone. Questions that share a state share a call, so one `detect` makes one call per distinct state (two scans that would share a state and a question id, such as attack over a request and over one source of the same text, are two calls). The model has a fourth router question, `r_refusal`, which no signal asks. `usage` reports `input_tokens` summed over the calls, but the model counts the tokens of decision questions only: a call of span questions alone reports none, and the key is absent when no call reported any, so read it as the decision questions' tokens, not the input's size. `model_version` is the commit of the model repository; the commit of the base model that the model pins is not reported.
 
-**Trained and untrained.** The cells are those of the Vela 3 packages: personal data and toxic words over the request are trained, over the answer untrained, and attack over sources is untrained, so it needs `allow_untrained=True` and then `scores` carries `attack:source` with the `untrained_part` warning. The cards of the four models do not report toxic spans. The models' files ship the 47 toxic label names and a calibrated toxic threshold (used when `toxic_threshold` is unset), but not the question text or the label descriptions: the dialect asks "Which spans are harmful?" with the 47 labels and descriptions of the Vela 3 family's `toxic` schema, so read its spans as unvalidated until the pilot confirms them. The router questions and the personal-data and hallucination questions are asked with the wording in the model's own `router_questions.json` and `vela3_config.json`, read at the `revision` you load (the toxic question is the exception: the files ship no toxic wording). `from_pretrained` fetches those two small files before it loads the model, and a model that lacks them, or whose files lack a question or a label set a signal needs, raises `model_load_failed` before its code runs.
+**Trained and untrained.** The cells are those of the Vela 3 packages: personal data and toxic words over the request are trained, over the answer untrained, and attack over sources is untrained, so it needs `allow_untrained=True` and then `scores` carries `attack:source` with the `untrained_part` warning. The cards of the four models do not report toxic spans. The models' files ship the 47 toxic label names and a calibrated toxic threshold (used when `toxic_threshold` is unset), but not the question text or the label descriptions: the dialect asks "Which spans are harmful?" with the 47 labels and descriptions of the Vela 3 family's `toxic` schema, so read its spans as unvalidated until the pilot confirms them. The router questions and the personal-data and hallucination questions are asked with the wording in the model's own `router_questions.json` and `vela3_config.json`, read at the `revision` you load (the toxic question is the exception: the files ship no toxic wording). `from_pretrained` reads those two files from the downloaded folder before the model's code runs, and a model that lacks them, or whose files lack a question or a label set a signal needs, raises `model_load_failed` before its code runs.
 
 **Errors.** The reply parser is the one the Vela 3 packages share, and it ignores keys it does not know (turbo adds a `reason` to the error of an invalid question). An input over the model's limit fails the question as `max_length_exceeded` and raises `InvalidInputError` (`input_too_long`); a question the model rejects raises `ConfigurationError` (`unsupported_signal`); any other failed question raises `UpstreamError` (`invalid_model_output`). The models cut no input and answer span questions one at a time, so `input_truncated` and `grouped_span_pass` are never set.
 
@@ -357,18 +375,21 @@ Hallucination example-F1 on the 10,698-example test set and on RAGTruth, as repo
 **Choose the LettuceDetect models** for the best hallucination F1, and when you need typed categories: they label each span with the hallucination taxonomy, while Vela returns one `unsupported` label.
 
 
-### audit-small
+### Audit models: audit-small, audit-large and audit-9b {#audit-small}
 
-audit-small (380M) is a local package like the Vela 3 ones, with the `audit` dialect. The dialect calls the package's public interface, `AuditModel.system_one`, and says only what it wants: generic labels, the package's part names and, if you set one, a threshold. The package routes the question, renders the state and picks its calibrated threshold; LettuceDetect does not repeat that logic.
+audit-small (380M), audit-large and audit-9b are packages like the Vela 3 ones. They run on their own detector, `AuditDetector`, which takes the same `VelaConfig` and asks in the `audit` dialect; `VelaDetector` refuses that dialect. The dialect calls the package's public interface, `AuditModel.system_one`, and says only what it wants: generic labels, the package's part names and, if you set one, a threshold. The package routes the question, renders the state and picks its calibrated threshold; LettuceDetect does not repeat that logic.
 
 ```python
 config = VelaConfig(
     signals=["hallucination", "pii", "toxic", "attack", "unsafe"], attack_output="both"
 )
-detector = VelaDetector.from_local_package("path/to/audit-small", family="audit", config=config)
+detector = AuditDetector.from_pretrained("KRLabsOrg/audit-small", revision="<commit>", config=config)
+# or a folder you hold: AuditDetector.from_pretrained("path/to/audit-small")
 ```
 
-**The package's own Python code runs in your process**, as for the Vela 3 packages: load a copy you have reviewed. It needs `transformers>=5.17` and the `vela` extra. The package's `inference.py` is loaded by path under a private module name, so it does not shadow a module of yours called `inference`. Like the Vela 3 packages it shares bare module names with the others, so one package per process. `from_pretrained` and `from_server` refuse `dialect="audit"`.
+`AuditDetector.from_pretrained` follows the [loading rule](#vela-20) and takes `revision`, `local_dir`, `device`, `config`, `model_version` and the download options; an audit model has no server. **The package's own Python code runs in your process**, as for the Vela 3 packages: pin `revision` to a commit you have reviewed. It needs `transformers>=5.17` and the `vela` extra. The package's `inference.py` is loaded by path under a private module name, so it does not shadow a module of yours called `inference`. Like the Vela 3 packages it shares bare module names with the others, so one package per process: a second, different audit package raises `ConfigurationError` (`invalid_config`) that says to load it in its own process. `VelaDetector.from_pretrained` and `from_server` refuse `dialect="audit"` and the audit ids.
+
+**audit-large and audit-9b** are adapters on a d3 decision model (d3-mini and d3-flash), which they download at a revision they pin themselves when they load. That base download is the package's own: it goes to the Hugging Face cache, not `local_dir`, and does not take your download options. Other keyword arguments of `from_pretrained` (for example `batch_size`) go to the package, which hands them to the d3 runtime; audit-small takes none. They route span questions by their labels as audit-small does, so the dialect asks them audit-small's span questions and they have audit-small's cells. Their decisions go to the d3 model, so attack and unsafe are asked with the d3 question ids (`attack`, `p_harm`, `r_harm`) and the wording and criteria they were trained with, over the request as one text, and the request and the answer for `r_harm`. They pick their thresholds from their own `thresholds.json`, and a package whose `thresholds.json` lacks one the dialect needs is refused (`model_load_failed`). The package's omission and evidence questions are not asked.
 
 - **Toxic.** Toxic spans are the `toxic` signal with the S-code (S1 to S12, S14 or `OTHER`) as `category`. They are routed to the request or the answer question by the part that is scanned. `toxic_labels` restricts the codes.
 - **Attack.** `VelaConfig.attack_output` is `"score"` (default), `"spans"` or `"both"`. Spans from a model that has none (every other dialect) raise `ConfigurationError` at construction. `attack_threshold` is accepted only when spans are asked, and `unsafe_threshold` is never accepted: the package picks it.

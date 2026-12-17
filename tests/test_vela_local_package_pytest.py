@@ -1,4 +1,4 @@
-"""Tests for ``VelaDetector.from_local_package``: offline, on fake package folders.
+"""Tests for ``VelaDetector.from_pretrained`` on a Vela 3 package folder: offline, on fakes.
 
 A fake package is a folder of the files a Vela 3 package has that the loader reads
 (``vela3_config.json``, ``router_questions.json``) and a small ``vela3_encoder.py`` with a
@@ -143,6 +143,7 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", refuse)
     for name in ("snapshot_download", "hf_hub_download"):
         monkeypatch.setattr(f"huggingface_hub.{name}", refuse)
+    monkeypatch.setattr("lettucedetect.detectors.vela_package.snapshot_download", refuse)
 
 
 def test_it_loads_the_package_and_detects_with_the_wording_of_its_own_files(tmp_path, no_network):
@@ -151,7 +152,7 @@ def test_it_loads_the_package_and_detects_with_the_wording_of_its_own_files(tmp_
         signals=("pii", "attack", "unsafe"), parts={"unsafe": ("request", "answer")}
     )
 
-    detector = VelaDetector.from_local_package(package, family="vela3", config=config)
+    detector = VelaDetector.from_pretrained(package, dialect="vela3", config=config)
     result = detector.detect(PromptInput(prompt="Hello, I am Tom.", answer="Hi Tom."))
 
     assert detector.dialect == "vela3"
@@ -183,10 +184,10 @@ def test_the_hallucination_question_is_the_packages_own_unless_the_config_change
     (package / "vela3_config.json").write_text(json.dumps(config))
     request = SourcesInput(sources=[Chunk(id="a", text="Text.")], question="Q?", answer="A.")
 
-    own = VelaDetector.from_local_package(package, family="vela3")
+    own = VelaDetector.from_pretrained(package, dialect="vela3")
     own.detect(request)
-    changed = VelaDetector.from_local_package(
-        package, family="vela3", config=VelaConfig(instructions="Which claims are false?")
+    changed = VelaDetector.from_pretrained(
+        package, dialect="vela3", config=VelaConfig(instructions="Which claims are false?")
     )
     changed.detect(request)
 
@@ -198,21 +199,13 @@ def test_the_hallucination_question_is_the_packages_own_unless_the_config_change
     assert next(iter(changed_questions.values()))["instructions"] == "Which claims are false?"
 
 
-def test_a_vela3_package_cannot_be_loaded_through_from_pretrained():
-    with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_pretrained("org/name", dialect="vela3")
-
-    assert info.value.param == "dialect"
-    assert "from_local_package" in str(info.value)
-
-
 def test_the_labels_a_package_was_trained_on_are_the_ones_in_its_schema(tmp_path):
     package = make_package(tmp_path)
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(
+        VelaDetector.from_pretrained(
             package,
-            family="vela3",
+            dialect="vela3",
             config=VelaConfig(signals=("pii",), pii_labels=("EMAIL_ADDRESS",)),
         )
 
@@ -223,7 +216,7 @@ def test_the_labels_a_package_was_trained_on_are_the_ones_in_its_schema(tmp_path
 def test_it_downloads_nothing(tmp_path, no_network):
     package = make_package(tmp_path)
 
-    detector = VelaDetector.from_local_package(package, family="vela3")
+    detector = VelaDetector.from_pretrained(package, dialect="vela3")
 
     assert detector.detect(PromptInput(prompt="Hi.", answer="Hello.")).spans == []
 
@@ -231,7 +224,7 @@ def test_it_downloads_nothing(tmp_path, no_network):
 def test_the_usage_names_the_package_and_the_callers_version(tmp_path):
     package = make_package(tmp_path, "vela3.1-fast")
 
-    detector = VelaDetector.from_local_package(package, family="vela3", model_version="2026-11")
+    detector = VelaDetector.from_pretrained(package, dialect="vela3", model_version="2026-11")
     result = detector.detect(
         SourcesInput(sources=[Chunk(id="a", text="Text.")], question="Q?", answer="A.")
     )
@@ -243,7 +236,7 @@ def test_the_usage_names_the_package_and_the_callers_version(tmp_path):
 def test_the_package_is_not_left_on_the_import_path(tmp_path):
     package = make_package(tmp_path)
 
-    VelaDetector.from_local_package(package, family="vela3")
+    VelaDetector.from_pretrained(package, dialect="vela3")
 
     assert str(package) not in sys.path
 
@@ -251,7 +244,7 @@ def test_the_package_is_not_left_on_the_import_path(tmp_path):
 def test_the_device_goes_to_the_package_runtime_as_text(tmp_path):
     package = make_package(tmp_path)
 
-    detector = VelaDetector.from_local_package(package, family="vela3", device="cpu")
+    detector = VelaDetector.from_pretrained(package, dialect="vela3", device="cpu")
 
     assert detector.model.device == "cpu"
 
@@ -262,10 +255,10 @@ def test_the_device_goes_to_the_package_runtime_as_text(tmp_path):
 def test_a_second_different_package_is_refused_and_points_to_from_server(tmp_path):
     first = make_package(tmp_path / "a")
     second = make_package(tmp_path / "b", "vela3.1-pico-150m")
-    VelaDetector.from_local_package(first, family="vela3")
+    VelaDetector.from_pretrained(first, dialect="vela3")
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(second, family="vela3")
+        VelaDetector.from_pretrained(second, dialect="vela3")
 
     assert "from_server" in str(info.value)
     assert info.value.code == "invalid_config"
@@ -273,9 +266,9 @@ def test_a_second_different_package_is_refused_and_points_to_from_server(tmp_pat
 
 def test_the_same_package_can_be_loaded_again(tmp_path):
     package = make_package(tmp_path)
-    first = VelaDetector.from_local_package(package, family="vela3")
+    first = VelaDetector.from_pretrained(package, dialect="vela3")
 
-    second = VelaDetector.from_local_package(package, family="vela3")
+    second = VelaDetector.from_pretrained(package, dialect="vela3")
 
     assert second.model is not first.model
 
@@ -286,7 +279,7 @@ def test_a_package_whose_modules_are_already_loaded_from_elsewhere_is_refused(tm
     import vela3_encoder  # noqa: F401  # ty: ignore[import-not-found]
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(make_package(tmp_path / "mine"), family="vela3")
+        VelaDetector.from_pretrained(make_package(tmp_path / "mine"), dialect="vela3")
 
     assert "from_server" in str(info.value)
 
@@ -296,8 +289,8 @@ def test_a_package_whose_modules_are_already_loaded_from_elsewhere_is_refused(tm
 
 def test_on_a_package_with_the_one_pass_switch_it_is_switched_off(tmp_path):
     package = make_package(tmp_path, "vela3.1-pico-150m", pico=True)
-    detector = VelaDetector.from_local_package(
-        package, family="vela3", config=VelaConfig(signals=("pii", "attack"))
+    detector = VelaDetector.from_pretrained(
+        package, dialect="vela3", config=VelaConfig(signals=("pii", "attack"))
     )
 
     detector.detect(PromptInput(prompt="Hello, I am Tom."))
@@ -309,12 +302,12 @@ def test_on_a_package_with_the_one_pass_switch_it_is_switched_off(tmp_path):
 # -- what is rejected ------------------------------------------------------------------------
 
 
-def test_an_unknown_family_is_rejected_before_anything_is_read(tmp_path):
+def test_an_unknown_dialect_is_rejected_before_anything_is_read(tmp_path):
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(tmp_path / "nothing", family="vela9")
+        VelaDetector.from_pretrained(tmp_path / "nothing", dialect="vela9")
 
     assert info.value.code == "invalid_config"
-    assert info.value.param == "family"
+    assert info.value.param == "dialect"
     assert "vela3" in str(info.value)
 
 
@@ -329,7 +322,7 @@ def test_a_folder_that_is_not_a_package_is_a_configuration_error(tmp_path, missi
         package = tmp_path / "nothing"
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(package, family="vela3")
+        VelaDetector.from_pretrained(package, dialect="vela3")
 
     assert info.value.code == "model_load_failed"
 
@@ -352,7 +345,7 @@ def test_a_package_whose_files_lack_the_wording_is_a_configuration_error(tmp_pat
     (package / "router_questions.json").write_text(json.dumps(questions))
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(package, family="vela3")
+        VelaDetector.from_pretrained(package, dialect="vela3")
 
     assert info.value.code == "model_load_failed"
 
@@ -361,8 +354,8 @@ def test_an_option_the_package_cannot_honour_is_rejected_before_its_code_runs(tm
     package = make_package(tmp_path)
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(
-            package, family="vela3", config=VelaConfig(signals=("attack",), attack_threshold=0.5)
+        VelaDetector.from_pretrained(
+            package, dialect="vela3", config=VelaConfig(signals=("attack",), attack_threshold=0.5)
         )
 
     assert info.value.param == "attack_threshold"
@@ -373,9 +366,9 @@ def test_attack_over_sources_needs_the_opt_in_here_too(tmp_path):
     package = make_package(tmp_path)
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(
+        VelaDetector.from_pretrained(
             package,
-            family="vela3",
+            dialect="vela3",
             config=VelaConfig(signals=("attack",), parts={"attack": ("source",)}),
         )
 
@@ -388,7 +381,7 @@ def test_an_old_transformers_is_a_missing_dependency_before_the_package_runs(tmp
     monkeypatch.setattr("lettucedetect.detectors.vela._transformers_version", lambda: "5.16.0")
 
     with pytest.raises(ConfigurationError) as info:
-        VelaDetector.from_local_package(package, family="vela3")
+        VelaDetector.from_pretrained(package, dialect="vela3")
 
     assert info.value.code == "missing_dependency"
     assert "5.17" in str(info.value)
@@ -400,8 +393,8 @@ SHA = "c" * 40
 
 @pytest.mark.parametrize("version", [None, "v1", "c" * 7])
 def test_a_package_not_pinned_to_a_commit_says_so_in_every_result(tmp_path, version):
-    detector = VelaDetector.from_local_package(
-        make_package(tmp_path), family="vela3", model_version=version
+    detector = VelaDetector.from_pretrained(
+        make_package(tmp_path), dialect="vela3", model_version=version
     )
 
     codes = [w.code for w in detector.detect(PromptInput(prompt="Hi.", answer="Hello.")).warnings]
@@ -409,8 +402,8 @@ def test_a_package_not_pinned_to_a_commit_says_so_in_every_result(tmp_path, vers
 
 
 def test_a_package_the_caller_pins_to_a_commit_carries_no_pinning_warning(tmp_path):
-    detector = VelaDetector.from_local_package(
-        make_package(tmp_path), family="vela3", model_version=SHA
+    detector = VelaDetector.from_pretrained(
+        make_package(tmp_path), dialect="vela3", model_version=SHA
     )
 
     codes = [w.code for w in detector.detect(PromptInput(prompt="Hi.", answer="Hello.")).warnings]
@@ -418,7 +411,7 @@ def test_a_package_the_caller_pins_to_a_commit_carries_no_pinning_warning(tmp_pa
 
 
 def test_the_loader_warns_that_the_packages_own_code_runs():
-    doc = VelaDetector.from_local_package.__doc__ or ""
+    doc = VelaDetector.from_pretrained.__doc__ or ""
 
     assert "reviewed" in doc
     assert "runs" in doc

@@ -26,10 +26,11 @@ def test_from_server_defaults_to_vela2():
         assert detector.dialect == "vela2"
 
 
-def test_from_pretrained_defaults_to_vela2():
+def test_from_pretrained_defaults_to_vela2(tmp_path):
     with (
         patch("lettucedetect.detectors.vela.AutoModel.from_pretrained", return_value=MagicMock()),
         patch("lettucedetect.detectors.vela._check_runtime"),
+        patch("lettucedetect.detectors.vela.download_model", return_value=(tmp_path, None)),
     ):
         assert VelaDetector.from_pretrained("org/name").dialect == "vela2"
 
