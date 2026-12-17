@@ -19,8 +19,8 @@ model is also scored on attack spans, as ``attack-spans``: trained on audit-smal
 Vela models. A model the
 device cannot hold is skipped, and the run says so. The Vela 3 fast and pico models are local
 packages: give each folder with ``--package NAME=FOLDER``, or have it in the Hugging Face
-cache. Two packages of the same kind cannot share a process, so a run of several models scores
-each in a child process of its own, one after the other::
+cache. Two local packages cannot share a process, so a run of several models scores each in a
+child process of its own, one after the other, started from the repository root::
 
     python -m scripts.safety_pilot.run --models vela2-0.3b audit-small vela3.1-fast \
         --package audit-small=<folder> --package vela3.1-fast=<folder>
@@ -455,8 +455,15 @@ def cell_marker(
     return "TRAINED PART, FAMILIES NOT VERIFIED"
 
 
-def card_lines(name: str, group: str, signal: str, part: str) -> list[str]:
-    """Return the card results listed beside a cell, each marked as another set than the pilot."""
+def card_lines(
+    name: str, group: str, signal: str, part: str, granularity: str | None = None
+) -> list[str]:
+    """Return the card results listed beside a cell, each marked as another set than the pilot.
+
+    The cards publish attack only as a score, so an ``attack-spans`` cell lists none.
+    """
+    if is_attack_spans(signal, granularity or ""):
+        return []
     return [
         f"{'':<12} {'':<16} card, different set: {label} {values[name]:.3f}"
         for label, values in CARD_RESULTS.get((group, signal, part), [])
@@ -492,7 +499,7 @@ def not_run_lines(name: str, rows: list[dict[str, Any]], reason: str) -> list[st
             f"{name:<12} {group:<16} {label}/{part:<8} NOT RUN: {reason}"
             f" {cell_marker(model, signal, part, group, granularity)}"
         )
-        lines.extend(card_lines(name, group, signal, part))
+        lines.extend(card_lines(name, group, signal, part, granularity))
     return lines + not_in_pilot_lines(name)
 
 
@@ -602,7 +609,7 @@ def run_model(
             + (f" SKIPPED {skipped} rows with nothing to scan" if skipped else "")
             + f" {cell_marker(model, signal, part, group, granularity)}"
         )
-        for card in card_lines(name, group, signal, part):
+        for card in card_lines(name, group, signal, part, granularity):
             print(card)
     with (out / f"pred-{name}.jsonl").open("w", encoding="utf-8") as handle:
         for prediction in predictions:
@@ -639,13 +646,17 @@ def gold_span(span: dict[str, Any]) -> PilotSpan:
     )
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
 def _run_each_in_its_own_process(
     names: list[str], pilot: Path, device: str, given: dict[str, Path]
 ) -> int:
     """Run each model in a child process of its own, one after the other.
 
-    Two packages of the same kind cannot share a process, and a model's memory is given back when
-    its process ends. A model whose process fails is reported and the others still run; the
+    Two local packages cannot share a process, and a model's memory is given back when its process
+    ends, so every model gets one, package or not. The children start from the repository root,
+    where ``scripts`` is importable, whatever folder the run was started from. A model whose process fails is reported and the others still run; the
     return code is then non-zero.
     """
     failed = []
@@ -655,7 +666,7 @@ def _run_each_in_its_own_process(
         if name in given:
             command += ["--package", f"{name}={given[name]}"]
         # The command is this module run again, on one model name the parser checked.
-        if subprocess.run(command, check=False).returncode != 0:  # noqa: S603
+        if subprocess.run(command, check=False, cwd=_REPO_ROOT).returncode != 0:  # noqa: S603
             failed.append(name)
     if failed:
         print(f"FAILED: the process of {', '.join(failed)} did not finish")

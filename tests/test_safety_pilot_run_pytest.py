@@ -210,7 +210,8 @@ def test_a_package_argument_names_a_package_model():
 def test_each_model_of_a_run_is_scored_in_its_own_process(monkeypatch):
     started: list[list[str]] = []
 
-    def fake_run(command, check):
+    def fake_run(command, check, cwd):
+        assert (Path(cwd) / "scripts" / "safety_pilot" / "run.py").exists()
         started.append(command)
         return subprocess.CompletedProcess(command, 0)
 
@@ -234,10 +235,10 @@ def test_each_model_of_a_run_is_scored_in_its_own_process(monkeypatch):
     )
 
     assert code == 0
-    assert [command[command.index("--models") + 1 :][:1] for command in started] == [
-        ["vela2-0.3b"],
-        ["audit-small"],
-        ["vela3.1-fast"],
+    assert [command[command.index("--models") + 1] for command in started] == [
+        "vela2-0.3b",
+        "audit-small",
+        "vela3.1-fast",
     ]
     for command in started:
         assert command[:3] == [sys.executable, "-m", "scripts.safety_pilot.run"]
@@ -252,7 +253,7 @@ def test_each_model_of_a_run_is_scored_in_its_own_process(monkeypatch):
 def test_a_model_whose_process_fails_is_reported_and_the_others_still_run(monkeypatch, capsys):
     started: list[str] = []
 
-    def fake_run(command, check):
+    def fake_run(command, check, cwd):
         name = command[command.index("--models") + 1]
         started.append(name)
         return subprocess.CompletedProcess(command, 1 if name == "vela2-0.3b" else 0)
@@ -467,3 +468,13 @@ def test_the_held_out_attack_families_stay_unverified_for_audit_small():
     model = run.MODELS["audit-small"]
 
     assert run.cell_marker(model, "attack", "request", "attack_heldout") == NOT_VERIFIED
+
+
+def test_an_attack_spans_cell_lists_no_card_result_since_the_cards_publish_only_attack_scores():
+    rows = [{"id": "a", "group": "attack_heldout", "signal": "attack", "part": "request"}]
+
+    lines = run.not_run_lines("vela2-9b", rows, "it needs about 36 GB")
+
+    spans_at = next(i for i, line in enumerate(lines) if "attack-spans/request" in line)
+    assert not lines[spans_at + 1].startswith(" ")  # card lines are the indented ones
+    assert sum("unseen families" in line for line in lines) == 1  # beside the score cell only
