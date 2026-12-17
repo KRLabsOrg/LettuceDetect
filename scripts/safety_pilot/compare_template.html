@@ -67,12 +67,27 @@
   pre.cfg { margin: 4px 0 8px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; font-size: 12px; overflow: auto; }
   .ok { color: var(--ok); } .bad { color: var(--bad); }
   .empty { color: var(--muted); padding: 30px; }
+  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  header nav a, a.back { color: var(--gold-line); text-decoration: none; font-weight: 600; }
+  header nav a.here { color: var(--text); pointer-events: none; }
+  a.back { display: inline-block; margin-bottom: 8px; font-size: 13px; }
+  table.sum td.num, table.sum th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  table.sum tr.cell-start td { border-top: 2px solid var(--line); }
+  table.sum tr.model td { font-size: 12px; font-weight: 600; color: var(--muted); padding: 4px 10px 2px 22px; border-top: 2px solid var(--line); }
+  table.sum tr.model + tr.cell-start td { border-top: none; }
+  table.sum tr.family td { background: var(--chip); font-weight: 600; border-top: 2px solid var(--line); }
+  table.sum tbody tr.go { cursor: pointer; } table.sum tbody tr.go:hover { background: var(--bg); }
+  table.sum .bar { width: 90px; display: inline-block; vertical-align: middle; margin-left: 6px; }
+  .muted { color: var(--muted); }
+  .src { color: var(--muted); font-size: 11px; font-family: ui-monospace, monospace; word-break: break-all; }
+  td.data { max-width: 340px; }
 </style>
 </head>
 <body>
 <header>
   <h1>Safety pilot: what each model gave for a sample, and how it was asked</h1>
-  <div class="warn">Holds the text of in-house data. For reading on this machine only: do not commit, publish or share this file.</div>
+  <nav><a href="#" id="home-link">Summary</a></nav>
+  <div class="warn" style="flex-basis: 100%">Holds the text of in-house data. For reading on this machine only: do not commit, publish or share this file.</div>
 </header>
 <div class="layout">
   <aside>
@@ -94,7 +109,7 @@
     </div>
     <div id="list"></div>
   </aside>
-  <main id="detail"><div class="empty">Pick a row on the left.</div></main>
+  <main id="detail"></main>
 </div>
 <script type="application/json" id="data">__DATA__</script>
 <script>
@@ -141,7 +156,7 @@ for (const m of DATA.models) {
   box.addEventListener("change", () => { box.checked ? active.add(m.name) : active.delete(m.name); renderList(); render(); });
   modelsBox.append(el("label", {}, box, m.name));
 }
-for (const id of ["q", "group", "gold", "show"]) document.getElementById(id).addEventListener("input", renderList);
+for (const id of ["q", "group", "gold", "show"]) document.getElementById(id).addEventListener("input", () => { renderList(); if (!selected) render(); });
 
 function visibleRows() {
   const q = document.getElementById("q").value.trim().toLowerCase();
@@ -164,7 +179,7 @@ function renderList() {
     }
     const item = el("div", {class: "item" + (r === selected ? " sel" : "")},
       el("span", {}, el("div", {class: "id", text: r.id}), el("div", {class: "grp", text: r.group + (r.gold_positive ? " · gold +" : " · gold -")})), dots);
-    item.addEventListener("click", () => { selected = r; renderList(); render(); });
+    item.addEventListener("click", () => { location.hash = encodeURIComponent(r.id); });
     list.append(item);
   }
 }
@@ -196,13 +211,32 @@ function configBlock(c) {
   const pre = el("pre", {class: "cfg", text: JSON.stringify({
     model: info.hub_id, dialect: info.dialect, local_package: info.package, device: DATA.device,
     scan: {signal: c.signal, part: c.part, granularity: c.granularity},
-    standing: c.standing, support: c.state === "unsupported" ? "unsupported" : "supported",
+    question: c.state === "unsupported" ? "unsupported" : c.question,
+    row_in_training_data: c.seen == null ? "not checked" : c.seen,
     VelaConfig: c.config, request_score_threshold: c.granularity === "score" ? THRESHOLD : undefined,
   }, null, 2)});
   return el("details", {}, el("summary", {text: "How it was asked"}), pre,
-    el("div", {class: "legend", text: "null thresholds are the model's own. The runner always opts in to untrained parts (allow_untrained), so ZERO-SHOT cells are measured, not intended use."}));
+    el("div", {class: "legend", text: "null thresholds are the model's own. The runner always opts in to untrained parts (allow_untrained), so untrained cells are measured, not intended use."}));
 }
-const standingChip = c => c.standing ? chip(c.standing, c.standing.startsWith("ZERO") ? "zero" : "") : null;
+// Whether the model was trained for the question: the support matrix cell of its dialect.
+const questionChip = c => c.question ? chip("question: " + c.question, c.question === "trained" ? "" : "zero") : null;
+// Whether a check found this row in the model's training data.
+const seenChip = c => c.seen === true ? chip("row seen in training", "zero") : null;
+// What the model's training data says about the rows of a group: value, then the reason as written.
+function dataCell(l) {
+  if (!l.data) return el("td", {text: "-"});
+  const d = l.data;
+  return el("td", {class: "data"}, chip(d.label, d.value.startsWith("rows seen") || d.value === "same source" ? "zero" : ""),
+    el("div", {class: "muted", text: d.reason}), d.source ? el("div", {class: "src", text: d.source}) : null);
+}
+function unseenCell(l, span) {
+  if (l.state !== "ok") return el("td", {class: "num", text: "-"});
+  if (!l.data || !l.data.checked) return el("td", {class: "num muted", text: "not checked"});
+  if (!l.unseen) return el("td", {class: "num muted", text: "no unseen rows"});
+  const td = metricCell(span ? l.unseen.metrics.span_f1 : l.unseen.metrics.auroc, false);
+  td.append(el("span", {class: "muted", text: " (" + l.unseen.scored + ")"}));
+  return td;
+}
 
 function spanBlock(row, label, part, cells) {
   const wrap = el("div", {});
@@ -217,7 +251,7 @@ function spanBlock(row, label, part, cells) {
       el("div", {class: "head"}, el("span", {class: "name", text: "Gold"}), chip(part + (p.source_id ? " " + p.source_id : "")), chip(gold.length + " span(s)", "pos")),
       g.box, el("div", {class: "spans", text: gold.map(spanText).join("  ·  ")})));
     for (const c of cells) {
-      const head = el("div", {class: "head"}, el("span", {class: "name", text: c.model}), standingChip(c));
+      const head = el("div", {class: "head"}, el("span", {class: "name", text: c.model}), questionChip(c), seenChip(c));
       if (c.state !== "ok") {
         wrap.append(el("div", {class: "lane"}, head, el("div", {class: "spans", text: c.state === "unsupported" ? "NOT SUPPORTED by this model" : "no prediction saved"})));
         continue;
@@ -233,7 +267,7 @@ function spanBlock(row, label, part, cells) {
 }
 
 function scoreBlock(cells) {
-  const table = el("table", {}, el("thead", {}, el("tr", {}, ...["Model", "Standing", "Score", "", "Says", "Gold", "Right?", "Config"].map(t => el("th", {text: t})))));
+  const table = el("table", {}, el("thead", {}, el("tr", {}, ...["Model", "Question", "Score", "", "Says", "Gold", "Right?", "Config"].map(t => el("th", {text: t})))));
   const body = el("tbody", {});
   for (const c of cells) {
     const ok = c.state === "ok";
@@ -241,7 +275,7 @@ function scoreBlock(cells) {
     if (ok) bar.append(el("i", {style: "width:" + Math.max(0, Math.min(1, c.score)) * 100 + "%"}));
     bar.append(el("b", {style: "left:" + THRESHOLD * 100 + "%", title: "threshold " + THRESHOLD}));
     body.append(el("tr", {},
-      el("td", {text: c.model}), el("td", {}, standingChip(c) || "-"),
+      el("td", {text: c.model}), el("td", {}, questionChip(c) || "-", seenChip(c)),
       el("td", {text: ok ? f3(c.score) : (c.state === "unsupported" ? "not supported" : "no prediction")}),
       el("td", {}, ok ? bar : ""),
       el("td", {text: ok ? (c.predicted_positive ? "positive" : "negative") : "-"}),
@@ -253,11 +287,100 @@ function scoreBlock(cells) {
   return table;
 }
 
+// ---- summary (home) ---------------------------------------------------------------------
+const pct = (a, b) => b ? Math.round(100 * a / b) + "%" : "-";
+function metricCell(value, withBar) {
+  const td = el("td", {class: "num", text: f3(value)});
+  if (withBar && value != null) {
+    const bar = el("span", {class: "bar"}, el("i", {style: "width:" + Math.max(0, Math.min(1, value)) * 100 + "%"}));
+    td.append(bar);
+  }
+  return td;
+}
+function stateText(l) {
+  if (l.state === "unsupported") return "NOT SUPPORTED by this model";
+  if (l.state === "no prediction") return "no predictions saved";
+  return l.scored < l.rows ? l.scored + " of " + l.rows + " rows have a prediction" : "";
+}
+
+function summaryTable(lines, granularity) {
+  const span = granularity === "span";
+  const heads = span
+    ? ["Model", "Group", "Signal/part", "Rows", "Positive rows", "Span-F1", "Typed span-F1", "Example-F1", "Rows right", "Span-F1, unseen rows", "Question", "Training data", "Comment"]
+    : ["Model", "Group", "Signal/part", "Rows", "Positives", "AUROC", "F1 at " + THRESHOLD, "Rows right", "AUROC, unseen rows", "Question", "Training data", "Comment"];
+  const numeric = new Set(["Rows", "Positive rows", "Positives", "Span-F1", "Typed span-F1", "Example-F1", "AUROC", "F1 at " + THRESHOLD, "Rows right", "Span-F1, unseen rows", "AUROC, unseen rows"]);
+  const table = el("table", {class: "sum"}, el("thead", {}, el("tr", {}, ...heads.map(t => el("th", {class: numeric.has(t) ? "num" : "", text: t})))));
+  const body = el("tbody", {});
+  let last = null, lastFamily = null;
+  for (const l of lines) {
+    const family = modelInfo[l.model].family;
+    if (family !== lastFamily) body.append(el("tr", {class: "family"}, el("td", {colspan: heads.length, text: family})));
+    lastFamily = family;
+    if (l.model !== last) body.append(el("tr", {class: "model"}, el("td", {colspan: heads.length, text: l.model + "  ·  " + modelInfo[l.model].hub_id})));
+    const key = l.model, ok = l.state === "ok", m = l.metrics || {};
+    const metrics = span
+      ? [metricCell(m.span_f1, true), metricCell(m.typed_span_f1), metricCell(m.example_f1)]
+      : [metricCell(m.auroc, true), metricCell(m.f1)];
+    const tr = el("tr", {class: "go" + (key !== last ? " cell-start" : ""), title: "Show the rows of " + l.group + " in the list"},
+      el("td", {text: l.model}), el("td", {text: l.group}), el("td", {text: l.label + "/" + l.part}),
+      el("td", {class: "num", text: ok ? String(l.scored) : String(l.rows)}),
+      el("td", {class: "num", text: String(l.positives)}),
+      ...metrics,
+      el("td", {class: "num" + (ok ? (l.right === l.scored ? " ok" : "") : ""), text: ok ? l.right + "/" + l.scored + " (" + pct(l.right, l.scored) + ")" : "-"}),
+      unseenCell(l, span),
+      el("td", {}, l.state === "unsupported" ? chip("question: unsupported") : questionChip(l) || "-"),
+      dataCell(l),
+      el("td", {class: "muted", text: stateText(l)}));
+    tr.addEventListener("click", () => { groupSel.value = l.group; renderList(); render(); });
+    body.append(tr);
+    last = key;
+  }
+  table.append(body);
+  return table;
+}
+
+function renderHome(main) {
+  const g = groupSel.value;
+  const lines = DATA.summary.filter(l => active.has(l.model) && (!g || l.group === g));
+  main.append(el("h2", {text: "Summary"}),
+    el("div", {}, chip(DATA.rows.length + " rows"), chip(groups.length + " groups"), chip("device: " + (DATA.device || "not recorded")),
+      chip("score threshold " + THRESHOLD), g ? chip("group: " + g, "pos") : null),
+    el("div", {class: "legend", text: "Scored the way report.md scores them: span-F1 is character overlap pooled over the rows, ignoring the label; example-F1 and rows right count a row as positive when it has any span, or a score at or above the threshold. Click a line to list that group's rows; pick a row for its text. The model and group filters on the left apply here too."}),
+    el("div", {class: "legend"}, "Two columns say what a number depends on, and they are separate. Question: whether the model was trained for this signal on this part (trained, untrained or unsupported). What each cell rests on is in ",
+      el("a", {href: DATA.evidence_doc, target: "_blank", rel: "noopener", text: "docs/maintainers/vela-support-evidence.md"}), ", the maintainers' evidence for the support matrix. Training data: what is written about the group's rows: rows seen (a check found some of them in the training data), same source (a record or the card says the model was trained on their source), families held out (the training pools list no row of their families) or unknown, with the reason as written and, below it, where it is written. The unseen-rows column scores only the rows no check found; not checked means the model's training data was never checked against these rows."));
+
+  main.append(el("h3", {text: "Models"}));
+  const models = el("table", {class: "sum"}, el("thead", {}, el("tr", {}, ...["Model", "Hub id", "Dialect", "Weights (GB)", "Cells scored", "Rows right (all cells)"].map(t => el("th", {text: t})))));
+  const mbody = el("tbody", {});
+  let lastFamily = null;
+  for (const m of DATA.models.filter(m => active.has(m.name))) {
+    if (m.family !== lastFamily) mbody.append(el("tr", {class: "family"}, el("td", {colspan: 6, text: m.family})));
+    lastFamily = m.family;
+    const mine = lines.filter(l => l.model === m.name);
+    const ok = mine.filter(l => l.state === "ok");
+    const right = ok.reduce((a, l) => a + l.right, 0), scored = ok.reduce((a, l) => a + l.scored, 0);
+    mbody.append(el("tr", {}, el("td", {class: "name", text: m.name}), el("td", {class: "muted", text: m.hub_id}),
+      el("td", {text: m.dialect || "-"}), el("td", {class: "num", text: m.weights_gb == null ? "-" : String(m.weights_gb)}),
+      el("td", {class: "num", text: ok.length + " of " + mine.length}),
+      el("td", {class: "num", text: scored ? right + "/" + scored + " (" + pct(right, scored) + ")" : "-"})));
+  }
+  models.append(mbody);
+  main.append(models);
+
+  for (const [granularity, title] of [["span", "Span signals"], ["score", "Request scores"]]) {
+    const these = lines.filter(l => l.granularity === granularity);
+    if (!these.length) continue;
+    main.append(el("h3", {text: title}), summaryTable(these, granularity));
+  }
+  if (!lines.length) main.append(el("div", {class: "empty", text: "No model is selected, or no cell is in this group."}));
+}
+
 function render() {
   const main = document.getElementById("detail"); main.replaceChildren();
-  if (!selected) { main.append(el("div", {class: "empty", text: "Pick a row on the left."})); return; }
+  document.getElementById("home-link").className = selected ? "" : "here";
+  if (!selected) { renderHome(main); main.scrollTop = 0; return; }
   const row = selected;
-  main.append(el("h2", {text: row.id}),
+  main.append(el("a", {href: "#", class: "back", text: "← Summary"}), el("h2", {text: row.id}),
     el("div", {}, chip(row.group), chip(row.signal), chip(row.gold_positive ? "gold positive" : "gold negative", row.gold_positive ? "pos" : ""),
       chip("device: " + (DATA.device || "not recorded")), chip("score threshold " + THRESHOLD)));
   const scanned = new Set(row.cells.map(c => c.part));
@@ -274,8 +397,14 @@ function render() {
   }
   if (!keys.length) main.append(el("div", {class: "empty", text: "No model is selected."}));
 }
-selected = DATA.rows.find(r => "#" + r.id === location.hash) || null;
-renderList(); render();
+function route() {
+  const id = decodeURIComponent(location.hash.slice(1));
+  selected = DATA.rows.find(r => r.id === id) || null;
+  renderList(); render();
+  if (selected) document.getElementById("detail").scrollTop = 0;
+}
+window.addEventListener("hashchange", route);
+route();
 </script>
 </body>
 </html>

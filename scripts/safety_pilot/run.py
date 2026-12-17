@@ -8,9 +8,11 @@ Run from the repository root::
     python -m scripts.safety_pilot.run --models audit-small --package audit-small=<folder>
 
 It loads each model, runs every pilot row of the signals the run covers through ``detect``, and
-prints one line per model and group of rows, each marked IN-DOMAIN (the model was trained on that
-signal, part and source families), ZERO-SHOT, or TRAINED PART, FAMILIES NOT VERIFIED, with the
-result its model card publishes for the signal on another set listed beside it. A cell the model cannot give (unsafe over an answer on Vela 2.0) is reported as
+prints one line per model and group of rows. Each line says two separate things: whether the model
+was trained to answer that question on that part (trained, untrained or unsupported, from the
+support matrix), and what its training data says about the rows (rows seen, same source, families
+held out or unknown, from the local records; see :mod:`scripts.safety_pilot.standing`). The result
+its model card publishes for the signal on another set is listed beside it. A cell the model cannot give (unsafe over an answer on Vela 2.0) is reported as
 NOT SUPPORTED. A span signal gets untyped span-F1 (the headline),
 typed span-F1 on the signal's labels, and example-F1. A request score (attack, and unsafe on the
 safety-prompt rows) gets AUROC and F1 at 0.5, with the gold "the row has any gold span of the
@@ -45,8 +47,8 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -68,6 +70,7 @@ from lettucedetect.detectors.vela_dialects import (
     Scan,
     get_dialect,
 )
+from scripts.safety_pilot import standing
 from scripts.safety_pilot.sample import DEFAULT_OUT
 from scripts.safety_pilot.score import (
     PilotSpan,
@@ -76,6 +79,7 @@ from scripts.safety_pilot.score import (
     score_request_scores,
     score_spans,
 )
+from scripts.safety_pilot.standing import TrainingData
 
 # The labels of each signal's typed score: the 17 personal-data types, and for toxic the trained
 # S-codes (S1 to S12 and S14) only, since the other hazard labels do not have the same meaning in
@@ -97,17 +101,15 @@ class Model:
     :param weights_detail: what the weights are made of and the dtype they load in, which the
         reason a model is not run repeats.
     :param package: whether it is a local package, loaded from a folder, and not a hub model.
-    :param standing: how the model stands on the source families of each row group, by group:
-        ``IN_DOMAIN`` (checked against what the model was trained on, and trained on them) or
-        ``ZERO_SHOT`` (checked, and held out of its training). A group that is not listed is
-        unverified, never in-domain: a new group has to be checked before it can be called that.
+
+    What the model's training data says about a group of rows is not held here: it comes from
+    in-house records, which :mod:`scripts.safety_pilot.standing` reads from the local data folder.
     """
 
     hub_id: str
     weights_gb: float
     weights_detail: str
     package: bool = False
-    standing: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Refuse an id the library's registry does not hold, so the two tables cannot drift."""
@@ -118,40 +120,6 @@ class Model:
     def dialect(self) -> str:
         """The dialect the registry holds for the model."""
         return AuditDialect.name if self.hub_id in AUDIT_MODELS else VELA_MODELS[self.hub_id]
-
-
-IN_DOMAIN = "in-domain"
-ZERO_SHOT = "zero-shot"
-
-# The Vela 2.0 cards publish an attack result on unseen families beside the trained ones, and the
-# pilot's held-out attack families are the unseen ones, so those rows are zero-shot for it. The
-# attack_indirect group is not listed: no card says which source families a model has seen.
-_VELA2_STANDING: dict[str, str] = {
-    "pii": IN_DOMAIN,
-    "toxic_prompt": IN_DOMAIN,
-    "toxic_response": IN_DOMAIN,
-    "attack_indist": IN_DOMAIN,
-    "attack_heldout": ZERO_SHOT,
-}
-
-# The Vela 3 cards report no toxic spans (Vela 3 fast: not run) and no attack result on the pilot's
-# families, so the toxic groups and the known attack families are not listed: nothing checks them
-# against what these models were trained on. Personal data and the held-out attack families
-# stand as they do for Vela 2.0.
-_VELA3_STANDING: dict[str, str] = {"pii": IN_DOMAIN, "attack_heldout": ZERO_SHOT}
-
-# The three audit models were trained on the in-house data the pilot is drawn from: its own record of
-# which test sets are in-domain for which model lists them in-domain on the personal-data, safety
-# and attack test sets. The attack test set holds the held-out attack families apart from the
-# trained ones, so that group is zero-shot for them, and the other two attack groups are in-domain.
-_AUDIT_STANDING: dict[str, str] = {
-    "pii": IN_DOMAIN,
-    "toxic_prompt": IN_DOMAIN,
-    "toxic_response": IN_DOMAIN,
-    "attack_indist": IN_DOMAIN,
-    "attack_indirect": IN_DOMAIN,
-    "attack_heldout": ZERO_SHOT,
-}
 
 
 # Room to read one 8K-token text on top of the weights, in gigabytes. It is an estimate, unlike the
@@ -178,49 +146,25 @@ def _on_d3(own: float, base: str, base_gb: float) -> str:
 
 
 MODELS: dict[str, Model] = {
-    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", 1.236, _FP32, standing=_VELA2_STANDING),
-    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", 3.023, _VELA2_FP32, standing=_VELA2_STANDING),
-    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", 16.856, _VELA2_FP32, standing=_VELA2_STANDING),
-    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", 31.799, _VELA2_FP32, standing=_VELA2_STANDING),
-    "vela3-fast": Model("vllm-sr/vela3-fast", 6.590, _FP32, package=True, standing=_VELA3_STANDING),
-    "vela3.1-fast": Model(
-        "vllm-sr/vela3.1-fast", 7.652, _FP32, package=True, standing=_VELA3_STANDING
-    ),
-    "vela3.1-pico-150m": Model(
-        "vllm-sr/vela3.1-pico-150m", 0.613, _FP32, package=True, standing=_VELA3_STANDING
-    ),
-    "vela3.1-pico-380m": Model(
-        "vllm-sr/vela3.1-pico-380m", 1.524, _FP32, package=True, standing=_VELA3_STANDING
-    ),
-    "audit-small": Model(
-        "KRLabsOrg/audit-small", 1.524, _FP32, package=True, standing=_AUDIT_STANDING
-    ),
+    "vela2-0.3b": Model("vllm-sr/Vela-2.0-0.3B", 1.236, _FP32),
+    "vela2-0.8b": Model("vllm-sr/Vela-2.0-0.8B", 3.023, _VELA2_FP32),
+    "vela2-4b": Model("vllm-sr/Vela-2.0-4B", 16.856, _VELA2_FP32),
+    "vela2-9b": Model("vllm-sr/Vela-2.0-9B", 31.799, _VELA2_FP32),
+    "vela3-fast": Model("vllm-sr/vela3-fast", 6.590, _FP32, package=True),
+    "vela3.1-fast": Model("vllm-sr/vela3.1-fast", 7.652, _FP32, package=True),
+    "vela3.1-pico-150m": Model("vllm-sr/vela3.1-pico-150m", 0.613, _FP32, package=True),
+    "vela3.1-pico-380m": Model("vllm-sr/vela3.1-pico-380m", 1.524, _FP32, package=True),
+    "audit-small": Model("KRLabsOrg/audit-small", 1.524, _FP32, package=True),
     "audit-large": Model(
-        "KRLabsOrg/audit-large",
-        12.189,
-        _on_d3(3.108, "d3-mini", 9.081),
-        package=True,
-        standing=_AUDIT_STANDING,
+        "KRLabsOrg/audit-large", 12.189, _on_d3(3.108, "d3-mini", 9.081), package=True
     ),
     "audit-9b": Model(
-        "KRLabsOrg/audit-9b",
-        22.939,
-        _on_d3(6.149, "d3-flash", 16.790),
-        package=True,
-        standing=_AUDIT_STANDING,
+        "KRLabsOrg/audit-9b", 22.939, _on_d3(6.149, "d3-flash", 16.790), package=True
     ),
-    "vela3-lite": Model(
-        "vllm-sr/vela3-lite", 1.929, _on_d3(0.222, "d3-lite", 1.707), standing=_VELA3_STANDING
-    ),
-    "vela3-mini": Model(
-        "vllm-sr/vela3-mini", 10.223, _on_d3(1.142, "d3-mini", 9.081), standing=_VELA3_STANDING
-    ),
-    "vela3-flash": Model(
-        "vllm-sr/vela3-flash", 20.821, _on_d3(4.031, "d3-flash", 16.790), standing=_VELA3_STANDING
-    ),
-    "vela3-turbo": Model(
-        "vllm-sr/vela3-turbo", 58.335, _on_d3(6.159, "d3-turbo", 52.176), standing=_VELA3_STANDING
-    ),
+    "vela3-lite": Model("vllm-sr/vela3-lite", 1.929, _on_d3(0.222, "d3-lite", 1.707)),
+    "vela3-mini": Model("vllm-sr/vela3-mini", 10.223, _on_d3(1.142, "d3-mini", 9.081)),
+    "vela3-flash": Model("vllm-sr/vela3-flash", 20.821, _on_d3(4.031, "d3-flash", 16.790)),
+    "vela3-turbo": Model("vllm-sr/vela3-turbo", 58.335, _on_d3(6.159, "d3-turbo", 52.176)),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another
@@ -531,31 +475,38 @@ def cells(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str, str], list[di
     return found
 
 
+def trained_for(model: Model, signal: str, part: str, granularity: str | None = None) -> str:
+    """Return whether the model was trained to answer this signal on this part.
+
+    It is the support matrix cell of the model's dialect: trained, untrained or unsupported. The
+    maintainers' evidence file (``docs/maintainers/vela-support-evidence.md``) gives what
+    each cell rests on; all sizes of a family share it.
+    """
+    return get_dialect(model.dialect).support(_scan(signal, part, granularity))
+
+
+def training_data(name: str, group: str, signal: str, row_ids: Iterable[str]) -> TrainingData:
+    """Return what the model's training data says about a group's rows, from the local records."""
+    return standing.default().of(name, group, signal, row_ids)
+
+
 def cell_marker(
-    model: Model,
+    name: str,
+    group: str,
     signal: str,
     part: str,
-    group: str | None = None,
+    row_ids: Iterable[str],
     granularity: str | None = None,
 ) -> str:
-    """Return how the model stands on a cell: in-domain, zero-shot or not verified.
+    """Return the two things a cell's numbers depend on, for a line of the runner's output.
 
-    The support matrix says whether the model was trained for the signal and the part; it belongs
-    to the dialect, so all sizes of a family share it. An untrained part is zero-shot. A trained
-    part is then judged by the families of the group (``Model.standing``): in-domain or zero-shot
-    where the table says so, and otherwise not verified. A cell with no group, or a group the
-    table does not list, is never marked in-domain.
+    One is whether the model was trained for the question (:func:`trained_for`), the other what its
+    training data says about the rows (:func:`training_data`). They are separate: a trained
+    question can be asked of rows the model has seen, and an untrained one of rows it has not.
     """
-    scan = _scan(signal, part, granularity)
-    support = get_dialect(model.dialect).support(scan)
-    if support != "trained":
-        return "ZERO-SHOT, UNTRAINED PART"
-    standing = model.standing.get(group) if group is not None else None
-    if standing == IN_DOMAIN:
-        return "IN-DOMAIN"
-    if standing == ZERO_SHOT:
-        return "ZERO-SHOT, FAMILIES HELD OUT"
-    return "TRAINED PART, FAMILIES NOT VERIFIED"
+    question = trained_for(MODELS[name], signal, part, granularity)
+    data = training_data(name, group, signal, row_ids)
+    return f"[question: {question}; training data: {data.label}]"
 
 
 def card_lines(
@@ -592,15 +543,16 @@ def not_run_lines(name: str, rows: list[dict[str, Any]], reason: str) -> list[st
     """
     model = MODELS[name]
     lines = []
-    for group, signal, part, granularity in cells(rows):
+    for (group, signal, part, granularity), job_rows in cells(rows).items():
         if not supports(model, signal, part, granularity):
             if not is_attack_spans(signal, granularity):  # a model without them has no such cell
                 lines.append(_not_supported_line(name, group, signal, part))
             continue
         label = signal_label(signal, granularity)
+        ids = [row["id"] for row in job_rows]
         lines.append(
             f"{name:<12} {group:<16} {label}/{part:<8} NOT RUN: {reason}"
-            f" {cell_marker(model, signal, part, group, granularity)}"
+            f" {cell_marker(name, group, signal, part, ids, granularity)}"
         )
         lines.extend(card_lines(name, group, signal, part, granularity))
     return lines + not_in_pilot_lines(name)
@@ -719,10 +671,11 @@ def run_model(
         else:
             body = _span_body(score_spans(gold_spans, predicted, TYPED_LABELS.get(signal)))
         seconds = time.perf_counter() - started
+        ids = [row["id"] for row in job_rows]
         print(
             _line(name, group, signal_label(signal, granularity), part, body, seconds)
             + (f" SKIPPED {skipped} rows with nothing to scan" if skipped else "")
-            + f" {cell_marker(model, signal, part, group, granularity)}"
+            + f" {cell_marker(name, group, signal, part, ids, granularity)}"
         )
         for card in card_lines(name, group, signal, part, granularity):
             print(card)
@@ -811,6 +764,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.models) > 1:
         return _run_each_in_its_own_process(args.models, args.pilot, args.device, given)
 
+    standing.use_pilot(args.pilot)
     rows = _read_rows(args.pilot / "pilot.jsonl")
     print(f"{len(rows)} pilot rows on {args.device}")
     for name in args.models:

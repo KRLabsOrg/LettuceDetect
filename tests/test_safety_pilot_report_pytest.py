@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 
-from scripts.safety_pilot import report, run
+import pytest
+
+from scripts.safety_pilot import report, run, standing
 
 # Made-up rows: one personal-data row, two heldout-attack rows (one with a gold span, one without)
 # and one toxic prompt row.
@@ -59,6 +61,12 @@ PREDICTIONS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def no_local_records(monkeypatch):
+    """Keep the tests off the local standing file: every group unknown, no row checked."""
+    monkeypatch.setattr(standing, "default", standing.Standing.empty)
+
+
 def build() -> str:
     return report.build_report(
         ROWS, PREDICTIONS, {"vela2-4b": "needs a GPU host"}, names=["vela2-0.3b", "vela2-4b"]
@@ -70,8 +78,13 @@ def cells_of(line: str) -> list[str]:
 
 
 def metric_cells(line: str) -> list[str]:
-    """Return the cells between the row count and the standing of a score line."""
-    return cells_of(line)[4:-3]
+    """Return the cells between the row count and the unseen-rows metric of a score line."""
+    return cells_of(line)[4:-5]
+
+
+def tail_of(line: str) -> list[str]:
+    """Return the unseen-rows metric, the question and the training data of a line."""
+    return cells_of(line)[-5:-2]
 
 
 def line_of(text: str, *needles: str) -> str:
@@ -84,16 +97,14 @@ def test_a_span_cell_gives_span_f1_typed_f1_and_example_f1_with_its_row_count():
     line = line_of(build(), "vela2-0.3b", "pii", "request")
     assert "| 1 |" in line  # the row count
     assert "1.000" in line  # span-F1, typed span-F1 and example-F1 of a perfect hit
-    assert "IN-DOMAIN" in line
+    assert tail_of(line) == ["not checked", "trained", "unknown: nothing written says either way"]
 
 
 def test_a_request_score_cell_gives_auroc_and_f1_with_positives_counted_from_gold_spans():
     line = line_of(build(), "vela2-0.3b", "attack_heldout", "| attack/request")
     assert "| 2 |" in line
     assert "1.000" in line  # AUROC: the gold-span row scores above the one with none
-    # The held-out attack families are unseen by the model, so the number is a zero-shot one.
-    assert "ZERO-SHOT, FAMILIES HELD OUT" in line
-    assert "IN-DOMAIN" not in line
+    assert tail_of(line)[1] == "trained"
 
 
 def test_the_unsafe_score_of_a_toxic_row_has_gold_that_the_row_has_any_toxic_span():
@@ -110,7 +121,7 @@ def test_a_cell_the_model_cannot_give_is_not_supported():
     text = report.build_report(ROWS, PREDICTIONS, {}, names=["vela2-0.3b"])
     # Vela 2.0 has no toxic span over a request that is trained, but it is supported untrained.
     assert "NOT SUPPORTED" not in line_of(text, "vela2-0.3b", "toxic_prompt", "toxic/request")
-    assert "ZERO-SHOT" in line_of(text, "vela2-0.3b", "toxic_prompt", "toxic/request")
+    assert tail_of(line_of(text, "vela2-0.3b", "toxic_prompt", "toxic/request"))[1] == "untrained"
 
 
 def test_a_model_not_run_is_listed_with_the_reason_and_never_with_numbers():
@@ -179,17 +190,54 @@ def test_the_indirect_attack_score_and_spans_are_two_cells_never_pooled_with_the
     score = line_of(text, "audit-small", "attack_indirect", "attack/source")
     spans = line_of(text, "audit-small", "attack_indirect", "attack-spans/source")
 
-    assert "ZERO-SHOT, UNTRAINED PART" in score
+    assert tail_of(score)[1] == "untrained"
     assert "0.000" in score  # the score ranks the clean row above the attack: AUROC 0
-    assert "IN-DOMAIN" in spans
+    assert tail_of(spans)[1] == "trained"
     assert "1.000" in spans  # the source span is found exactly
     assert "attack_heldout" not in score + spans
 
 
-def test_a_vela_model_has_a_zero_shot_attack_span_cell():
+def test_a_vela_model_has_an_untrained_attack_span_cell():
     text = report.build_report(INDIRECT_ROWS, {}, {}, names=["vela2-0.3b"])
 
-    assert "ZERO-SHOT, UNTRAINED PART" in line_of(text, "vela2-0.3b", "attack-spans/source")
+    assert tail_of(line_of(text, "vela2-0.3b", "attack-spans/source"))[1] == "untrained"
+
+
+def checked(monkeypatch, seen: set[str], reason: str = "written reason") -> None:
+    """Say that the attack rows were checked against vela2-0.3b's training data."""
+    records = standing.Standing(
+        test_sets={"attack_heldout": "atk"},
+        record={"vela2-0.3b|atk": (standing.SAME_SOURCE, reason)},
+        evidence=[],
+        seen={"vela2-0.3b": frozenset(seen)},
+        checked={"vela2-0.3b": frozenset({"atk"})},
+        row_check_source="in-house/check.json",
+    )
+    monkeypatch.setattr(standing, "default", lambda: records)
+
+
+def test_the_unseen_rows_are_scored_apart_with_their_count(monkeypatch):
+    checked(monkeypatch, {"r-atk-2"})
+    line = line_of(build(), "vela2-0.3b", "attack_heldout", "| attack/request")
+    unseen, question, data = tail_of(line)
+    # one positive row is left, and AUROC has no negative to rank it against
+    assert unseen == "- (1 of 2 rows)"
+    assert question == "trained"
+    assert data.startswith("rows seen (1 of 2): ")
+
+
+def test_a_group_whose_rows_were_all_seen_says_so(monkeypatch):
+    checked(monkeypatch, {"r-atk-1", "r-atk-2"})
+    line = line_of(build(), "vela2-0.3b", "attack_heldout", "| attack/request")
+    assert tail_of(line)[0] == "no unseen rows"
+
+
+def test_the_report_gives_the_reason_as_written_and_never_where_it_is_written(monkeypatch):
+    checked(monkeypatch, set())
+    text = build()
+    line = line_of(text, "vela2-0.3b", "attack_heldout", "| attack/request")
+    assert tail_of(line)[2] == "same source: written reason"
+    assert "in-house/check.json" not in text
 
 
 def test_a_span_cell_gives_its_gold_positive_rows_so_that_a_cell_without_negatives_is_visible():

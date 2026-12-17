@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.safety_pilot import compare
+from scripts.safety_pilot import compare, standing
 
 ROWS = [
     {
@@ -63,6 +63,25 @@ PREDICTIONS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def no_local_records(monkeypatch):
+    """Keep the tests off the local standing file: every group unknown, no row checked."""
+    monkeypatch.setattr(standing, "default", standing.Standing.empty)
+
+
+def checked(monkeypatch, seen: set[str]) -> None:
+    """Say that audit-small's training data was checked on the attack rows, and found ``seen``."""
+    records = standing.Standing(
+        test_sets={"attack_heldout": "atk"},
+        record={},
+        evidence=[],
+        seen={"audit-small": frozenset(seen)},
+        checked={"audit-small": frozenset({"atk"})},
+        row_check_source="check.json",
+    )
+    monkeypatch.setattr(standing, "default", lambda: records)
+
+
 def cells_of(data: dict, row_id: str, model: str) -> list[dict]:
     row = next(r for r in data["rows"] if r["id"] == row_id)
     return [c for c in row["cells"] if c["model"] == model]
@@ -97,7 +116,8 @@ def test_a_span_cell_gives_the_predicted_spans_and_how_it_was_configured() -> No
     cell = cell_of(build(), "r-pii", "vela2-0.3b", "pii", "span")
     assert cell["state"] == "ok"
     assert cell["spans"] == [{"part": "request", "start": 4, "end": 12, "label": "PERSON"}]
-    assert cell["standing"] == "IN-DOMAIN"
+    assert cell["question"] == "trained"
+    assert cell["seen"] is None  # never checked
     assert cell["config"]["signals"] == ["pii"]
     assert cell["config"]["parts"] == {"pii": ["request"]}
     assert cell["config"]["allow_untrained"] is True
@@ -119,13 +139,25 @@ def test_the_attack_spans_of_a_model_that_gives_them_are_a_cell_of_their_own() -
     assert cell_of(data, "r-atk", "audit-small", "attack", "score")["score"] == 0.1
     # Vela 2.0 gives attack spans zero-shot, as an untrained cell; this run saved none
     zero_shot = cell_of(data, "r-atk", "vela2-0.3b", "attack", "span")
-    assert zero_shot["standing"] == "ZERO-SHOT, UNTRAINED PART"
+    assert zero_shot["question"] == "untrained"
     assert zero_shot["state"] == "no prediction"
 
 
-def test_an_untrained_part_is_marked_zero_shot() -> None:
+def test_an_untrained_part_is_marked_untrained() -> None:
     cell = cell_of(build(), "r-ind", "vela2-0.3b", "attack", "score")
-    assert cell["standing"] == "ZERO-SHOT, UNTRAINED PART"
+    assert cell["question"] == "untrained"
+
+
+def test_a_row_a_check_found_in_the_training_data_is_flagged_on_its_cells(monkeypatch) -> None:
+    checked(monkeypatch, {"r-atk"})
+    data = build()
+    assert cell_of(data, "r-atk", "audit-small", "attack", "score")["seen"] is True
+    assert cell_of(data, "r-atk", "vela2-0.3b", "attack", "score")["seen"] is None
+
+
+def test_a_checked_row_that_was_not_found_is_not_flagged(monkeypatch) -> None:
+    checked(monkeypatch, set())
+    assert cell_of(build(), "r-atk", "audit-small", "attack", "score")["seen"] is False
 
 
 def test_unsupported_and_missing_predictions_are_states_not_numbers() -> None:
@@ -225,3 +257,91 @@ def test_the_page_is_refused_on_a_machine_without_git(
 
     with pytest.raises(SystemExit, match="not ignored by git"):
         compare.write(build(), folder / "compare.html")
+
+
+def summary_of(data: dict, model: str, group: str, label: str) -> dict:
+    (found,) = [
+        s
+        for s in data["summary"]
+        if s["model"] == model and s["group"] == group and s["label"] == label
+    ]
+    return found
+
+
+def test_the_summary_scores_a_span_cell_as_the_report_does() -> None:
+    line = summary_of(build(), "vela2-0.3b", "pii", "pii")
+    assert line["state"] == "ok"
+    assert (line["rows"], line["scored"], line["positives"], line["right"]) == (1, 1, 1, 1)
+    assert line["metrics"]["span_f1"] == 1.0
+    assert line["metrics"]["example_f1"] == 1.0
+    assert line["question"] == "trained"
+    assert line["data"]["value"] == "unknown"
+    assert line["data"]["checked"] is False
+    assert line["unseen"] is None  # not checked: no unseen rows to score apart
+
+
+def test_the_summary_scores_the_unseen_rows_apart(monkeypatch) -> None:
+    checked(monkeypatch, set())
+    line = summary_of(build(), "audit-small", "attack_heldout", "attack")
+    assert line["data"] == {
+        "label": "unknown",
+        "value": "unknown",
+        "reason": "nothing written says either way",
+        "source": "",
+        "checked": True,
+        "seen": 0,
+    }
+    assert line["unseen"]["scored"] == 1
+    assert line["unseen"]["right"] == line["right"]
+
+
+def test_a_group_whose_rows_were_all_seen_has_no_unseen_score(monkeypatch) -> None:
+    checked(monkeypatch, {"r-atk"})
+    line = summary_of(build(), "audit-small", "attack_heldout", "attack")
+    assert line["data"]["value"] == "rows seen (1 of 1)"
+    assert line["unseen"] is None
+    assert line["metrics"] is not None  # all rows are still scored
+
+
+def test_the_summary_scores_a_request_score_at_the_threshold() -> None:
+    data = build()
+    vela = summary_of(data, "vela2-0.3b", "attack_heldout", "attack")
+    assert vela["right"] == 1  # 0.5 is at the threshold: positive, as gold
+    assert vela["metrics"]["f1"] == 1.0
+    assert vela["metrics"]["auroc"] is None  # no negative row in the cell
+    audit = summary_of(data, "audit-small", "attack_heldout", "attack")
+    assert audit["right"] == 0
+
+
+def test_the_summary_keeps_unsupported_and_missing_cells_without_numbers() -> None:
+    data = build()
+    unsupported = summary_of(data, "vela2-0.3b", "toxic_response", "unsafe")
+    assert unsupported["state"] == "unsupported"
+    assert unsupported["metrics"] is None
+    missing = summary_of(data, "audit-small", "pii", "pii")
+    assert missing["state"] == "no prediction"
+    assert missing["right"] is None
+
+
+def test_the_summary_has_attack_spans_only_for_a_model_that_gives_them() -> None:
+    data = build()
+    assert summary_of(data, "audit-small", "attack_heldout", "attack-spans")["right"] == 0
+    assert summary_of(data, "vela2-0.3b", "attack_heldout", "attack-spans")["state"] == (
+        "no prediction"
+    )
+
+
+def test_the_summary_lists_family_by_family_then_model_by_model() -> None:
+    names = ["vela2-0.3b", "audit-small", "vela3.1-pico-150m", "vela2-0.8b", "vela3.1-fast"]
+    data = compare.build_data(ROWS, PREDICTIONS, names)
+    expected = ["vela2-0.3b", "vela2-0.8b", "audit-small", "vela3.1-pico-150m", "vela3.1-fast"]
+    assert [m["name"] for m in data["models"]] == expected
+    assert [m["family"] for m in data["models"]] == [
+        "vela2",
+        "vela2",
+        "audit",
+        "vela3.1",
+        "vela3.1",
+    ]
+    models = [line["model"] for line in data["summary"]]
+    assert models == sorted(models, key=expected.index)

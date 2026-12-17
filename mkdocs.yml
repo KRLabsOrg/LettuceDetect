@@ -4,6 +4,10 @@ site_url: https://krlabsorg.github.io/LettuceDetect
 repo_url: https://github.com/KRLabsOrg/LettuceDetect
 repo_name: KRLabsOrg/LettuceDetect
 
+# For maintainers, read in the repository: not part of the published docs.
+exclude_docs: |
+  maintainers/
+
 theme:
   name: material
   logo: assets/logo.png

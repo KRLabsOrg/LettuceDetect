@@ -7,9 +7,10 @@ Run from the repository root::
 It writes ``report.md`` into the pilot folder (``--out -`` prints it instead). It reads ``pilot.jsonl`` and every ``pred-<model>.jsonl`` the runner wrote into the ignored local
 data folder, scores them again with the same scorer, and prints one markdown report: a table of span
 signals and a table of request scores, one line per model, group of rows and signal. Each line has
-the row count of its cell, the metrics, how the model stands there (IN-DOMAIN, ZERO-SHOT or
-TRAINED PART, FAMILIES NOT VERIFIED), and the
-card result of the same signal, marked as another set than the pilot. A model that was not run is
+the row count of its cell, the metrics, the headline metric again on the rows the model's training
+data does not hold, whether the model was trained for the question (trained or untrained), what its
+training data says about the rows (rows seen, same source, families held out or unknown, with the
+reason), and the card result of the same signal, marked as another set than the pilot. A model that was not run is
 listed with the reason and never with numbers: the reason given with ``--not-run``, else the one the
 runner saved in ``not-run-<model>.txt`` when it skipped the model. A model with neither predictions
 nor a reason says which file it has no predictions in.
@@ -28,7 +29,7 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -38,21 +39,23 @@ from scripts.safety_pilot.run import (
     CARD_RESULTS,
     MODELS,
     TYPED_LABELS,
-    cell_marker,
     supports,
+    trained_for,
+    training_data,
 )
 from scripts.safety_pilot.sample import DEFAULT_OUT
 from scripts.safety_pilot.score import score_request_scores, score_spans
+from scripts.safety_pilot.standing import TrainingData
 
 Prediction = dict[str, Any]
 
 SPAN_HEADER = (
-    "| Model | Group | Signal/part | Rows | Positive rows | Span-F1 | Typed span-F1 | Example-F1 | Standing "
-    "| Card result (different set) | Comment |"
+    "| Model | Group | Signal/part | Rows | Positive rows | Span-F1 | Typed span-F1 | Example-F1 "
+    "| Span-F1, unseen rows | Question | Training data | Card result (different set) | Comment |"
 )
 SCORE_HEADER = (
-    "| Model | Group | Signal/part | Rows | Positives | AUROC | F1 at 0.5 | Standing "
-    "| Card result (different set) | Comment |"
+    "| Model | Group | Signal/part | Rows | Positives | AUROC | F1 at 0.5 | AUROC, unseen rows "
+    "| Question | Training data | Card result (different set) | Comment |"
 )
 
 METHOD = """\
@@ -70,15 +73,25 @@ user's request; families held out of training, and known families); `attack_indi
 **How to read a line.** Each line is one model on one group of pilot rows and one signal. *Rows* is
 the number of rows of that cell. A cell with no numbers has a dash in every metric and says why in
 the last column, *Comment*: NOT RUN with the reason, NOT SUPPORTED by this model, or no predictions
-found. The *standing* says whether the model was trained on that signal
-and part, and on the source families of the group (IN-DOMAIN: the model was trained for it on data
-from the same families as the in-house data, so the number is not zero-shot), or whether the cell
-is ZERO-SHOT. ZERO-SHOT, UNTRAINED PART means the model answers but
-was never trained for that part; the cell was run with the opt-in and is not the model's intended
-use. ZERO-SHOT, FAMILIES HELD OUT means the part is trained but the group's families are ones the
-model has not seen. TRAINED PART, FAMILIES NOT VERIFIED means the part is trained but nobody has
-checked the group's families against the model's training data, so the cell is not called
-in-domain: a group is in-domain only where the runner's table says so, and any other is unverified. The *card result* is what the model card publishes
+found. Two columns say what a number can be read as, and they are separate questions.
+
+*Question* says whether the model was trained to answer this signal on this part: *trained*, or
+*untrained*, where the model answers but was never trained for that part; such a cell was run with
+the opt-in and is not the model's intended use. What each trained cell rests on is in the
+library's repository, in `docs/maintainers/vela-support-evidence.md`.
+
+*Training data* says what is written about the model's training data and these rows, with the
+reason as it is written: *rows seen (n of N)*, where a contamination check found n of the rows in
+the training data; *same source*, where a record of the model's training says the test set is
+in-domain for it, or its card names a dataset the rows come from under that signal; *families held
+out*, where the model's training pools are listed and the group's families are not in them; and
+*unknown*, where nothing written says either way. The most specific evidence wins, and a less
+specific one that says otherwise is named in brackets. Only *families held out* makes a number
+zero-shot; *unknown* does not. The *unseen rows* column scores the headline metric again on the
+rows a check did not find in the training data; it says *not checked* where the model's training
+data was never checked against the rows.
+
+The *card result* is what the model card publishes
 for the same signal on another set. It is a different set from the pilot, so the two numbers are
 beside each other for orientation and are never a like-for-like comparison.
 
@@ -99,9 +112,8 @@ positives says little about false positives. Read the row count beside each line
 scored on the attack score of the request. An indirect attack row is a question with one retrieved
 document or tool output as its source and is scored on the attack score over sources, and on source
 spans. Only audit-small was trained for attacks in a source, and only as spans, so its source spans
-are the trained path. The Vela models give attack spans zero-shot, with a question LettuceDetect
-words itself, and the score over sources is untrained for every model, audit-small included; those
-cells are ZERO-SHOT, UNTRAINED PART.
+are the trained path. The Vela models give attack spans untrained, with a question LettuceDetect
+words itself, and the score over sources is untrained for every model, audit-small included.
 """
 
 
@@ -117,7 +129,7 @@ def _pii_note(rows: Sequence[Mapping[str, Any]]) -> str:
     positives = sum(bool(row["gold"]) for row in pii)
     return (
         f" The personal-data cell has {positives} gold-positive rows of {len(pii)}; where its"
-        " standing is IN-DOMAIN its score is not a zero-shot result."
+        " training data is *same source*, its score is not a zero-shot result."
     )
 
 
@@ -209,12 +221,42 @@ def _cell_line(
     part: str,
     rows: int,
     metrics: Sequence[str],
-    standing: str,
+    unseen: str,
+    question: str,
+    data: str,
     card: str,
     comment: str = "",
 ) -> str:
-    cells = [name, group, f"{signal}/{part}", str(rows), *metrics, standing, card, comment]
-    return "| " + " | ".join(cells) + " |"
+    cells = [name, group, f"{signal}/{part}", str(rows), *metrics, unseen, question, data, card]
+    return "| " + " | ".join([*cells, comment]) + " |"
+
+
+Cell = Callable[[str, list[dict[str, Any]], dict[tuple[str, str, str], Any]], tuple[list[str], int]]
+
+
+def data_text(data: TrainingData) -> str:
+    """Return the training-data cell of a report line: the value and the reason as written."""
+    return f"{data.label}: {data.reason}"
+
+
+def _unseen(
+    cell: Cell,
+    signal: str,
+    job_rows: list[dict[str, Any]],
+    pred: dict[tuple[str, str, str], Any],
+    data: TrainingData,
+) -> str:
+    """Return the headline metric on the rows a check did not find in the training data.
+
+    The headline is the second metric of a cell: span-F1 for spans, AUROC for scores.
+    """
+    if data.seen is None:
+        return "not checked"
+    unseen = [row for row in job_rows if row["id"] not in data.seen]
+    if not unseen:
+        return "no unseen rows"
+    metrics, count = cell(signal, unseen, pred)
+    return f"{metrics[1]} ({count} of {len(job_rows)} rows)" if count else "-"
 
 
 def _span_cell(
@@ -266,8 +308,8 @@ def build_report(
     :param names: the models to list, in order; every model the runner knows when ``None``.
     """
     names = list(MODELS) if names is None else list(names)
-    span_lines = [SPAN_HEADER, "|" + "---|" * 11]
-    score_lines = [SCORE_HEADER, "|" + "---|" * 10]
+    span_lines = [SPAN_HEADER, "|" + "---|" * 13]
+    score_lines = [SCORE_HEADER, "|" + "---|" * 12]
     for name in names:
         model = MODELS[name]
         pred = _predictions_by_cell(predictions.get(name, ()))
@@ -277,22 +319,28 @@ def build_report(
             label = run.signal_label(signal, granularity)
 
             def line(
-                metrics: Sequence[str], count: int, standing: str, card: str, comment: str = ""
+                metrics: Sequence[str],
+                count: int,
+                marks: tuple[str, str, str],
+                card: str,
+                comment: str = "",
             ) -> str:
-                return _cell_line(name, group, label, part, count, metrics, standing, card, comment)
+                return _cell_line(name, group, label, part, count, metrics, *marks, card, comment)
 
             if not supports(model, signal, part, granularity):
                 if not run.is_attack_spans(signal, granularity):
                     unsupported = "NOT SUPPORTED by this model"
-                    lines.append(line(empty, len(job_rows), "-", "-", unsupported))
+                    marks = ("-", "unsupported", "-")
+                    lines.append(line(empty, len(job_rows), marks, "-", unsupported))
                 continue
-            standing = cell_marker(model, signal, part, group, granularity)
+            question = trained_for(model, signal, part, granularity)
+            data = training_data(name, group, signal, [row["id"] for row in job_rows])
             card = (
                 _card_text(name, group, signal, part)
                 if granularity == "score" or signal != "attack"
                 else "-"
             )
-            cell = _score_cell if granularity == "score" else _span_cell
+            cell: Cell = _score_cell if granularity == "score" else _span_cell
             metrics, count = ([], 0) if name in not_run else cell(signal, job_rows, pred)
             if name in not_run or not count:
                 reason = (
@@ -301,9 +349,11 @@ def build_report(
                     else f"no predictions found: pred-{name}.jsonl holds none for these rows and no"
                     f" reason was given; run the model, or pass --not-run {name}=REASON"
                 )
-                lines.append(line(empty, len(job_rows), standing, card, reason))
+                marks = ("-", question, data_text(data))
+                lines.append(line(empty, len(job_rows), marks, card, reason))
                 continue
-            lines.append(line(metrics, count, standing, card))
+            unseen = _unseen(cell, signal, job_rows, pred, data)
+            lines.append(line(metrics, count, (unseen, question, data_text(data)), card))
     return (
         "\n".join(
             [
@@ -354,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
         help="where to write the report; '-' prints it. Default: report.md in the pilot folder",
     )
     args = parser.parse_args(argv)
+    run.standing.use_pilot(args.pilot)
     not_run = {
         name: path.read_text(encoding="utf-8").strip()
         for name in MODELS
