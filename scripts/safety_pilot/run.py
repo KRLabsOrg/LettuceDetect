@@ -19,8 +19,13 @@ model is also scored on attack spans, as ``attack-spans``: trained on audit-smal
 Vela models. A model the
 device cannot hold is skipped, and the run says so. The Vela 3 fast and pico models are local
 packages: give each folder with ``--package NAME=FOLDER``, or have it in the Hugging Face
-cache. Two packages cannot share a process, so a run takes one of them; run the next in
-its own command. Per-row
+cache. Two packages of the same kind cannot share a process, so a run of several models scores
+each in a child process of its own, one after the other::
+
+    python -m scripts.safety_pilot.run --models vela2-0.3b audit-small vela3.1-fast \
+        --package audit-small=<folder> --package vela3.1-fast=<folder>
+
+Per-row
 predictions go to ``pred-<model>.jsonl`` next to the pilot, in the ignored local data folder; the
 report module (``python -m scripts.safety_pilot.report``) rebuilds the shareable table from them.
 Only the aggregates are for sharing: never rows, ids or the data's sources.
@@ -32,6 +37,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Mapping
@@ -633,6 +639,29 @@ def gold_span(span: dict[str, Any]) -> PilotSpan:
     )
 
 
+def _run_each_in_its_own_process(
+    names: list[str], pilot: Path, device: str, given: dict[str, Path]
+) -> int:
+    """Run each model in a child process of its own, one after the other.
+
+    Two packages of the same kind cannot share a process, and a model's memory is given back when
+    its process ends. A model whose process fails is reported and the others still run; the
+    return code is then non-zero.
+    """
+    failed = []
+    for name in names:
+        command = [sys.executable, "-m", "scripts.safety_pilot.run", "--models", name]
+        command += ["--pilot", str(pilot), "--device", device]
+        if name in given:
+            command += ["--package", f"{name}={given[name]}"]
+        # The command is this module run again, on one model name the parser checked.
+        if subprocess.run(command, check=False).returncode != 0:  # noqa: S603
+            failed.append(name)
+    if failed:
+        print(f"FAILED: the process of {', '.join(failed)} did not finish")
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the listed models on the pilot; skip those the device cannot hold."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -647,13 +676,9 @@ def main(argv: list[str] | None = None) -> int:
         help="the folder of a local Vela 3 package; the Hugging Face cache is used without it",
     )
     args = parser.parse_args(argv)
-    packages = [name for name in args.models if MODELS[name].package]
-    if len(packages) > 1:
-        raise SystemExit(
-            f"{', '.join(packages)} are local packages and cannot share a process: "
-            "run each in its own command."
-        )
     given = _package_args(args.package)
+    if len(args.models) > 1:
+        return _run_each_in_its_own_process(args.models, args.pilot, args.device, given)
 
     rows = _read_rows(args.pilot / "pilot.jsonl")
     print(f"{len(rows)} pilot rows on {args.device}")

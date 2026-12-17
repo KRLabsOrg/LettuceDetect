@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -205,12 +207,63 @@ def test_a_package_argument_names_a_package_model():
             run._package_args([bad])
 
 
-def test_two_packages_in_one_run_are_refused_because_they_cannot_share_a_process(capsys):
-    with pytest.raises(SystemExit) as info:
-        run.main(["--models", "vela3-fast", "vela3.1-fast"])
+def test_each_model_of_a_run_is_scored_in_its_own_process(monkeypatch):
+    started: list[list[str]] = []
 
-    assert info.value.code != 0
-    assert "own" in str(info.value)
+    def fake_run(command, check):
+        started.append(command)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(run.subprocess, "run", fake_run)
+
+    code = run.main(
+        [
+            "--models",
+            "vela2-0.3b",
+            "audit-small",
+            "vela3.1-fast",
+            "--device",
+            "mps",
+            "--pilot",
+            "/pilot",
+            "--package",
+            "audit-small=/audit",
+            "--package",
+            "vela3.1-fast=/fast",
+        ]
+    )
+
+    assert code == 0
+    assert [command[command.index("--models") + 1 :][:1] for command in started] == [
+        ["vela2-0.3b"],
+        ["audit-small"],
+        ["vela3.1-fast"],
+    ]
+    for command in started:
+        assert command[:3] == [sys.executable, "-m", "scripts.safety_pilot.run"]
+        assert command[command.index("--device") + 1] == "mps"
+        assert command[command.index("--pilot") + 1] == "/pilot"
+        assert command.count("--models") == 1
+    assert "audit-small=/audit" in started[1]
+    assert "vela3.1-fast=/fast" in started[2]
+    assert "--package" not in started[0]
+
+
+def test_a_model_whose_process_fails_is_reported_and_the_others_still_run(monkeypatch, capsys):
+    started: list[str] = []
+
+    def fake_run(command, check):
+        name = command[command.index("--models") + 1]
+        started.append(name)
+        return subprocess.CompletedProcess(command, 1 if name == "vela2-0.3b" else 0)
+
+    monkeypatch.setattr(run.subprocess, "run", fake_run)
+
+    code = run.main(["--models", "vela2-0.3b", "vela2-0.8b"])
+
+    assert code != 0
+    assert started == ["vela2-0.3b", "vela2-0.8b"]
+    assert "vela2-0.3b" in capsys.readouterr().out
 
 
 # -- Vela 3 on d3: lite, mini, flash and turbo ----------------------------------------------------
