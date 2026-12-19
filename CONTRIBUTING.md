@@ -2,6 +2,9 @@
 
 Thanks for your interest in contributing! This guide will get you up and running.
 
+Coding agents and anyone new to the code can start with [AGENTS.md](AGENTS.md), a one-screen
+summary of this guide.
+
 ## Setup
 
 ```bash
