@@ -4,7 +4,9 @@
 
 ## Related issue
 
-<!-- Link the issue this closes or relates to, for example: Closes #123. -->
+<!-- Required. Name the issue this PR closes, so GitHub closes it on merge. If there is no issue, replace the line with "No issue:" and the reason. -->
+
+Closes #
 
 ## Type of change
 
