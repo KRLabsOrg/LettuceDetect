@@ -193,7 +193,8 @@ its own branch there. Detectors for other models, and detectors without a model 
    python -m pytest
    ```
 
-5. **Open a pull request** against `main`. CI will run lint and tests automatically.
+5. **Open a pull request** against `main`, with the issue it closes on the `Closes #` line of the
+   template (or `No issue:` and the reason). CI will run lint and tests automatically.
 
 ## What to work on
 
