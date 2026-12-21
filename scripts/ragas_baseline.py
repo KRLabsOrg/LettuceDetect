@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 
@@ -44,21 +45,36 @@ def evaluate_metrics(sample, llm):
     metric = Faithfulness(llm=llm)
     results = {}
     try:
-        results["faithfulness"] = metric.single_turn_score(sample)
+        score = metric.single_turn_score(sample)
     except Exception as e:
-        results["faithfulness"] = f"Error: {e}"
+        results["faithfulness"] = None
+        results["error"] = f"{type(e).__name__}: {e}"
+        return results
+    # RAGAS returns NaN when it cannot parse the judge's output. That is not a score: keep
+    # it as None so that no threshold can turn it into a "supported" label.
+    if isinstance(score, (int, float)) and math.isfinite(score):
+        results["faithfulness"] = float(score)
+    else:
+        results["faithfulness"] = None
+        results["error"] = f"RAGAS returned no usable faithfulness score ({score!r})"
     return results
 
 
 def create_sample_baseline(sample, llm):
-    """Creates a sample of data where the RAGAS faithfullness is stored in the labels list."""
+    """Creates a sample of data where the RAGAS faithfullness is stored in the labels list.
+
+    If RAGAS fails or returns NaN, ``faithfulness`` and every ``threshold_*`` are ``None`` and
+    ``error`` says why; consumers must skip or count those samples.
+    """
     prompt = sample.prompt
     answer = sample.answer
 
     ragas_metrics = evaluate_metrics(sample, llm)
+    faithfulness = ragas_metrics["faithfulness"]
     for threshold in [0.4, 0.5, 0.6, 0.7]:
+        # A sample RAGAS could not score has no label (None), not "supported" (0).
         ragas_metrics[f"threshold_{threshold}"] = (
-            1 if ragas_metrics["faithfulness"] < threshold else 0
+            None if faithfulness is None else (1 if faithfulness < threshold else 0)
         )
     task_type = sample.task_type
     dataset = sample.dataset
@@ -105,12 +121,16 @@ def main(
         ChatOpenAI(model="gpt-4o", openai_api_key=get_api_key(), temperature=0)
     )
 
+    num_unscored = 0
     for i, sample in enumerate(samples, start=num_processed):
         print("--------", i, "--------")
         sample_ragas = create_sample_baseline(sample, llm)
+        if sample_ragas.labels[0]["faithfulness"] is None:
+            num_unscored += 1
         hallucination_data_ragas.samples.append(sample_ragas)
         if i % 50 == 0 or i == total_samples - 1:
             (output_file).write_text(json.dumps(hallucination_data_ragas.to_json(), indent=4))
+    print(f"{num_unscored} samples got no RAGAS score in this run (see 'error' in the labels).")
 
 
 if __name__ == "__main__":
