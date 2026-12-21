@@ -1,6 +1,7 @@
 import torch
 from sklearn.metrics import (
     auc,
+    balanced_accuracy_score,
     classification_report,
     precision_recall_fscore_support,
     roc_curve,
@@ -11,6 +12,46 @@ from tqdm.auto import tqdm
 
 from lettucedetect.datasets.hallucination_dataset import HallucinationSample
 from lettucedetect.models.inference import HallucinationDetector
+
+
+def _example_label_and_score(tokens: list[dict]) -> tuple[int, float]:
+    """Reduce the token predictions of one example to a hard label and a continuous score.
+
+    The label is 1 if any token is predicted hallucinated. The score is the highest
+    hallucination probability over the tokens (``0.0`` for an example without tokens), the same
+    score :func:`evaluate_model_example_level` ranks examples by. AUROC needs the score: computed
+    from the 0/1 label it has a single operating point and equals balanced accuracy.
+    Detectors that return a constant probability for every flagged token (see the
+    ``synthetic_score`` warning) still give a two-valued score, so their AUROC is
+    balanced accuracy as well.
+
+    :param tokens: Token dicts with ``pred`` and ``prob`` as returned for ``output_format="tokens"``.
+    :return: ``(label, score)``.
+    """
+    label = 1 if any(t["pred"] == 1 for t in tokens) else 0
+    score = max((float(t["prob"]) for t in tokens), default=0.0)
+    return label, score
+
+
+def _supports_tokens(detector) -> bool:
+    """Return whether ``detector`` returns token scores.
+
+    Checks the concrete detector behind a ``HallucinationDetector``; LLM-based detectors return
+    spans only.
+    """
+    inner = getattr(detector, "detector", detector)
+    return bool(getattr(inner, "supports_tokens", True))
+
+
+def _example_label_and_score_from_spans(spans: list[dict]) -> tuple[int, float]:
+    """Reduce the spans of one example to a hard label and a score.
+
+    Used for detectors without token scores: the label is 1 if any span is predicted, the score
+    is the highest span confidence (``0.0`` without spans).
+    """
+    label = 1 if spans else 0
+    score = max((float(s.get("confidence", 1.0)) for s in spans), default=0.0)
+    return label, score
 
 
 def evaluate_model(
@@ -293,19 +334,24 @@ def evaluate_detector_example_level_batch(
     """
     example_preds: list[int] = []
     example_labels: list[int] = []
+    example_scores: list[float] = []
+    use_tokens = _supports_tokens(detector)
+    reduce_example = _example_label_and_score if use_tokens else _example_label_and_score_from_spans
 
     for i in tqdm(range(0, len(samples), batch_size), desc="Evaluating", leave=False):
         batch = samples[i : i + batch_size]
         prompts = [sample.prompt for sample in batch]
         answers = [sample.answer for sample in batch]
-        predicted_spans = detector.predict_prompt_batch(prompts, answers, output_format="spans")
+        output_format = "tokens" if use_tokens else "spans"
+        predictions = detector.predict_prompt_batch(prompts, answers, output_format=output_format)
 
-        for sample, pred_spans in zip(batch, predicted_spans):
+        for sample, prediction in zip(batch, predictions):
             true_example_label = 1 if sample.labels else 0
-            pred_example_label = 1 if pred_spans else 0
+            pred_example_label, score = reduce_example(prediction)
 
             example_labels.append(true_example_label)
             example_preds.append(pred_example_label)
+            example_scores.append(score)
 
     precision, recall, f1, _ = precision_recall_fscore_support(
         example_labels, example_preds, labels=[0, 1], average=None, zero_division=0
@@ -324,10 +370,11 @@ def evaluate_detector_example_level_batch(
         },
     }
 
-    # Calculating AUROC
-    fpr, tpr, _ = roc_curve(example_labels, example_preds)
-    auroc = auc(fpr, tpr)
-    results["auroc"] = auroc
+    # AUROC ranks examples by their score. The 0/1 predictions have one operating point, and
+    # the "AUROC" of those is balanced accuracy, which is reported under its own name.
+    fpr, tpr, _ = roc_curve(example_labels, example_scores)
+    results["auroc"] = auc(fpr, tpr)
+    results["balanced_accuracy"] = float(balanced_accuracy_score(example_labels, example_preds))
 
     if verbose:
         report = classification_report(
@@ -367,22 +414,29 @@ def evaluate_detector_example_level(
     :return: A dict containing example-level metrics:
         {
             "supported": {"precision": float, "recall": float, "f1": float},
-            "hallucinated": {"precision": float, "recall": float, "f1": float}
+            "hallucinated": {"precision": float, "recall": float, "f1": float},
+            "auroc": float,  # ranks examples by max token probability
+            "balanced_accuracy": float,  # of the hard 0/1 example predictions
         }
     """
     example_preds: list[int] = []
     example_labels: list[int] = []
+    example_scores: list[float] = []
+    use_tokens = _supports_tokens(detector)
+    reduce_example = _example_label_and_score if use_tokens else _example_label_and_score_from_spans
 
     for sample in tqdm(samples, desc="Evaluating", leave=False):
         prompt = sample.prompt
         answer = sample.answer
         gold_spans = sample.labels
-        predicted_spans = detector.predict_prompt(prompt, answer, output_format="spans")
+        output_format = "tokens" if use_tokens else "spans"
+        prediction = detector.predict_prompt(prompt, answer, output_format=output_format)
         true_example_label = 1 if gold_spans else 0
-        pred_example_label = 1 if predicted_spans else 0
+        pred_example_label, score = reduce_example(prediction)
 
         example_labels.append(true_example_label)
         example_preds.append(pred_example_label)
+        example_scores.append(score)
 
     precision, recall, f1, _ = precision_recall_fscore_support(
         example_labels, example_preds, labels=[0, 1], average=None, zero_division=0
@@ -401,11 +455,11 @@ def evaluate_detector_example_level(
         },
     }
 
-    # Calculating AUROC
-    fpr, tpr, _ = roc_curve(example_labels, example_preds)
-    auroc = auc(fpr, tpr)
-
-    results["auroc"] = auroc
+    # AUROC ranks examples by their score. The 0/1 predictions have one operating point, and
+    # the "AUROC" of those is balanced accuracy, which is reported under its own name.
+    fpr, tpr, _ = roc_curve(example_labels, example_scores)
+    results["auroc"] = auc(fpr, tpr)
+    results["balanced_accuracy"] = float(balanced_accuracy_score(example_labels, example_preds))
 
     if verbose:
         report = classification_report(
