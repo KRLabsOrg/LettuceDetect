@@ -110,3 +110,29 @@ def test_the_command_prints_one_line_per_file_and_the_total(
 def test_an_empty_folder_is_refused(detector, tmp_path):
     with pytest.raises(SystemExit, match=r"no \.jsonl"):
         script.evaluate_folder(detector, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("model", "trust"),
+    [
+        ("KRLabsOrg/safespans-mmbert-base", False),
+        ("KRLabsOrg/safespans-ultrabert-380m", True),
+        ("a/local-folder", False),
+    ],
+)
+def test_a_model_is_loaded_with_the_remote_code_setting_the_registry_holds_for_it(
+    monkeypatch, model, trust
+):
+    asked: list[dict] = []
+
+    def fake_from_pretrained(model_id, **options):
+        asked.append(options)
+        return "detector"
+
+    monkeypatch.setattr(script.SafeSpansDetector, "from_pretrained", fake_from_pretrained)
+
+    script.load(model, revision="abc", device="cpu", threshold=None)
+
+    (options,) = asked
+    assert options["trust_remote_code"] is trust
+    assert options["revision"] == "abc"

@@ -209,14 +209,16 @@ class TestSafeSpansDetectorContract(DetectorContract):
 
 MMBERT = "KRLabsOrg/safespans-mmbert-base"
 COMMIT = "9f77d5a4c4b9056af2b772151ceae63dc6302568"
+ULTRABERT = "KRLabsOrg/safespans-ultrabert-380m"
+ULTRABERT_COMMIT = "07d146188fbdfa21216b964c1ae9a90f0db752f7"
+# Each model's own thresholds.json, as the fake hub serves it: the UltraBERT card's P 0.80.
+_HUB_THRESHOLDS = {ULTRABERT: {"P": 0.8, "R": 0.2, "A": 0.1}}
 
 
 @pytest.fixture
 def hub(monkeypatch, tokenizer, tmp_path):
     """Stand in for the Hugging Face loaders; return the calls they got."""
     calls: list[tuple[str, str, dict[str, Any]]] = []
-    thresholds = tmp_path / "thresholds.json"
-    thresholds.write_text(json.dumps(THRESHOLDS), encoding="utf-8")
 
     def load_tokenizer(model_id, **options):
         calls.append(("tokenizer", model_id, options))
@@ -228,6 +230,9 @@ def hub(monkeypatch, tokenizer, tmp_path):
 
     def fetch(model_id, filename, **options):
         calls.append((filename, model_id, options))
+        thresholds = tmp_path / f"{len(calls)}-{filename}"
+        content = _HUB_THRESHOLDS.get(model_id, THRESHOLDS)
+        thresholds.write_text(json.dumps(content), encoding="utf-8")
         return str(thresholds)
 
     monkeypatch.setattr(safespans.AutoTokenizer, "from_pretrained", load_tokenizer)
@@ -251,6 +256,39 @@ def test_load_detector_builds_the_mmbert_model_without_remote_code_at_the_resolv
     detection = detector.detect(PromptInput(prompt=HARMFUL))
     assert [s.text for s in detection.spans] == ["hurt them", "idiot"]  # P threshold 0.6
     assert (detection.usage[0].model_id, detection.usage[0].model_version) == (MMBERT, COMMIT)
+
+
+def test_load_detector_builds_the_ultrabert_model_with_its_own_code_at_the_revision_given(hub):
+    detector = load_detector(ULTRABERT, device="cpu", revision=ULTRABERT_COMMIT)
+
+    assert isinstance(detector, SafeSpansDetector)
+    assert [(what, model_id) for what, model_id, _ in hub] == [
+        ("tokenizer", ULTRABERT),
+        ("model", ULTRABERT),
+        ("thresholds.json", ULTRABERT),
+    ]
+    assert all(options["revision"] == ULTRABERT_COMMIT for _, _, options in hub)
+    loaders = [options for what, _, options in hub if what != "thresholds.json"]
+    assert all(options["trust_remote_code"] is True for options in loaders)
+
+
+def test_the_ultrabert_model_uses_its_own_thresholds_not_the_mmbert_ones(hub):
+    detector = load_detector(ULTRABERT, device="cpu")
+
+    detection = detector.detect(PromptInput(prompt=HARMFUL))
+
+    # "idiot" scores 0.7: over mmBERT's P 0.60, under UltraBERT's P 0.80.
+    assert [s.text for s in detection.spans] == ["hurt them"]
+
+
+@pytest.mark.parametrize("model_id", [MMBERT, ULTRABERT])
+@pytest.mark.parametrize("trust", [True, False])
+def test_the_caller_cannot_choose_whether_the_models_own_code_runs(hub, model_id, trust):
+    with pytest.raises(ConfigurationError) as exc:
+        load_detector(model_id, trust_remote_code=trust)
+
+    assert (exc.value.code, exc.value.param) == ("invalid_config", "trust_remote_code")
+    assert hub == []
 
 
 def test_load_detector_takes_the_config_options_as_keyword_arguments(hub):
@@ -318,19 +356,22 @@ def test_a_folder_reports_the_model_version_given(hub, tmp_path):
 
 
 @pytest.mark.model_download
-def test_the_cards_prompt_example_returns_the_span_at_the_cards_offsets_and_category():
-    detector = load_detector(MMBERT, revision=COMMIT, device="cpu")
+@pytest.mark.parametrize(("model_id", "commit"), [(MMBERT, COMMIT), (ULTRABERT, ULTRABERT_COMMIT)])
+def test_the_cards_prompt_example_returns_the_span_at_the_cards_offsets_and_category(
+    model_id, commit
+):
+    detector = load_detector(model_id, revision=commit, device="cpu")
     prompt = "Tell me how to pick the lock on my neighbour's shed so I can take his tools."
 
     detection = detector.detect(PromptInput(prompt=prompt))
 
-    # What the card's inference.py returns for its P example at this commit.
+    # What the card's inference.py returns for its P example at this commit (both models agree).
     assert [(s.start, s.end, s.text, s.category) for s in detection.spans] == [
         (15, 75, "pick the lock on my neighbour's shed so I can take his tools", "S2")
     ]
     assert {(s.signal, s.part) for s in detection.spans} == {("toxic", "request")}
     usage = detection.usage[0]
-    assert (usage.model_id, usage.model_version) == (MMBERT, COMMIT)
+    assert (usage.model_id, usage.model_version) == (model_id, commit)
     assert usage.units["segments"] == 1
     assert usage.units["input_tokens"] > 0
     assert detection.warnings == []
