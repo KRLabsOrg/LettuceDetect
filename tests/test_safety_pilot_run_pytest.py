@@ -572,8 +572,10 @@ def test_a_safespans_model_is_a_hub_model_trained_for_its_toxic_and_attack_cells
     ]:
         assert run.trained_for(model, signal, part, granularity) == TRAINED
         assert run.supports(model, signal, part, granularity)
+    for signal, part, granularity in [("toxic", "source", None), ("attack", "answer", "span")]:
+        assert run.trained_for(model, signal, part, granularity) == UNTRAINED
+        assert run.supports(model, signal, part, granularity)
     for signal, part, granularity in [
-        ("toxic", "source", None),
         ("pii", "request", None),
         ("attack", "request", "score"),
         ("unsafe", "request", None),
@@ -589,6 +591,22 @@ def test_a_safespans_cell_is_asked_with_the_safespans_options():
     assert isinstance(config, run.SafeSpansConfig)
     assert config.signals == ("toxic",)
     assert config.parts == {"toxic": ("request",)}
+
+
+@pytest.mark.parametrize(("signal", "part"), [("toxic", "source"), ("attack", "answer")])
+def test_an_untrained_safespans_cell_is_asked_with_the_opt_in_and_reported_untrained(signal, part):
+    from lettucedetect.detectors import Chunk, SafeSpansDetector, SourcesInput
+    from tests.safespans_stub import CLEAN, THRESHOLDS, StubModel, make_tokenizer
+
+    config = run._config(signal, part, "span", run.MODELS["safespans-mmbert-base"])
+    tokenizer = make_tokenizer()
+    detector = SafeSpansDetector(
+        StubModel(tokenizer), tokenizer, thresholds=THRESHOLDS, config=config
+    )
+    request = SourcesInput(question=CLEAN, sources=[Chunk(id="d", text=CLEAN)], answer=CLEAN)
+
+    assert config.allow_untrained
+    assert [w.code for w in detector.detect(request).warnings] == ["untrained_part"]
 
 
 def test_a_safespans_attack_spans_cell_is_asked_for_attack_alone():

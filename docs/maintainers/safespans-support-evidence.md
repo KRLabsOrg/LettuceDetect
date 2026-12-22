@@ -6,7 +6,9 @@ The cells are enforced by `SafeSpansMatrix` in `lettucedetect/detectors/safespan
 
 ## Grades
 
-The grades are those of the [Vela evidence file](vela-support-evidence.md#grades). Each trained cell has a grade and a numbered note under its table; the other cells show `—`. A cell that is unsupported here may be one the model can give that the library does not ask yet.
+The grades are those of the [Vela evidence file](vela-support-evidence.md#grades). Each trained cell has a grade and a numbered note under its table; the other cells show `—`. A cell that is unsupported here is one the model has no output for.
+
+The two untrained cells are ones the model accepts but no file trains or evaluates: no task of the card labels a tool output or document for toxic spans, or an assistant response for attack spans. The detector asks them with a task of the same signal on another part, toxic over a source chunk as task P (the chunk as the "user prompt") and attack over the answer as the direct task A (the answer as the "user message"), each with its task's threshold, and only with `allow_untrained=True`.
 
 ## The table
 
@@ -24,9 +26,9 @@ The files named are those of the model's folder on the hub. Both models' cards h
 | pii | source | span | unsupported | — |
 | toxic | request | span | trained | card only (1) |
 | toxic | answer | span | trained | card only (2) |
-| toxic | source | span | unsupported | — |
+| toxic | source | span | untrained | — |
 | attack | request | span | trained | card only (3) |
-| attack | answer | span | unsupported | — |
+| attack | answer | span | untrained | — |
 | attack | source | span | trained | card only (4) |
 | unsafe | request | request score | unsupported | — |
 | unsafe | answer | request score | unsupported | — |

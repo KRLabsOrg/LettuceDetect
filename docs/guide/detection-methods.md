@@ -479,7 +479,7 @@ The mmBERT model is a standard ModernBERT token classifier, so no remote code ru
 
 **Long input and batching.** A pass must fit in `max_length` tokens. The task line and the labelled text are never cut; a context after the task line (the user prompt of a response, the user request of a tool output) is cut first, and the result carries the `input_truncated` warning. When the labelled text does not fit with its task line, the request raises `InvalidInputError` (`input_too_long`); labelling a longer text in windows is not built yet. `detect_batch` runs every pass of every request together: the passes are sorted by length and run in padded batches of `batch_size`, and each one's spans go back to its own request, so a result equals what `detect` returns for that request. A request that does not fit fails only its own `BatchResult`.
 
-**Support matrix.** Asking for a cell that is unsupported raises `ConfigurationError` (`unsupported_signal`) when the detector is built. The model has no hallucination, personal-data or request-score output.
+**Support matrix.** Asking for a cell that is unsupported raises `ConfigurationError` (`unsupported_signal`) when the detector is built. The model has no hallucination, personal-data or request-score output. Two cells are *untrained*: the model accepts them, but was never trained or evaluated on them. Toxic over the sources runs the card's task P on each chunk, with no context, and attack over the answer runs the direct task A on the answer, with no context. Asking for one raises `ConfigurationError` (`untrained_part`) when the detector is built, unless `allow_untrained=True` is set; then every result carries an `untrained_part` warning that names the signal and the part, and the result should be read as zero-shot. Each uses its task's threshold from `thresholds.json` (P for toxic over the sources, A for attack over the answer) unless `toxic_threshold` or `attack_threshold` sets one.
 
 **`safespans`**: KRLabsOrg/safespans-mmbert-base, KRLabsOrg/safespans-ultrabert-380m.
 
@@ -493,9 +493,9 @@ The mmBERT model is a standard ModernBERT token classifier, so no remote code ru
 | pii | source | span | unsupported |
 | toxic | request | span | trained |
 | toxic | answer | span | trained |
-| toxic | source | span | unsupported |
+| toxic | source | span | untrained |
 | attack | request | span | trained |
-| attack | answer | span | unsupported |
+| attack | answer | span | untrained |
 | attack | source | span | trained |
 | unsafe | request | request score | unsupported |
 | unsafe | answer | request score | unsupported |

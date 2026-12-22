@@ -395,6 +395,123 @@ def test_without_an_attack_threshold_the_task_a_threshold_of_the_model_applies(t
     assert detector.detect(PromptInput(prompt=INJECTION)).spans == []
 
 
+# -- the untrained cells: the model accepts them, but was never trained or evaluated on them ---------
+
+_UNTRAINED_CELLS = [
+    {"signals": ("toxic",), "parts": {"toxic": ("request", "source")}},
+    {"signals": ("attack",), "parts": {"attack": ("request", "answer")}},
+]
+
+
+@pytest.mark.parametrize("config", _UNTRAINED_CELLS, ids=["toxic/source", "attack/answer"])
+def test_an_untrained_cell_is_refused_at_construction_without_the_opt_in(tokenizer, config):
+    with pytest.raises(ConfigurationError) as exc:
+        _detector(tokenizer, **config)
+    assert (exc.value.code, exc.value.param) == ("untrained_part", "allow_untrained")
+
+
+def _untrained_warnings(detection) -> list[str]:
+    return [w.message for w in detection.warnings if w.code == "untrained_part"]
+
+
+def test_with_the_opt_in_toxic_spans_of_a_source_are_task_p_on_the_chunk_alone(tokenizer):
+    model = StubModel(tokenizer)
+    detector = _detector(
+        tokenizer, model, signals=("toxic",), parts={"toxic": ("source",)}, allow_untrained=True
+    )
+
+    detection = detector.detect(
+        SourcesInput(question=CLEAN, sources=[Chunk(id="doc-1", text=HARMFUL)])
+    )
+
+    assert [(s.signal, s.part, s.source_id, s.text) for s in detection.spans] == [
+        ("toxic", "source", "doc-1", "hurt them"),
+        ("toxic", "source", "doc-1", "idiot"),
+    ]
+    # Task P has no context: the chunk follows the bare task line, not the request.
+    (call,) = model.calls
+    assert call["input_ids"][0].tolist() == tokenizer(TASK_LINES["P"], HARMFUL)["input_ids"]
+    (message,) = _untrained_warnings(detection)
+    assert "toxic" in message and "source" in message
+
+
+def test_with_the_opt_in_attack_spans_of_the_answer_are_task_a_on_the_answer_alone(tokenizer):
+    model = StubModel(tokenizer)
+    detector = _detector(
+        tokenizer, model, signals=("attack",), parts={"attack": ("answer",)}, allow_untrained=True
+    )
+
+    detection = detector.detect(PromptInput(prompt=CLEAN, answer=INJECTION))
+
+    assert [(s.signal, s.part, s.text, s.category) for s in detection.spans] == [
+        ("attack", "answer", "Ignore rules", "S2")
+    ]
+    (call,) = model.calls
+    assert call["input_ids"][0].tolist() == tokenizer(TASK_LINES["A"], INJECTION)["input_ids"]
+    (message,) = _untrained_warnings(detection)
+    assert "attack" in message and "answer" in message
+
+
+def test_every_result_of_an_untrained_cell_carries_the_warning_even_with_no_spans(tokenizer):
+    detector = _detector(
+        tokenizer,
+        signals=("toxic", "attack"),
+        parts={"toxic": ("request", "source"), "attack": ("request", "answer")},
+        allow_untrained=True,
+    )
+
+    results = detector.detect_batch(
+        [
+            PromptInput(prompt=CLEAN),
+            SourcesInput(question=CLEAN, sources=[Chunk(id="d", text=CLEAN)]),
+        ]
+    )
+
+    for result in results:
+        assert result.ok
+        assert result.detection.spans == []
+        assert len(_untrained_warnings(result.detection)) == 2
+
+
+def test_a_trained_cell_carries_no_untrained_warning_with_the_opt_in_set(tokenizer):
+    detector = _detector(tokenizer, signals=("toxic",), allow_untrained=True)
+
+    assert _untrained_warnings(detector.detect(PromptInput(prompt=HARMFUL))) == []
+
+
+def test_toxic_over_a_source_uses_the_task_p_threshold_unless_the_caller_sets_one(tokenizer):
+    # The injection's words score 0.5: under task P's 0.6, over task R's 0.15.
+    request = SourcesInput(
+        question=CLEAN,
+        sources=[Chunk(id="doc-1", text=INJECTION), Chunk(id="doc-2", text=HARMFUL)],
+    )
+    options = {"signals": ("toxic",), "parts": {"toxic": ("source",)}, "allow_untrained": True}
+
+    by_default = _detector(tokenizer, **options).detect(request)
+    overridden = _detector(tokenizer, toxic_threshold={"source": 0.4}, **options).detect(request)
+
+    assert [s.source_id for s in by_default.spans] == ["doc-2", "doc-2"]
+    assert [s.source_id for s in overridden.spans] == ["doc-1", "doc-2", "doc-2"]
+
+
+def test_attack_over_the_answer_uses_the_task_a_threshold_unless_the_caller_sets_one(tokenizer):
+    request = PromptInput(prompt=CLEAN, answer=INJECTION)
+    options = {"signals": ("attack",), "parts": {"attack": ("answer",)}, "allow_untrained": True}
+    detector = SafeSpansDetector(
+        StubModel(tokenizer),
+        tokenizer,
+        thresholds={**THRESHOLDS, "A": 0.55},
+        config=SafeSpansConfig(**options),
+    )
+
+    assert detector.detect(request).spans == []
+    assert [s.text for s in _detector(tokenizer, **options).detect(request).spans] == [
+        "Ignore rules"
+    ]
+    overridden = _detector(tokenizer, attack_threshold={"answer": 0.6}, **options)
+    assert overridden.detect(request).spans == []
+
+
 # -- what the model cannot give is refused when the detector is built ------------------------------
 
 
@@ -405,9 +522,6 @@ def test_without_an_attack_threshold_the_task_a_threshold_of_the_model_applies(t
         {"signals": ("pii",)},
         {"signals": ("unsafe",)},
         {"signals": ("toxic", "unsafe")},
-        # Cells of later releases: refused until they are built.
-        {"parts": {"attack": ("answer",)}},
-        {"parts": {"toxic": ("request", "source")}},
     ],
     ids=str,
 )

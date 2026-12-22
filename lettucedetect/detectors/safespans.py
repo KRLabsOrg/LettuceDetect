@@ -69,6 +69,15 @@ _TASKS: dict[tuple[Signal, Part], str] = {
     ("attack", "request"): "A",
     ("attack", "source"): "A_indirect",
 }
+# The untrained cells: the model accepts them, but was never trained or evaluated on them. Each is
+# asked with the task of its signal on another part, and reads that task's threshold.
+_UNTRAINED_TASKS: dict[tuple[Signal, Part], str] = {
+    ("toxic", "source"): "P",
+    ("attack", "answer"): "A",
+}
+_TASK_OF: dict[tuple[Signal, Part], str] = {**_TASKS, **_UNTRAINED_TASKS}
+# The tasks whose line ends in a context label, which the request follows.
+_CONTEXT_TASKS = frozenset({"R", "A_indirect"})
 
 _PART_ORDER: tuple[Part, ...] = ("request", "answer", "source")
 _DEFAULT_PARTS: dict[Signal, tuple[Part, ...]] = {
@@ -84,14 +93,16 @@ class SafeSpansMatrix(_SupportMatrix):
     """The support matrix of the safespans models; the same for every size.
 
     The tasks of the card map onto cells: P is toxic over the request, R toxic over the answer,
-    A attack over the request, and A indirect attack over each source chunk. A cell this release
-    does not ask yet is unsupported. The model has no hallucination, personal-data or
-    request-score output, so those cells are unsupported for good.
+    A attack over the request, and A indirect attack over each source chunk. Two cells are
+    untrained: toxic over each source chunk is task P on the chunk, and attack over the answer
+    the direct task A on the answer; the model accepts them but was never trained or evaluated on
+    them. The model has no hallucination, personal-data or request-score output, so those cells
+    are unsupported.
     """
 
     name = "safespans"
     _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(_TASKS)
-    _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset()
+    _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(_UNTRAINED_TASKS)
     _SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset()
     _UNTRAINED_SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset()
 
@@ -122,7 +133,9 @@ class SafeSpansConfig(BaseModel):
         model's ``thresholds.json``. ``min_score`` of ``detect`` filters on top of it.
     :param attack_threshold: the same for attack spans (the card's task A).
     :param allow_untrained: accept a signal on a part the model was not trained for; such a result
-        carries an ``untrained_part`` warning. No cell of this release is untrained.
+        carries an ``untrained_part`` warning naming the signal and the part. The untrained cells
+        are toxic over the sources (task P on each chunk) and attack over the answer (task A on
+        the answer); each uses its task's threshold unless ``<signal>_threshold`` sets one.
     :param max_length: the token budget of one pass, task line, context and text together (the
         training length by default). A context that does not fit is cut, with an
         ``input_truncated`` warning; a text that does not fit with its task line raises
@@ -260,7 +273,7 @@ def _thresholds(
         if isinstance(given, dict):
             given = given.get(scan.part)
         if given is None:
-            key = _threshold_key(_TASKS[(scan.signal, scan.part)])
+            key = _threshold_key(_TASK_OF[(scan.signal, scan.part)])
             if key not in model_thresholds:
                 raise ConfigurationError(
                     f"The model's thresholds.json has no threshold for task {key}; set "
@@ -318,20 +331,23 @@ def _segments(request: DetectRequest, scans: list[Scan]) -> list[_Segment]:
 
     The answer is task R: its task line ends in "User prompt: ", which the request follows, or
     nothing when the request has none. Each source chunk is one pass of task A indirect, in the
-    order given, with the request after its "User request: " in the same way.
+    order given, with the request after its "User request: " in the same way. An untrained cell
+    runs a task with no context label (P on a chunk, A on the answer), so the text follows the
+    bare task line.
     """
     prompt = _request_text(request)
     answer = request.answer if request.answer and request.answer.strip() else None
     segments = []
     for scan in scans:
-        task = _TASKS[(scan.signal, scan.part)]
+        task = _TASK_OF[(scan.signal, scan.part)]
+        context = (prompt or "") if task in _CONTEXT_TASKS else None
         if scan.part == "request" and prompt is not None:
             segments.append(_Segment(scan, task, prompt))
         elif scan.part == "answer" and answer is not None:
-            segments.append(_Segment(scan, task, answer, context=prompt or ""))
+            segments.append(_Segment(scan, task, answer, context=context))
         elif scan.part == "source" and isinstance(request, SourcesInput):
             segments.extend(
-                _Segment(scan, task, chunk.text, context=prompt or "", source_id=chunk.id)
+                _Segment(scan, task, chunk.text, context=context, source_id=chunk.id)
                 for chunk in request.sources
                 if chunk.text.strip()
             )
@@ -425,6 +441,8 @@ class SafeSpansDetector(BaseDetector):
     span labelled with an S-code), and its ``score`` is the highest ``1 - p(O)`` of its tokens. A
     part with no text is skipped, without an error or a warning; an answer is never required.
     Spans come in signal order (as in ``signals``), then part (request, answer), then ``start``.
+    Toxic over the sources and attack over the answer are untrained: they are refused unless
+    ``allow_untrained=True``, and then every result carries an ``untrained_part`` warning.
 
     Construction downloads nothing; :meth:`from_pretrained` loads a model by id or folder. Scoring
     runs under one lock per tokenizer, so concurrent calls on one instance run one at a time.
