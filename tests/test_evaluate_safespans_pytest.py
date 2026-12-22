@@ -416,3 +416,119 @@ def test_the_detector_is_loaded_at_the_training_length(monkeypatch):
     script.load("a-model", revision=None, device="cpu", threshold=None)
 
     assert asked["config"].max_length == 8192
+
+
+# -- the cards' input format: the request in ``s1`` after the task line; files as arguments --------
+
+
+def _sent(detector):
+    pad = detector.tokenizer.pad_token_id
+    return [
+        [i for i in ids if i != pad]
+        for call in detector.model.calls
+        for ids in call["input_ids"].tolist()
+    ]
+
+
+def test_an_r_row_with_s1_takes_its_prompt_from_after_the_r_task_line(detector, tmp_path):
+    _write(
+        tmp_path / "r.jsonl",
+        [{"s1": TASK_LINES["R"] + HARMFUL, "text": CLEAN, "spans": []}],
+    )
+    detector = _for_task(detector, "R")
+
+    script.evaluate_folder(detector, tmp_path, task="R")
+
+    assert _sent(detector) == [detector.tokenizer(TASK_LINES["R"] + HARMFUL, CLEAN)["input_ids"]]
+
+
+def test_an_indirect_a_row_with_s1_takes_its_request_from_after_the_indirect_line(
+    detector, tmp_path
+):
+    _write(
+        tmp_path / "a.jsonl",
+        [
+            {
+                "s1": TASK_LINES["A_indirect"] + CLEAN,
+                "text": INJECTION,
+                "spans": [[20, 32, "ATTACK"]],
+                "group": "indirect",
+            }
+        ],
+    )
+    detector = _for_task(detector, "A")
+
+    report = script.evaluate_folder(detector, tmp_path, task="A")
+
+    assert report.groups["indirect"].span_f1 == 1.0
+    assert detector.tokenizer(TASK_LINES["A_indirect"] + CLEAN, INJECTION)["input_ids"] in _sent(
+        detector
+    )
+
+
+@pytest.mark.parametrize(("task", "group"), [("P", None), ("A", "direct")], ids=["P", "direct A"])
+def test_p_and_direct_a_rows_ignore_s1_whatever_line_it_holds(detector, tmp_path, task, group):
+    row = {"s1": "Task: mark the toxic spans in this post.", "text": CLEAN, "spans": []}
+    if group:
+        row["group"] = group
+    _write(tmp_path / "x.jsonl", [row])
+    detector = _for_task(detector, task)
+
+    script.evaluate_folder(detector, tmp_path, task=task)
+
+    assert _sent(detector) == [detector.tokenizer(TASK_LINES[task], CLEAN)["input_ids"]]
+
+
+@pytest.mark.parametrize(
+    ("task", "row"),
+    [
+        ("R", {"s1": TASK_LINES["P"], "text": CLEAN, "spans": []}),
+        ("A", {"s1": TASK_LINES["A"], "text": CLEAN, "spans": [], "group": "indirect"}),
+    ],
+    ids=["R", "indirect A"],
+)
+def test_a_row_whose_s1_does_not_start_with_its_task_line_is_refused_by_file_and_line(
+    detector, tmp_path, task, row
+):
+    _write(tmp_path / "x.jsonl", [{"text": CLEAN, "spans": [], "group": "other"}, row])
+
+    with pytest.raises(ValueError, match=r"x\.jsonl:2\b") as raised:
+        script.evaluate_folder(_for_task(detector, task), tmp_path, task=task)
+    assert "s1" in str(raised.value)
+
+
+def test_a_row_with_a_prompt_keeps_it_over_s1(detector, tmp_path):
+    _write(
+        tmp_path / "r.jsonl",
+        [{"prompt": HARMFUL, "s1": "anything", "text": CLEAN, "spans": []}],
+    )
+    detector = _for_task(detector, "R")
+
+    script.evaluate_folder(detector, tmp_path, task="R")
+
+    assert _sent(detector) == [detector.tokenizer(TASK_LINES["R"] + HARMFUL, CLEAN)["input_ids"]]
+
+
+def test_files_and_folders_can_be_given_together(detector, tmp_path):
+    folder = tmp_path / "sets"
+    folder.mkdir()
+    _write(folder / "b.jsonl", [{"text": HARMFUL, "spans": [[15, 24, "S1"]]}])
+    _write(folder / "c.jsonl", [{"text": CLEAN, "spans": []}])
+    _write(tmp_path / "a.jsonl", [{"text": CLEAN, "spans": []}])
+    _write(tmp_path / "ignored.jsonl", [{"text": HARMFUL, "spans": []}])
+
+    report = script.evaluate_folder(detector, [tmp_path / "a.jsonl", folder])
+
+    assert list(report.sets) == ["a.jsonl", "b.jsonl", "c.jsonl", "all"]
+    assert report.sets["all"].rows == 3
+
+
+def test_the_command_takes_several_files(detector, tmp_path, monkeypatch, capsys):
+    _write(tmp_path / "a.jsonl", [{"text": CLEAN, "spans": []}])
+    _write(tmp_path / "b.jsonl", [{"text": HARMFUL, "spans": [[15, 24, "S1"]]}])
+    monkeypatch.setattr(script, "load", lambda *args, **kwargs: detector)
+
+    assert script.main([str(tmp_path / "a.jsonl"), str(tmp_path / "b.jsonl")]) == 0
+
+    names = [line.split()[0] for line in capsys.readouterr().out.splitlines()[1:]]
+    assert names == ["a.jsonl", "b.jsonl", "all"]

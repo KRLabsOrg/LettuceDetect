@@ -1,10 +1,13 @@
-"""Score a SafeSpans model on a test-set folder, with the model card's metrics for task P, R or A.
+"""Score a SafeSpans model on test-set files, with the model card's metrics for task P, R or A.
 
-Every ``*.jsonl`` file of the folder is a set of rows, one JSON object a line, with the labelled
-text as ``text`` and its gold spans as ``spans``: ``[[start, end, label], ...]`` in characters of
-the text. For task R the text is the assistant response, and ``prompt`` the user prompt it
-answers (empty when the row has none). An optional ``group`` names the row's group; other keys
-are ignored. Each row is run through :class:`~lettucedetect.detectors.SafeSpansDetector`: for task
+Each ``.jsonl`` file given, and each one in a folder given, is a set of rows, one JSON object a
+line, with the labelled text as ``text`` and its gold spans as ``spans``: ``[[start, end, label],
+...]`` in characters of the text. For task R the text is the assistant response, and ``prompt``
+the user prompt it answers (empty when the row has none). A row may give the card's model input
+``s1`` instead of ``prompt``: for task R and the indirect group of task A, the prompt is then what
+follows that task's line in ``s1``, and a row whose ``s1`` does not start with it stops the run
+with its file and line number; the other rows ignore ``s1``. An optional ``group`` names the row's
+group; other keys are ignored. Each row is run through :class:`~lettucedetect.detectors.SafeSpansDetector`: for task
 P (toxic spans) and task A (attack spans) the text is the prompt (the request) of a
 ``PromptInput``, for task R (toxic spans) the answer, with the row's prompt as the request. For
 task A the rows of the indirect group (``indirect`` unless ``--indirect-group`` names another) are
@@ -26,7 +29,7 @@ character micro-F1, row-F1 on gold rows and detection (example) F1.
 
 Usage::
 
-    python -m scripts.evaluate_safespans FOLDER [--task P|R|A] [--model ID] [--revision SHA]
+    python -m scripts.evaluate_safespans PATH [PATH ...] [--task P|R|A] [--model ID] [--revision SHA]
         [--device cpu] [--threshold T] [--indirect-group NAME]
 """
 
@@ -47,6 +50,7 @@ from lettucedetect.detectors import (
     SourcesInput,
 )
 from lettucedetect.detectors.registry import SAFESPANS_MODELS
+from lettucedetect.detectors.safespans import TASK_LINES
 from lettucedetect.detectors.types import Part, Signal
 from scripts.safety_pilot.score import PilotSpan, score_spans
 
@@ -75,6 +79,9 @@ TASKS: dict[str, tuple[Signal, Part]] = {
 # name unless the caller names another.
 _SOURCE_TASKS = frozenset({"A"})
 INDIRECT_GROUP = "indirect"
+# The parts whose task line is followed by a context, and that task: a row given as the card's
+# model input (``s1``) has its prompt after this line.
+_CONTEXT_TASKS: dict[Part, str] = {"answer": "R", "source": "A_indirect"}
 
 # A span as the test sets and this script hold it: start, end and label.
 Span = tuple[int, int, str | None]
@@ -158,22 +165,32 @@ class _Row:
     group: str | None
 
 
-def _read(path: Path) -> list[_Row]:
+def _prompt(row: dict, task: str, part: Part, where: str) -> str:
+    """Return a row's prompt: its ``prompt``, else for a part with context the rest of its ``s1``.
+
+    :raises ValueError: the row's ``s1`` does not start with its part's task line.
+    """
+    if "prompt" in row or "s1" not in row or part not in _CONTEXT_TASKS:
+        return row.get("prompt") or ""
+    name = _CONTEXT_TASKS[part]
+    line = TASK_LINES[name]
+    s1 = str(row["s1"])
+    if not s1.startswith(line):
+        raise ValueError(f"{where}: s1 does not start with the task line of task {name}.")
+    return s1[len(line) :]
+
+
+def _read(path: Path, task: str, indirect_group: str) -> list[_Row]:
     rows = []
     with path.open(encoding="utf-8") as handle:
-        for line in handle:
+        for number, line in enumerate(handle, start=1):
             if line.strip():
                 row = json.loads(line)
                 spans = [(int(s), int(e), label) for s, e, label in row.get("spans") or []]
-                group = row.get("group")
-                rows.append(
-                    _Row(
-                        row["text"],
-                        row.get("prompt") or "",
-                        spans,
-                        None if group is None else str(group),
-                    )
-                )
+                group = None if row.get("group") is None else str(row["group"])
+                part = _part_of(task, group, indirect_group)
+                prompt = _prompt(row, task, part, f"{path.name}:{number}")
+                rows.append(_Row(row["text"], prompt, spans, group))
     return rows
 
 
@@ -183,10 +200,14 @@ def _task(task: str) -> tuple[Signal, Part]:
     return TASKS[task]
 
 
-def _part(row: _Row, task: str, indirect_group: str) -> Part:
+def _part_of(task: str, group: str | None, indirect_group: str) -> Part:
     """Return the part a row is labelled as: a source for the indirect group of task A."""
     _, part = _task(task)
-    return "source" if task in _SOURCE_TASKS and row.group == indirect_group else part
+    return "source" if task in _SOURCE_TASKS and group == indirect_group else part
+
+
+def _part(row: _Row, task: str, indirect_group: str) -> Part:
+    return _part_of(task, row.group, indirect_group)
 
 
 def _request(row: _Row, part: Part) -> DetectRequest:
@@ -218,30 +239,40 @@ def _scored(scored: Sequence[tuple[_Row, list[Span]]]) -> Metrics:
     return metrics([row.spans for row, _ in scored], [predicted for _, predicted in scored])
 
 
+def _files(paths: Path | Sequence[Path]) -> list[Path]:
+    """Return the ``.jsonl`` files named: a file as it is, a folder as every ``*.jsonl`` in it."""
+    found: list[Path] = []
+    for path in [paths] if isinstance(paths, (str, Path)) else paths:
+        path = Path(path)
+        found += sorted(path.glob("*.jsonl")) if path.is_dir() else [path]
+    return found
+
+
 def evaluate_folder(
     detector: SafeSpansDetector,
-    folder: Path,
+    folder: Path | Sequence[Path],
     *,
     task: str = "P",
     indirect_group: str = INDIRECT_GROUP,
 ) -> Report:
-    """Score each ``*.jsonl`` file of the folder on the task's spans.
+    """Score each ``.jsonl`` file given, or each one in a folder given, on the task's spans.
 
     :param task: ``P`` (the text is a user prompt), ``R`` (an assistant response) or ``A`` (a
         user message, for attack spans, or a tool output or document in the indirect group).
     :param indirect_group: the group whose task A rows are an indirect injection.
     :returns: the metrics by file name and of all rows as ``"all"``, and by group.
-    :raises ValueError: the script does not score the task.
-    :raises SystemExit: the folder has no ``.jsonl`` file.
+    :raises ValueError: the script does not score the task, or a row's ``s1`` does not start with
+        its part's task line.
+    :raises SystemExit: no ``.jsonl`` file is given or in a folder given.
     """
     _task(task)
-    paths = sorted(Path(folder).glob("*.jsonl"))
+    paths = _files(folder)
     if not paths:
         raise SystemExit(f"{folder} has no .jsonl file.")
     sets: dict[str, Metrics] = {}
     scored: list[tuple[_Row, list[Span]]] = []
     for path in paths:
-        rows = _read(path)
+        rows = _read(path, task, indirect_group)
         pairs = list(zip(rows, _predict(detector, rows, task, indirect_group), strict=True))
         sets[path.name] = _scored(pairs)
         scored += pairs
@@ -319,9 +350,11 @@ def group_lines(report: Report) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Score the folder; print one line per file and one for all rows, then the groups, in percent."""
+    """Score the files; print one line per file and one for all rows, then the groups, in percent."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("folder", type=Path, help="a folder of .jsonl test-set files")
+    parser.add_argument(
+        "paths", nargs="+", type=Path, help=".jsonl test-set files, or folders of them"
+    )
     parser.add_argument(
         "--task", choices=sorted(TASKS), default="P", help="the card's task the folder holds"
     )
@@ -345,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
         task=args.task,
     )
     report = evaluate_folder(
-        detector, args.folder, task=args.task, indirect_group=args.indirect_group
+        detector, args.paths, task=args.task, indirect_group=args.indirect_group
     )
     # The SemEval score is the toxic-spans set's own metric, which that set is read as task P for.
     semeval = args.task == "P"
