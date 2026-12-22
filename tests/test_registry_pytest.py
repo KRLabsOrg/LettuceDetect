@@ -70,7 +70,7 @@ VELA_DIALECTS = {
     "vllm-sr/vela3-turbo": "vela3_d3",
 }
 AUDIT_IDS = ["KRLabsOrg/audit-small", "KRLabsOrg/audit-large", "KRLabsOrg/audit-9b"]
-SAFESPANS_IDS = ["KRLabsOrg/safespans-mmbert-base"]
+SAFESPANS_IDS = ["KRLabsOrg/safespans-mmbert-base", "KRLabsOrg/safespans-ultrabert-380m"]
 ENCODER_ID = ENCODER_IDS[0]
 GENERATIVE_ID = GENERATIVE_IDS[0]
 

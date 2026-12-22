@@ -14,7 +14,7 @@ SIZES = ["vela2-0.3b", "vela2-0.8b", "vela2-4b", "vela2-9b"]
 PACKAGES = ["vela3-fast", "vela3.1-fast", "vela3.1-pico-150m", "vela3.1-pico-380m"]
 AUDIT = ["audit-small", "audit-large", "audit-9b"]
 D3_MODELS = ["vela3-lite", "vela3-mini", "vela3-flash", "vela3-turbo"]
-SAFESPANS = ["safespans-mmbert-base"]
+SAFESPANS = ["safespans-mmbert-base", "safespans-ultrabert-380m"]
 VELA_MODELS = SIZES + PACKAGES + D3_MODELS
 
 TRAINED = "trained"
@@ -527,6 +527,7 @@ def test_a_pilot_model_takes_its_dialect_from_the_library_registry():
     assert run.MODELS["vela3-lite"].dialect == "vela3_d3"
     assert run.MODELS["audit-small"].dialect == "audit"
     assert run.MODELS["safespans-mmbert-base"].dialect == "safespans"
+    assert run.MODELS["safespans-ultrabert-380m"].dialect == "safespans"
 
 
 def test_a_pilot_model_with_an_unregistered_id_is_refused():
@@ -559,8 +560,9 @@ def test_an_audit_package_is_never_taken_from_the_hugging_face_cache(monkeypatch
     assert run.package_path("audit-small", {"audit-small": Path("/mine")}) == Path("/mine")
 
 
-def test_the_safespans_model_is_a_hub_model_trained_for_toxic_and_attack_spans_in_the_request():
-    model = run.MODELS["safespans-mmbert-base"]
+@pytest.mark.parametrize("name", SAFESPANS)
+def test_a_safespans_model_is_a_hub_model_trained_for_toxic_and_attack_spans_in_the_request(name):
+    model = run.MODELS[name]
     assert not model.package
     for signal, granularity in [("toxic", None), ("attack", "span")]:
         assert run.trained_for(model, signal, "request", granularity) == TRAINED

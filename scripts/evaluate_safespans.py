@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lettucedetect.detectors import PromptInput, SafeSpansConfig, SafeSpansDetector
+from lettucedetect.detectors.registry import SAFESPANS_MODELS
 from lettucedetect.detectors.types import Signal
 from scripts.safety_pilot.score import PilotSpan, score_spans
 
@@ -185,10 +186,19 @@ def load(
     threshold: float | None,
     task: str = "P",
 ) -> SafeSpansDetector:
-    """Load the detector the folder is scored with: the task's signal over the request alone."""
+    """Load the detector the folder is scored with: the task's signal over the request alone.
+
+    A registered id runs its own code when the registry says so (UltraBERT); a folder never does.
+    """
     signal = _signal(task)
     config = SafeSpansConfig(signals=(signal,), **{f"{signal}_threshold": threshold})
-    return SafeSpansDetector.from_pretrained(model, revision=revision, device=device, config=config)
+    return SafeSpansDetector.from_pretrained(
+        model,
+        revision=revision,
+        device=device,
+        config=config,
+        trust_remote_code=SAFESPANS_MODELS.get(model, False),
+    )
 
 
 def _line(name: str, m: Metrics) -> str:

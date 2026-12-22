@@ -10,9 +10,9 @@ The grades are those of the [Vela evidence file](vela-support-evidence.md#grades
 
 ## The table
 
-The files named are those of the model's folder on the hub.
+The files named are those of the model's folder on the hub. Both models' cards have the same task table and the same task lines in `inference.py`, so their cells and notes are the same.
 
-**`safespans`**: KRLabsOrg/safespans-mmbert-base.
+**`safespans`**: KRLabsOrg/safespans-mmbert-base, KRLabsOrg/safespans-ultrabert-380m.
 
 | Signal | Part | Granularity | Cell | Evidence |
 |---|---|---|---|---|
@@ -32,5 +32,5 @@ The files named are those of the model's folder on the hub.
 | unsafe | answer | request score | unsupported | — |
 | unsafe | source | request score | unsupported | — |
 
-1. The card's task table in `README.md`: task **P**, "spans of a user prompt that violate the safety policy", with "the prompt" as the labelled text, and its task line in `inference.py` (`TASKS["P"]`). `thresholds.json` holds a threshold for `P` but no file names a part: the request is the card's "user prompt".
-2. The card's task table in `README.md`: task **A**, "injected or jailbreak instructions", with "the user message" as the labelled text of the direct form, and its task line in `inference.py` (`TASKS["A"]`). `thresholds.json` holds a threshold for `A`. The card's attack-span table reports task A by group (held-out families, indirect injection, in-distribution) without naming which use the direct form; no file names a part, so the request is the card's "user message".
+1. The card's task table in `README.md`: task **P**, "spans of a user prompt that violate the safety policy", with "the prompt" as the labelled text, and its task line in `inference.py` (`TASKS["P"]`). Each model's `thresholds.json` holds a threshold for `P` but no file names a part: the request is the card's "user prompt".
+2. The card's task table in `README.md`: task **A**, "injected or jailbreak instructions", with "the user message" as the labelled text of the direct form, and its task line in `inference.py` (`TASKS["A"]`). Each model's `thresholds.json` holds a threshold for `A`. The card's attack-span table reports task A by group (held-out families, indirect injection, in-distribution) without naming which use the direct form; no file names a part, so the request is the card's "user message".

@@ -187,7 +187,7 @@ def test_the_detector_loaded_asks_only_the_tasks_signal_with_its_threshold(
 ):
     built = {}
 
-    def fake_from_pretrained(model, *, revision, device, config):
+    def fake_from_pretrained(model, *, config, **options):
         built.update(model=model, config=config)
         return "detector"
 
@@ -198,6 +198,32 @@ def test_the_detector_loaded_asks_only_the_tasks_signal_with_its_threshold(
     config = built["config"]
     assert config.signals == (signal,)
     assert getattr(config, f"{signal}_threshold") == 0.4
+
+
+@pytest.mark.parametrize(
+    ("model", "trust"),
+    [
+        ("KRLabsOrg/safespans-mmbert-base", False),
+        ("KRLabsOrg/safespans-ultrabert-380m", True),
+        ("a/local-folder", False),
+    ],
+)
+def test_a_model_is_loaded_with_the_remote_code_setting_the_registry_holds_for_it(
+    monkeypatch, model, trust
+):
+    asked: list[dict] = []
+
+    def fake_from_pretrained(model_id, **options):
+        asked.append(options)
+        return "detector"
+
+    monkeypatch.setattr(script.SafeSpansDetector, "from_pretrained", fake_from_pretrained)
+
+    script.load(model, revision="abc", device="cpu", threshold=None)
+
+    (options,) = asked
+    assert options["trust_remote_code"] is trust
+    assert options["revision"] == "abc"
 
 
 def test_a_file_runs_at_full_length_through_one_detect_batch(detector, tmp_path, monkeypatch):
