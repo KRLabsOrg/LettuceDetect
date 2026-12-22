@@ -63,14 +63,15 @@ def test_every_trained_cell_says_what_it_rests_on():
     assert evidence_problems(_evidence()[MATRIX.name]) == []
 
 
-def test_toxic_over_the_request_rests_on_the_card_alone():
-    grade, notes = _evidence()[MATRIX.name].evidence[("toxic", "request", "span")]
+@pytest.mark.parametrize("part", ["request", "answer"])
+def test_toxic_rests_on_the_card_alone(part):
+    grade, notes = _evidence()[MATRIX.name].evidence[("toxic", part, "span")]
     assert grade == "card only"
     assert notes
 
 
 def test_a_cell_changed_in_the_guide_alone_is_caught():
-    cells = {**_guide()[MATRIX.name].cells, ("toxic", "answer", "span"): "trained"}
+    cells = {**_guide()[MATRIX.name].cells, ("toxic", "source", "span"): "trained"}
     assert disagreements("the safespans matrix", cells, MATRIX.support, _askable()) == [
-        "('toxic', 'answer', 'span'): docs say trained, the safespans matrix says unsupported"
+        "('toxic', 'source', 'span'): docs say trained, the safespans matrix says unsupported"
     ]

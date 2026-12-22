@@ -62,10 +62,10 @@ TASK_LINES: Mapping[str, str] = MappingProxyType(
 
 # The task that answers each trained cell, by (signal, part). Its threshold in ``thresholds.json``
 # is the key before the underscore.
-_TASKS: dict[tuple[Signal, Part], str] = {("toxic", "request"): "P"}
+_TASKS: dict[tuple[Signal, Part], str] = {("toxic", "request"): "P", ("toxic", "answer"): "R"}
 
 _PART_ORDER: tuple[Part, ...] = ("request", "answer", "source")
-_DEFAULT_PARTS: dict[Signal, tuple[Part, ...]] = {"toxic": ("request",)}
+_DEFAULT_PARTS: dict[Signal, tuple[Part, ...]] = {"toxic": ("request", "answer")}
 _MIN_TRANSFORMERS = "5"
 _EXTRA_HINT = "pip install 'lettucedetect[safespans]'"
 
@@ -73,9 +73,9 @@ _EXTRA_HINT = "pip install 'lettucedetect[safespans]'"
 class SafeSpansMatrix(_SupportMatrix):
     """The support matrix of the safespans models; the same for every size.
 
-    The three tasks of the card map onto cells: P is toxic over the request. A cell this release
-    does not ask yet is unsupported. The model has no hallucination, personal-data or request-score
-    output, so those cells are unsupported for good.
+    The three tasks of the card map onto cells: P is toxic over the request, R toxic over the
+    answer. A cell this release does not ask yet is unsupported. The model has no hallucination,
+    personal-data or request-score output, so those cells are unsupported for good.
     """
 
     name = "safespans"
@@ -103,7 +103,8 @@ class SafeSpansConfig(BaseModel):
         ``pii`` and ``unsafe`` are not outputs of the model and are rejected when the detector is
         built.
     :param parts: the parts of the request a signal scans, by signal. Unset, toxic scans the
-        request: the question of a :class:`SourcesInput`, the prompt of a :class:`PromptInput`.
+        request (the question of a :class:`SourcesInput`, the prompt of a :class:`PromptInput`)
+        and the answer, whichever the request has.
     :param toxic_threshold: the score (``1 - p(O)``) above which a token is part of a toxic span:
         one float for every part, or a ``{part: float}`` mapping. A part it does not set uses the
         model's ``thresholds.json``. ``min_score`` of ``detect`` filters on top of it.
@@ -267,13 +268,20 @@ def _request_text(request: DetectRequest) -> str | None:
 
 
 def _segments(request: DetectRequest, scans: list[Scan]) -> list[_Segment]:
-    """Return the passes a request needs; a part with no text is skipped."""
+    """Return the passes a request needs; a part with no text is skipped.
+
+    The answer is task R: its task line ends in "User prompt: ", which the request follows, or
+    nothing when the request has none.
+    """
+    prompt = _request_text(request)
+    answer = request.answer if request.answer and request.answer.strip() else None
     segments = []
     for scan in scans:
-        text = _request_text(request)
-        if text is None:
-            continue
-        segments.append(_Segment(scan, TASK_LINES[_TASKS[(scan.signal, scan.part)]], text))
+        task_line = TASK_LINES[_TASKS[(scan.signal, scan.part)]]
+        if scan.part == "request" and prompt is not None:
+            segments.append(_Segment(scan, task_line, prompt))
+        elif scan.part == "answer" and answer is not None:
+            segments.append(_Segment(scan, task_line + (prompt or ""), answer))
     return segments
 
 
@@ -357,10 +365,12 @@ class SafeSpansDetector(BaseDetector):
     """Mark safety spans with a safespans token classifier the caller already holds.
 
     The model reads a pair ``(task line, text)``: the task line of the model card says which job
-    to do, and only the text is labelled. Toxic spans of the request are the card's task P. Each
-    span has ``signal``, ``part`` and the model's hazard label as ``category`` (``S1`` to ``S14``,
-    ``OTHER`` or ``ATTACK``), and its ``score`` is the highest ``1 - p(O)`` of its tokens. A part
-    with no text is skipped, without an error or a warning; an answer is never required.
+    to do, and only the text is labelled. Toxic spans of the request are the card's task P, those
+    of the answer its task R, with the request as the user prompt. Each span has ``signal``,
+    ``part`` and the model's hazard label as ``category`` (``S1`` to ``S14``, ``OTHER`` or
+    ``ATTACK``), and its ``score`` is the highest ``1 - p(O)`` of its tokens. A part
+    with no text is skipped, without an error or a warning; an answer is never required. Spans
+    come in signal order (as in ``signals``), then part (request, answer), then ``start``.
 
     Construction downloads nothing; :meth:`from_pretrained` loads a model by id or folder. Scoring
     runs under one lock per tokenizer, so concurrent calls on one instance run one at a time.

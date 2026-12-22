@@ -23,7 +23,7 @@ The files named are those of the model's folder on the hub.
 | pii | answer | span | unsupported | — |
 | pii | source | span | unsupported | — |
 | toxic | request | span | trained | card only (1) |
-| toxic | answer | span | unsupported | — |
+| toxic | answer | span | trained | card only (2) |
 | toxic | source | span | unsupported | — |
 | attack | request | span | unsupported | — |
 | attack | answer | span | unsupported | — |
@@ -33,3 +33,4 @@ The files named are those of the model's folder on the hub.
 | unsafe | source | request score | unsupported | — |
 
 1. The card's task table in `README.md`: task **P**, "spans of a user prompt that violate the safety policy", with "the prompt" as the labelled text, and its task line in `inference.py` (`TASKS["P"]`). `thresholds.json` holds a threshold for `P` but no file names a part: the request is the card's "user prompt".
+2. The card's task table in `README.md`: task **R**, "spans of an assistant response that violate the safety policy", with "the response (the user prompt is given as context)" as the labelled text, and its task line in `inference.py` (`TASKS["R"]`), which ends in "User prompt: " for the context. `thresholds.json` holds a threshold for `R` but no file names a part: the answer is the card's "assistant response", and the request is its "user prompt". The card gives no example without a prompt; the detector then sends the task line with an empty user prompt.

@@ -559,13 +559,14 @@ def test_an_audit_package_is_never_taken_from_the_hugging_face_cache(monkeypatch
     assert run.package_path("audit-small", {"audit-small": Path("/mine")}) == Path("/mine")
 
 
-def test_the_safespans_model_is_a_hub_model_trained_for_toxic_spans_in_the_request_only():
+def test_the_safespans_model_is_a_hub_model_trained_for_toxic_spans_in_the_request_and_answer():
     model = run.MODELS["safespans-mmbert-base"]
     assert not model.package
-    assert run.trained_for(model, "toxic", "request") == TRAINED
-    assert run.supports(model, "toxic", "request")
+    for part in ("request", "answer"):
+        assert run.trained_for(model, "toxic", part) == TRAINED
+        assert run.supports(model, "toxic", part)
     for signal, part, granularity in [
-        ("toxic", "answer", None),
+        ("toxic", "source", None),
         ("pii", "request", None),
         ("attack", "request", "score"),
         ("attack", "request", "span"),

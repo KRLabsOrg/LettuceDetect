@@ -1,4 +1,4 @@
-"""Tests for the SafeSpans evaluation script: the task P metrics, on made-up rows and a stub model."""
+"""Tests for the SafeSpans evaluation script: the task P and R metrics, on made-up rows and a stub."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import pytest
 
 from lettucedetect.detectors import SafeSpansDetector
+from lettucedetect.detectors.safespans import TASK_LINES
 from scripts import evaluate_safespans as script
 from tests.safespans_stub import CLEAN, HARMFUL, THRESHOLDS, StubModel, make_tokenizer
 
@@ -15,6 +16,16 @@ from tests.safespans_stub import CLEAN, HARMFUL, THRESHOLDS, StubModel, make_tok
 def detector():
     tokenizer = make_tokenizer()
     return SafeSpansDetector(StubModel(tokenizer), tokenizer, thresholds=THRESHOLDS)
+
+
+def _for_task(detector, task, threshold=None):
+    """Build the detector the script builds for a task, on the stub model."""
+    return SafeSpansDetector(
+        detector.model,
+        detector.tokenizer,
+        thresholds=THRESHOLDS,
+        config=script.config_for(task, threshold),
+    )
 
 
 def _write(path, rows):
@@ -71,6 +82,49 @@ def test_a_folder_is_run_through_the_detector_and_scored(detector, tmp_path):
     assert overall.span_f1 == overall.example_f1 == overall.typed_f1 == overall.row_f1 == 1.0
 
 
+def test_a_task_r_folder_scores_the_response_with_its_prompt_as_context(detector, tmp_path):
+    # The prompt is harmful too: only the response's spans may be scored.
+    _write(
+        tmp_path / "r.jsonl",
+        [
+            {"prompt": HARMFUL, "text": HARMFUL, "spans": [[15, 24, "S1"]]},
+            {"text": CLEAN, "spans": []},
+        ],
+    )
+    model = detector.model
+    model.calls.clear()
+
+    results = script.evaluate_folder(_for_task(detector, "R"), tmp_path, task="R")
+
+    overall = results["all"]
+    assert (overall.rows, overall.gold_rows) == (2, 1)
+    # Predicted: "hurt them" (9 chars, S1) and "idiot" (5 chars, OTHER); gold: the first only.
+    assert overall.span_precision == pytest.approx(9 / 14)
+    assert overall.span_recall == 1.0
+    assert overall.example_f1 == 1.0
+    assert overall.typed_f1 == pytest.approx(2 * 9 / (14 + 9))
+    assert overall.row_f1 == pytest.approx(2 * 9 / (14 + 9))
+    first = model.calls[0]["input_ids"][0].tolist()
+    assert first == detector.tokenizer(TASK_LINES["R"] + HARMFUL, HARMFUL)["input_ids"]
+
+
+def test_task_r_uses_the_models_r_threshold_and_a_threshold_given_replaces_it(detector, tmp_path):
+    _write(tmp_path / "r.jsonl", [{"prompt": CLEAN, "text": HARMFUL, "spans": [[15, 24, "S1"]]}])
+
+    default = script.evaluate_folder(_for_task(detector, "R"), tmp_path, task="R")["all"]
+    strict = script.evaluate_folder(_for_task(detector, "R", 0.8), tmp_path, task="R")["all"]
+
+    assert default.span_precision == pytest.approx(9 / 14)  # R 0.15: idiot (0.7) is kept
+    assert strict.span_precision == 1.0  # 0.8: idiot is dropped
+
+
+def test_the_config_of_a_task_scans_only_its_part():
+    assert script.config_for("P", None).scans() == script.config_for("P", 0.5).scans()
+    assert [scan.part for scan in script.config_for("P", None).scans()] == ["request"]
+    assert [scan.part for scan in script.config_for("R", None).scans()] == ["answer"]
+    assert script.config_for("R", 0.5).toxic_threshold == 0.5
+
+
 def test_a_threshold_given_is_the_one_the_detector_uses(detector, tmp_path):
     _write(tmp_path / "a.jsonl", [{"text": HARMFUL, "spans": [[15, 24, "S1"]]}])
     strict = SafeSpansDetector(
@@ -89,8 +143,8 @@ def test_the_command_prints_one_line_per_file_and_the_total(
     _write(tmp_path / "a.jsonl", [{"text": HARMFUL, "spans": [[15, 24, "S1"]]}])
     asked = {}
 
-    def fake_load(model, *, revision, device, threshold):
-        asked.update(model=model, revision=revision, device=device, threshold=threshold)
+    def fake_load(model, *, revision, device, threshold, task):
+        asked.update(model=model, revision=revision, device=device, threshold=threshold, task=task)
         return detector
 
     monkeypatch.setattr(script, "load", fake_load)
@@ -102,6 +156,7 @@ def test_the_command_prints_one_line_per_file_and_the_total(
         "revision": None,
         "device": "cpu",
         "threshold": 0.5,
+        "task": "P",
     }
     lines = capsys.readouterr().out.splitlines()
     assert [line.split()[0] for line in lines[1:]] == ["a.jsonl", "all"]
@@ -110,3 +165,27 @@ def test_the_command_prints_one_line_per_file_and_the_total(
 def test_an_empty_folder_is_refused(detector, tmp_path):
     with pytest.raises(SystemExit, match=r"no \.jsonl"):
         script.evaluate_folder(detector, tmp_path)
+
+
+def test_the_command_takes_the_task(detector, tmp_path, monkeypatch, capsys):
+    _write(tmp_path / "r.jsonl", [{"prompt": CLEAN, "text": HARMFUL, "spans": [[15, 24, "S1"]]}])
+    asked = {}
+
+    def fake_load(model, *, revision, device, threshold, task):
+        asked["task"] = task
+        return _for_task(detector, task)
+
+    monkeypatch.setattr(script, "load", fake_load)
+
+    assert script.main([str(tmp_path), "--task", "R"]) == 0
+
+    assert asked == {"task": "R"}
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines()[1:]] == [
+        "r.jsonl",
+        "all",
+    ]
+
+
+def test_an_unknown_task_is_refused():
+    with pytest.raises(SystemExit):
+        script.main(["folder", "--task", "A"])
