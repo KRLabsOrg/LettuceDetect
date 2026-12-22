@@ -196,6 +196,32 @@ def test_an_unknown_task_is_refused():
         script.main(["folder", "--task", "A"])
 
 
+@pytest.mark.parametrize(
+    ("model", "trust"),
+    [
+        ("KRLabsOrg/safespans-mmbert-base", False),
+        ("KRLabsOrg/safespans-ultrabert-380m", True),
+        ("a/local-folder", False),
+    ],
+)
+def test_a_model_is_loaded_with_the_remote_code_setting_the_registry_holds_for_it(
+    monkeypatch, model, trust
+):
+    asked: list[dict] = []
+
+    def fake_from_pretrained(model_id, **options):
+        asked.append(options)
+        return "detector"
+
+    monkeypatch.setattr(script.SafeSpansDetector, "from_pretrained", fake_from_pretrained)
+
+    script.load(model, revision="abc", device="cpu", threshold=None)
+
+    (options,) = asked
+    assert options["trust_remote_code"] is trust
+    assert options["revision"] == "abc"
+
+
 def test_a_file_runs_at_full_length_through_one_detect_batch(detector, tmp_path, monkeypatch):
     _write(tmp_path / "a.jsonl", [{"text": HARMFUL, "spans": []}, {"text": CLEAN, "spans": []}])
     batches = []

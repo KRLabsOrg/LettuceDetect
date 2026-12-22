@@ -403,7 +403,7 @@ detector = AuditDetector.from_pretrained("KRLabsOrg/audit-small", revision="<com
 
 ## SafeSpans
 
-[`KRLabsOrg/safespans-mmbert-base`](https://huggingface.co/KRLabsOrg/safespans-mmbert-base) is a token classifier that marks the safety spans of a text in 17 languages. One model does three jobs, chosen by a task line in front of the text; `SafeSpansDetector` asks it for toxic spans of the request (the card's task P) and of the answer (task R, with the request as the user prompt). Each span has `signal="toxic"`, `part="request"` or `part="answer"`, and the model's hazard label as `category` (`S1` to `S14`, `OTHER` or `ATTACK`, as the model gives it).
+[`KRLabsOrg/safespans-mmbert-base`](https://huggingface.co/KRLabsOrg/safespans-mmbert-base) and [`KRLabsOrg/safespans-ultrabert-380m`](https://huggingface.co/KRLabsOrg/safespans-ultrabert-380m) are token classifiers that mark the safety spans of a text in 17 languages. They take the same input and give the same cells; each has its own `thresholds.json`. One model does three jobs, chosen by a task line in front of the text; `SafeSpansDetector` asks it for toxic spans of the request (the card's task P) and of the answer (task R, with the request as the user prompt). Each span has `signal="toxic"`, `part="request"` or `part="answer"`, and the model's hazard label as `category` (`S1` to `S14`, `OTHER` or `ATTACK`, as the model gives it).
 
 ```python
 from lettucedetect.detectors import PromptInput, load_detector
@@ -430,17 +430,24 @@ for span in result.spans:
     # toxic answer S2 wedge a thin shim into the latch, then lift the bolt.
 ```
 
-**Install.** The model needs transformers 5: `pip install 'lettucedetect[safespans]'`. Building the detector with an older transformers raises `ConfigurationError` (`missing_dependency`) that names the extra. The mmBERT model is a standard ModernBERT token classifier, so no remote code runs.
+**Install.** The model needs transformers 5: `pip install 'lettucedetect[safespans]'`. Building the detector with an older transformers raises `ConfigurationError` (`missing_dependency`) that names the extra. The registry fixes, per id, whether the model's own code runs (`trust_remote_code`); `load_detector` does not take it.
+
+| Model | Remote code | Thresholds (P, R, A) |
+|---|---|---|
+| `KRLabsOrg/safespans-mmbert-base` | no | 0.60, 0.15, 0.35 |
+| `KRLabsOrg/safespans-ultrabert-380m` | yes | 0.80, 0.20, 0.10 |
+
+The mmBERT model is a standard ModernBERT token classifier, so no remote code runs. **The UltraBERT model's own Python code runs in your process**, as a Vela model's does, so pin `revision` to a commit you have reviewed.
 
 **How it works.** The model reads the pair (task line, text), with the task line of the model card, which is fixed in the code. Only the text's tokens are scored: a token's score is `1 - p(O)`, a run of tokens above the threshold is one span, trimmed of whitespace, and its `category` is the label with the largest summed probability over its tokens. A span's `score` is the highest token score in it. The request is the `question` of a `SourcesInput` or the `prompt` of a `PromptInput`. The answer is labelled after the card's task R line, "…\nUser prompt: ", followed by the request, or by nothing when the request has none. A part with no text (no question, a blank prompt, no answer) is skipped, without an error or a warning, so an answer is never required. Spans come in signal order (as in `signals`), then part (request, answer), then `start`.
 
-**Options.** `SafeSpansConfig` uses the option names of `VelaConfig`: `signals`, `parts` (toxic scans the request and the answer by default), `toxic_threshold` (a float for every part, or a `{part: float}` mapping such as `{"answer": 0.3}`; a part it does not set uses the model's `thresholds.json`, P 0.60 for the request and R 0.15 for the answer), `allow_untrained`, `max_length` (8,192 tokens, the training length) and `batch_size` (8). `min_score` of `detect` filters on top of the threshold. `Detection.usage[0]` has the resolved commit as `model_version` and `input_tokens` and `segments` (the passes through the model) as units.
+**Options.** `SafeSpansConfig` uses the option names of `VelaConfig`: `signals`, `parts` (toxic scans the request and the answer by default), `toxic_threshold` (a float for every part, or a `{part: float}` mapping such as `{"answer": 0.3}`; a part it does not set uses the model's `thresholds.json`, P for the request and R for the answer, see the table above), `allow_untrained`, `max_length` (8,192 tokens, the training length) and `batch_size` (8). `min_score` of `detect` filters on top of the threshold. `Detection.usage[0]` has the resolved commit as `model_version` and `input_tokens` and `segments` (the passes through the model) as units.
 
 **Long input and batching.** A pass must fit in `max_length` tokens. The task line and the labelled text are never cut; a context after the task line (the user prompt of a response, the user request of a tool output) is cut first, and the result carries the `input_truncated` warning. When the labelled text does not fit with its task line, the request raises `InvalidInputError` (`input_too_long`); labelling a longer text in windows is not built yet. `detect_batch` runs every pass of every request together: the passes are sorted by length and run in padded batches of `batch_size`, and each one's spans go back to its own request, so a result equals what `detect` returns for that request. A request that does not fit fails only its own `BatchResult`.
 
 **Support matrix.** Asking for a cell that is unsupported raises `ConfigurationError` (`unsupported_signal`) when the detector is built. The model has no hallucination, personal-data or request-score output.
 
-**`safespans`**: KRLabsOrg/safespans-mmbert-base.
+**`safespans`**: KRLabsOrg/safespans-mmbert-base, KRLabsOrg/safespans-ultrabert-380m.
 
 | Signal | Part | Granularity | Cell |
 |---|---|---|---|

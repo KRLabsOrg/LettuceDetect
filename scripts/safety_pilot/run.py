@@ -176,6 +176,7 @@ MODELS: dict[str, Model] = {
     "vela3-flash": Model("vllm-sr/vela3-flash", 20.821, _on_d3(4.031, "d3-flash", 16.790)),
     "vela3-turbo": Model("vllm-sr/vela3-turbo", 58.335, _on_d3(6.159, "d3-turbo", 52.176)),
     "safespans-mmbert-base": Model("KRLabsOrg/safespans-mmbert-base", 1.230, _FP32),
+    "safespans-ultrabert-380m": Model("KRLabsOrg/safespans-ultrabert-380m", 1.510, _FP32),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another

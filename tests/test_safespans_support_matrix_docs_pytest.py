@@ -63,6 +63,29 @@ def test_every_trained_cell_says_what_it_rests_on():
     assert evidence_problems(_evidence()[MATRIX.name]) == []
 
 
+def _model_table() -> dict[str, str]:
+    """Return the guide's SafeSpans model table: each model id with its remote-code cell."""
+    lines = section(GUIDE.read_text(encoding="utf-8"), "SafeSpans").splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("| Model |"))
+    header = [cell.strip() for cell in lines[start].strip().strip("|").split("|")]
+    assert header == ["Model", "Remote code", "Thresholds (P, R, A)"], header
+    rows = {}
+    for line in lines[start + 2 :]:
+        if not line.startswith("|"):
+            break
+        model, remote, _ = (cell.strip() for cell in line.strip().strip("|").split("|"))
+        rows[model.strip("`")] = remote
+    return rows
+
+
+def test_the_guide_lists_every_model_with_whether_its_own_code_runs():
+    assert _model_table() == {
+        "KRLabsOrg/safespans-mmbert-base": "no",
+        "KRLabsOrg/safespans-ultrabert-380m": "yes",
+    }
+    assert sorted(_model_table()) == sorted(SAFESPANS_MODELS)
+
+
 @pytest.mark.parametrize("part", ["request", "answer"])
 def test_toxic_rests_on_the_card_alone(part):
     grade, notes = _evidence()[MATRIX.name].evidence[("toxic", part, "span")]

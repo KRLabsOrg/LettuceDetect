@@ -24,9 +24,11 @@ from lettucedetect.detectors.vela_dialects import AuditDialect, Scan, Support, g
 __all__ = ["SAFESPANS_MODELS", "load_detector", "support_matrix"]
 
 # The registry's safespans ids, each with whether loading it runs the model's own code
-# (``trust_remote_code``). mmBERT is a standard ModernBERT token classifier and needs none.
+# (``trust_remote_code``). mmBERT is a standard ModernBERT token classifier and needs none;
+# UltraBERT ships its own modeling code. The caller cannot change it.
 SAFESPANS_MODELS: dict[str, bool] = {
     "KRLabsOrg/safespans-mmbert-base": False,
+    "KRLabsOrg/safespans-ultrabert-380m": True,
 }
 
 # The prompt language of every encoder id: the default of ``lang``. The multilingual
@@ -157,10 +159,13 @@ def load_detector(
     ``dialect`` are not accepted. A Vela server is not in the registry: build it with
     :meth:`VelaDetector.from_server`.
 
-    A safespans id (``KRLabsOrg/safespans-mmbert-base``) loads through
-    :meth:`SafeSpansDetector.from_pretrained`, with ``trust_remote_code`` fixed per id by the
-    registry. Its ``options`` are ``revision``, the fields of :class:`SafeSpansConfig` (or
-    ``config``) and the loaders' keyword arguments; ``client`` is not accepted.
+    A safespans id (``KRLabsOrg/safespans-mmbert-base``, ``KRLabsOrg/safespans-ultrabert-380m``)
+    loads through :meth:`SafeSpansDetector.from_pretrained`, with ``trust_remote_code`` fixed per
+    id by the registry: off for mmBERT, on for UltraBERT. **The UltraBERT model's own Python code
+    runs in your process**, as a Vela model's does, so pin ``revision`` to a commit you have
+    reviewed. Its ``options`` are ``revision``, the fields of :class:`SafeSpansConfig` (or
+    ``config``) and the loaders' keyword arguments; ``client`` and ``trust_remote_code`` are not
+    accepted.
 
     Example::
 

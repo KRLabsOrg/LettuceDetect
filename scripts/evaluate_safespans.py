@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lettucedetect.detectors import PromptInput, SafeSpansConfig, SafeSpansDetector
+from lettucedetect.detectors.registry import SAFESPANS_MODELS
 from lettucedetect.detectors.types import Part
 from scripts.safety_pilot.score import PilotSpan, score_spans
 
@@ -178,9 +179,18 @@ def load(
     threshold: float | None,
     task: str = "P",
 ) -> SafeSpansDetector:
-    """Load the detector the folder is scored with: toxic spans of the task's part."""
+    """Load the detector the folder is scored with: toxic spans of the task's part.
+
+    A registered id runs its own code when the registry says so (UltraBERT); a folder never does.
+    """
     config = config_for(task, threshold)
-    return SafeSpansDetector.from_pretrained(model, revision=revision, device=device, config=config)
+    return SafeSpansDetector.from_pretrained(
+        model,
+        revision=revision,
+        device=device,
+        config=config,
+        trust_remote_code=SAFESPANS_MODELS.get(model, False),
+    )
 
 
 def _line(name: str, m: Metrics) -> str:

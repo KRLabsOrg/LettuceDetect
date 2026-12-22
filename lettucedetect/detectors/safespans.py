@@ -464,7 +464,9 @@ class SafeSpansDetector(BaseDetector):
         :param model_version: version reported in ``usage`` for a local path. For a hub id the
             resolved commit is used and this is only the fallback.
         :param trust_remote_code: run the model's own code from its repository. The registry sets
-            it per id; a model that needs it runs that code in your process.
+            it per id: on for ``KRLabsOrg/safespans-ultrabert-380m``, off for the mmBERT model.
+            **The model's own Python code then runs in your process**, as a Vela model's does, so
+            pin ``revision`` to a commit you have reviewed.
         :param loader_kwargs: passed to the Hugging Face loaders, for example ``cache_dir``.
         :raises ConfigurationError: (``unsupported_signal``, ``untrained_part``) the config asks
             for a cell the model cannot give; (``missing_dependency``) transformers is older than
