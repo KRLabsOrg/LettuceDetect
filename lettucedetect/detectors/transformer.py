@@ -10,14 +10,13 @@ import torch
 from transformers import AutoModelForTokenClassification, AutoTokenizer
 
 from lettucedetect.detectors._deprecation import deprecated
-from lettucedetect.detectors._loading import log_model_loaded
+from lettucedetect.detectors._loading import _resolved_commit, log_model_loaded
 from lettucedetect.detectors.base import _deprecated_predict
 from lettucedetect.detectors.encoder import (
     EncoderConfig,
     EncoderDetector,
     _finish_load,
     _resolve_taxonomy,
-    _resolved_commit,
 )
 from lettucedetect.detectors.prompt_utils import LANG_TO_PASSAGE, Lang, PromptUtils
 

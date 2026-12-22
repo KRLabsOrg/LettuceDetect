@@ -6,24 +6,33 @@ import logging
 import math
 import threading
 import time
-import weakref
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
-from huggingface_hub import try_to_load_from_cache
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from transformers import AutoModelForTokenClassification, AutoTokenizer
 
 from lettucedetect.datasets.hallucination_dataset import HallucinationDataset
-from lettucedetect.detectors._loading import log_model_loaded, model_load_error, place_model
+from lettucedetect.detectors._loading import (
+    _TOKENIZER_LOCKS as _TOKENIZER_LOCKS,  # the old import path, for the tests that clear it
+)
+from lettucedetect.detectors._loading import (
+    _invalid_output_error,
+    _resolved_commit,
+    _state_without_lock,
+    _tokenizer_lock,
+    config_error,
+    log_model_loaded,
+    model_load_error,
+    place_model,
+)
 from lettucedetect.detectors.base import BaseDetector, require_answer
 from lettucedetect.detectors.errors import (
     ConfigurationError,
     InvalidInputError,
     LettuceDetectError,
-    UpstreamError,
 )
 from lettucedetect.detectors.prompt_utils import LANG_TO_PASSAGE, PromptUtils
 from lettucedetect.detectors.types import (
@@ -42,56 +51,6 @@ logger = logging.getLogger(__name__)
 __all__ = ["EncoderConfig", "EncoderDetector"]
 
 
-def _resolved_commit(model_id: str, loader_kwargs: dict[str, Any]) -> str | None:
-    """Return the Hugging Face commit that is cached for ``model_id``, or ``None``.
-
-    Reads the snapshot directory name from the local cache, so it needs no network and
-    names the revision that was just loaded (``revision`` and ``cache_dir`` are honoured).
-    """
-    cached = try_to_load_from_cache(
-        model_id,
-        "config.json",
-        cache_dir=loader_kwargs.get("cache_dir"),
-        revision=loader_kwargs.get("revision"),
-    )
-    return Path(cached).parent.name if isinstance(cached, str) else None
-
-
-# Makes two racing first calls get the same scoring lock.
-_LOCK_GUARD = threading.Lock()
-# One scoring lock per tokenizer, by id(tokenizer). A fast tokenizer fails with "Already borrowed"
-# when two threads use it at once, also through two detectors or a detector and a typer. An entry
-# lives as long as a detector or typer holds its lock, and that holder holds the tokenizer, so an
-# id is never reused.
-_TOKENIZER_LOCKS: weakref.WeakValueDictionary[int, threading.RLock] = weakref.WeakValueDictionary()
-
-
-def _tokenizer_lock(holder: Any) -> threading.RLock:  # noqa: ANN401
-    """Return the scoring lock of a detector or typer, taking it on first use (not in ``__init__``).
-
-    Detectors and typers built on the same tokenizer share one lock. The holder keeps it in
-    ``_scoring_lock``.
-    """
-    lock = vars(holder).get("_scoring_lock")
-    if lock is None:
-        with _LOCK_GUARD:
-            lock = vars(holder).get("_scoring_lock")
-            if lock is None:
-                lock = _TOKENIZER_LOCKS.get(id(holder.tokenizer))
-                if lock is None:
-                    lock = threading.RLock()
-                    _TOKENIZER_LOCKS[id(holder.tokenizer)] = lock
-                holder._scoring_lock = lock
-    return lock
-
-
-def _state_without_lock(holder: Any) -> dict[str, Any]:  # noqa: ANN401
-    """Return the state to pickle or copy: a lock cannot be pickled, and a copy takes its own."""
-    state = vars(holder).copy()
-    state.pop("_scoring_lock", None)
-    return state
-
-
 def _resolve_taxonomy(
     taxonomy_head: str | None, include_taxonomy: bool | list | dict
 ) -> tuple[dict | None, dict | None]:
@@ -107,16 +66,6 @@ def _resolve_taxonomy(
 # environment, not one repository, so the typing head is loaded with the same ones. ``revision``
 # is left out on purpose: it names a revision of the encoder's repository, not of the head's.
 _HEAD_LOADER_KWARGS = ("cache_dir", "local_files_only", "token")
-
-
-def _invalid_output_error() -> UpstreamError:
-    """Build the error for model output that is no valid result; the caller chains the cause."""
-    return UpstreamError(
-        "The model returned scores or offsets that do not form a valid result. Check that "
-        "the model is a token classifier for this tokenizer and that its weights are intact.",
-        code="invalid_model_output",
-        service="encoder",
-    )
 
 
 def _head_loader_kwargs(loader_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -177,18 +126,8 @@ class EncoderConfig(BaseModel):
         try:
             config = handler(data)
         except ValidationError as exc:
-            first = exc.errors(include_input=False, include_url=False)[0]
-            param = str(first["loc"][0]) if first["loc"] else None
-            code = {"lang": "invalid_language", "batch_size": "invalid_batch_size"}.get(
-                param or "", "invalid_config"
-            )
-            if first["type"] == "extra_forbidden":
-                code = "invalid_config"
-            raise ConfigurationError(
-                f"Invalid EncoderConfig option {param!r}; see the EncoderConfig docstring.",
-                code=code,
-                param=param,
-            ) from exc
+            codes = {"lang": "invalid_language", "batch_size": "invalid_batch_size"}
+            raise config_error(exc, "EncoderConfig", codes) from exc
         if config.lang not in LANG_TO_PASSAGE:
             raise ConfigurationError(
                 f"Invalid language; choose from {', '.join(LANG_TO_PASSAGE)}.",

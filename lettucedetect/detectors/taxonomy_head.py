@@ -22,11 +22,12 @@ import torch
 from transformers import AutoModel, AutoTokenizer
 
 from lettucedetect.detectors._deprecation import _UNSET, _message, _warn
-from lettucedetect.detectors._loading import log_model_loaded, model_load_error
-from lettucedetect.detectors.encoder import (
+from lettucedetect.detectors._loading import (
     _resolved_commit,
     _state_without_lock,
     _tokenizer_lock,
+    log_model_loaded,
+    model_load_error,
 )
 from lettucedetect.detectors.errors import LettuceDetectError
 from lettucedetect.prompts.generative import CATEGORY_DESCRIPTIONS, SUBCATEGORY_DESCRIPTIONS

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Protocol
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -19,7 +19,7 @@ from lettucedetect.detectors.vela import (
     VelaConfig,
     VelaDetector,
 )
-from lettucedetect.detectors.vela_dialects import AuditDialect, Scan, Support, get_dialect
+from lettucedetect.detectors.vela_dialects import AuditDialect, SupportMatrix, get_dialect
 
 __all__ = ["SAFESPANS_MODELS", "load_detector", "support_matrix"]
 
@@ -67,14 +67,6 @@ _REGISTRY: dict[str, type[BaseDetector]] = {
     **dict.fromkeys(AUDIT_MODELS, AuditDetector),
     **dict.fromkeys(SAFESPANS_MODELS, SafeSpansDetector),
 }
-
-
-class SupportMatrix(Protocol):
-    """The support matrix of a model: its cell for each signal, part and granularity."""
-
-    def support(self, scan: Scan) -> Support:
-        """Return the cell: trained, untrained or unsupported."""
-        ...
 
 
 def support_matrix(model_id: str) -> SupportMatrix:

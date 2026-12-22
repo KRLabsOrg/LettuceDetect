@@ -538,6 +538,8 @@ def test_a_cell_the_model_does_not_give_is_refused_at_construction(tokenizer, co
         ({"signals": ("toxic",), "parts": {"attack": ("request",)}}, "parts"),
         ({"parts": {"toxic": ()}}, "parts"),
         ({"toxic_threshold": 1.5}, "toxic_threshold"),
+        ({"toxic_threshold": {"request": 1.5}}, "toxic_threshold"),
+        ({"toxic_threshold": float("nan")}, "toxic_threshold"),
         ({"toxic_threshold": {"source": 0.5}}, "toxic_threshold"),
         ({"parts": {"toxic": ("request",)}, "toxic_threshold": {"answer": 0.5}}, "toxic_threshold"),
         ({"attack_threshold": -0.1}, "attack_threshold"),
@@ -679,7 +681,53 @@ def test_a_request_too_long_fails_only_its_own_result(tokenizer):
     first, second = detector.detect_batch(requests)
 
     assert first.get_or_raise() == detector.detect(requests[0])
-    assert second.error.code == "input_too_long"
+    # A request's own error names the request, as detect's does; "requests" is for the batch.
+    assert (second.error.code, second.error.param) == ("input_too_long", "request")
+
+
+class _FailsOn(StubModel):
+    """A stub whose forward pass raises a typed error when it holds a token of ``word``.
+
+    :param times: how many passes holding the word fail; ``None`` for every one.
+    """
+
+    def __init__(self, tokenizer, word: str, times: int | None = None) -> None:
+        super().__init__(tokenizer)
+        self._ids = {i for token, i in tokenizer.get_vocab().items() if token.strip() == word}
+        self._times = times
+
+    def forward(self, input_ids, **inputs):
+        if self._ids & set(input_ids.flatten().tolist()) and self._times != 0:
+            self._times = None if self._times is None else self._times - 1
+            self.calls.append({"input_ids": input_ids, **inputs})
+            raise UpstreamError("the stub failed", code="upstream_unavailable", service="stub")
+        return super().forward(input_ids, **inputs)
+
+
+_ONE_PASS = [PromptInput(prompt=CLEAN), PromptInput(prompt=HARMFUL), PromptInput(prompt="x")]
+
+
+def test_a_segment_that_fails_in_a_padded_pass_fails_only_its_own_request(tokenizer):
+    model = _FailsOn(tokenizer, "idiot")
+    detector = _detector(tokenizer, model, signals=("toxic",), batch_size=8)
+    healthy = _detector(tokenizer, signals=("toxic",))
+
+    first, second, third = detector.detect_batch(_ONE_PASS)
+
+    assert first.get_or_raise() == healthy.detect(_ONE_PASS[0])
+    assert second.error.code == "upstream_unavailable"
+    assert third.get_or_raise() == healthy.detect(_ONE_PASS[2])
+    # One padded pass of three, then each segment alone.
+    assert [len(call["input_ids"]) for call in model.calls] == [3, 1, 1, 1]
+
+
+def test_a_padded_pass_that_fails_once_is_retried_and_every_request_succeeds(tokenizer):
+    detector = _detector(tokenizer, _FailsOn(tokenizer, "idiot", times=1), signals=("toxic",))
+    healthy = _detector(tokenizer, signals=("toxic",))
+
+    results = detector.detect_batch(_ONE_PASS)
+
+    assert [r.get_or_raise() for r in results] == [healthy.detect(r) for r in _ONE_PASS]
 
 
 class TestSafeSpansDetectorContract(DetectorContract):
@@ -694,7 +742,11 @@ class TestSafeSpansDetectorContract(DetectorContract):
 
     def make_detector(self, on_call=None):  # noqa: D102
         tokenizer = make_tokenizer()
-        return _detector(tokenizer, StubModel(tokenizer, on_call=on_call))
+        # A padded pass that fails is run again segment by segment, so the contract's one failing
+        # call would vanish in a retry. With on_call, each pass holds one segment, and the call
+        # that fails is that segment's own; without it the passes stay padded.
+        batch_size = 8 if on_call is None else 1
+        return _detector(tokenizer, StubModel(tokenizer, on_call=on_call), batch_size=batch_size)
 
 
 # -- loading ---------------------------------------------------------------------------------------
@@ -844,6 +896,56 @@ def test_a_folder_whose_thresholds_cannot_be_read_is_a_configuration_error(
 
     with pytest.raises(ConfigurationError) as exc:
         SafeSpansDetector.from_pretrained(str(folder), device="cpu")
+    assert exc.value.code == "model_load_failed"
+
+
+def test_a_thresholds_json_without_the_threshold_of_a_task_asked_fails_the_load(tokenizer):
+    with pytest.raises(ConfigurationError) as exc:
+        SafeSpansDetector(
+            StubModel(tokenizer),
+            tokenizer,
+            thresholds={"P": 0.6, "A": 0.35},
+            config=SafeSpansConfig(signals=("toxic",)),
+        )
+    assert (exc.value.code, exc.value.param) == ("model_load_failed", "thresholds")
+    assert "R" in str(exc.value)
+
+
+def test_a_threshold_the_caller_sets_needs_no_entry_in_thresholds_json(tokenizer):
+    detector = SafeSpansDetector(
+        StubModel(tokenizer),
+        tokenizer,
+        thresholds={},
+        config=SafeSpansConfig(
+            signals=("toxic",), parts={"toxic": ("request",)}, toxic_threshold=0.6
+        ),
+    )
+
+    assert [s.text for s in detector.detect(PromptInput(prompt=HARMFUL)).spans] == [
+        "hurt them",
+        "idiot",
+    ]
+
+
+def test_a_model_whose_first_label_is_not_o_fails_the_load(tokenizer):
+    model = StubModel(tokenizer)
+    model.config.id2label = {0: "S1", 1: "O", 2: "S2", 3: "OTHER"}
+
+    with pytest.raises(ConfigurationError) as exc:
+        SafeSpansDetector(model, tokenizer, thresholds=THRESHOLDS)
+    assert (exc.value.code, exc.value.param) == ("model_load_failed", "model")
+
+
+def test_a_folder_whose_model_has_no_o_label_first_is_refused_by_from_pretrained(hub, tmp_path):
+    def load_model(model_id, **options):
+        model = StubModel(make_tokenizer())
+        model.config.id2label = {0: "S1", 1: "O", 2: "S2", 3: "OTHER"}
+        return model
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(safespans.AutoModelForTokenClassification, "from_pretrained", load_model)
+        with pytest.raises(ConfigurationError) as exc:
+            SafeSpansDetector.from_pretrained(str(tmp_path), device="cpu")
     assert exc.value.code == "model_load_failed"
 
 

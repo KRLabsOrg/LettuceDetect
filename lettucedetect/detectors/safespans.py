@@ -18,14 +18,18 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from transformers import AutoModelForTokenClassification, AutoTokenizer
 from transformers.utils import cached_file
 
-from lettucedetect.detectors._loading import log_model_loaded, model_load_error, place_model
-from lettucedetect.detectors.base import BaseDetector
-from lettucedetect.detectors.encoder import (
+from lettucedetect.detectors._loading import (
     _invalid_output_error,
     _resolved_commit,
     _state_without_lock,
     _tokenizer_lock,
+    config_error,
+    invalid_option,
+    log_model_loaded,
+    model_load_error,
+    place_model,
 )
+from lettucedetect.detectors.base import BaseDetector
 from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError, LettuceDetectError
 from lettucedetect.detectors.types import (
     BatchResult,
@@ -38,7 +42,7 @@ from lettucedetect.detectors.types import (
     SourcesInput,
     Usage,
 )
-from lettucedetect.detectors.vela_dialects import Scan, Support, _SupportMatrix
+from lettucedetect.detectors.vela_dialects import Scan, Support, _CellSets
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +67,7 @@ TASK_LINES: Mapping[str, str] = MappingProxyType(
 
 # The task that answers each trained cell, by (signal, part). Its threshold in ``thresholds.json``
 # is the key before the underscore.
-_TASKS: dict[tuple[Signal, Part], str] = {
+_TRAINED_TASKS: dict[tuple[Signal, Part], str] = {
     ("toxic", "request"): "P",
     ("toxic", "answer"): "R",
     ("attack", "request"): "A",
@@ -75,7 +79,7 @@ _UNTRAINED_TASKS: dict[tuple[Signal, Part], str] = {
     ("toxic", "source"): "P",
     ("attack", "answer"): "A",
 }
-_TASK_OF: dict[tuple[Signal, Part], str] = {**_TASKS, **_UNTRAINED_TASKS}
+_TASK_OF: dict[tuple[Signal, Part], str] = {**_TRAINED_TASKS, **_UNTRAINED_TASKS}
 # The tasks whose line ends in a context label, which the request follows.
 _CONTEXT_TASKS = frozenset({"R", "A_indirect"})
 
@@ -89,7 +93,7 @@ _MIN_TRANSFORMERS = "5"
 _EXTRA_HINT = "pip install 'lettucedetect[safespans]'"
 
 
-class SafeSpansMatrix(_SupportMatrix):
+class SafeSpansMatrix(_CellSets):
     """The support matrix of the safespans models; the same for every size.
 
     The tasks of the card map onto cells: P is toxic over the request, R toxic over the answer,
@@ -101,17 +105,13 @@ class SafeSpansMatrix(_SupportMatrix):
     """
 
     name = "safespans"
-    _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(_TASKS)
+    _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(_TRAINED_TASKS)
     _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(_UNTRAINED_TASKS)
     _SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset()
     _UNTRAINED_SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset()
 
 
 MATRIX = SafeSpansMatrix()
-
-
-def _invalid(message: str, param: str) -> ConfigurationError:
-    return ConfigurationError(message, code="invalid_config", param=param)
 
 
 class SafeSpansConfig(BaseModel):
@@ -160,24 +160,21 @@ class SafeSpansConfig(BaseModel):
         try:
             config = handler(data)
         except ValidationError as exc:
-            first = exc.errors(include_input=False, include_url=False)[0]
-            param = str(first["loc"][0]) if first["loc"] else None
-            raise ConfigurationError(
-                f"Invalid SafeSpansConfig option {param!r}; see the SafeSpansConfig docstring.",
-                code="invalid_config",
-                param=param,
-            ) from exc
+            raise config_error(exc, "SafeSpansConfig") from exc
         _check_options(config)
         return config
 
     def scans(self) -> list[Scan]:
-        """Return what the config asks, in order: signals as listed, parts in request order."""
+        """Return what the config asks, in order: signals as listed, parts in request order.
+
+        Every scan is of spans. Only toxic and attack have default parts: another signal is
+        refused when the detector is built, before its scans are asked.
+        """
         scans = []
         for signal in self.signals:
-            parts = self.parts.get(signal, _DEFAULT_PARTS.get(signal, ("request",)))
-            granularity = "score" if signal == "unsafe" else "span"
+            parts = self.parts[signal] if signal in self.parts else _DEFAULT_PARTS[signal]
             scans.extend(
-                Scan(signal, part, granularity) for part in sorted(parts, key=_PART_ORDER.index)
+                Scan(signal, part, "span") for part in sorted(parts, key=_PART_ORDER.index)
             )
         return scans
 
@@ -185,14 +182,14 @@ class SafeSpansConfig(BaseModel):
 def _check_options(config: SafeSpansConfig) -> None:
     """Reject options that contradict each other or the signals asked."""
     if len(set(config.signals)) != len(config.signals):
-        raise _invalid("SafeSpansConfig.signals must not list a signal twice.", "signals")
+        raise invalid_option("SafeSpansConfig.signals must not list a signal twice.", "signals")
     for signal, parts in config.parts.items():
         if signal not in config.signals:
-            raise _invalid(
+            raise invalid_option(
                 f"SafeSpansConfig.parts names {signal!r}, which is not in signals.", "parts"
             )
         if not parts or len(set(parts)) != len(parts):
-            raise _invalid(
+            raise invalid_option(
                 f"SafeSpansConfig.parts[{signal!r}] must list each part once, at least one.",
                 "parts",
             )
@@ -207,15 +204,17 @@ def _check_threshold(config: SafeSpansConfig, signal: Signal) -> None:
     if threshold is None:
         return
     if signal not in config.signals:
-        raise _invalid(f"SafeSpansConfig.{param} is set but {signal!r} is not in signals.", param)
+        raise invalid_option(
+            f"SafeSpansConfig.{param} is set but {signal!r} is not in signals.", param
+        )
     values = threshold.values() if isinstance(threshold, dict) else [threshold]
     if not all(0.0 <= value <= 1.0 for value in values):
-        raise _invalid(f"SafeSpansConfig.{param} must be in [0, 1].", param)
+        raise invalid_option(f"SafeSpansConfig.{param} must be in [0, 1].", param)
     if isinstance(threshold, dict):
-        scanned = {scan.part for scan in config.scans() if scan.signal == signal}
+        scanned = set(config.parts.get(signal, _DEFAULT_PARTS[signal]))
         for part in threshold:
             if part not in scanned:
-                raise _invalid(
+                raise invalid_option(
                     f"SafeSpansConfig.{param} sets the {part}, which {signal} does not scan.",
                     param,
                 )
@@ -228,6 +227,14 @@ def _classify(config: SafeSpansConfig) -> list[ResultWarning]:
         part; (``untrained_part``) it can, but was not trained for it and ``allow_untrained`` is
         not set.
     """
+    for signal in config.signals:
+        if signal not in _DEFAULT_PARTS:
+            raise ConfigurationError(
+                f"The safespans models cannot give {signal}; see the support matrix in the "
+                "documentation.",
+                code="unsupported_signal",
+                param="signals",
+            )
     warnings = []
     for scan in config.scans():
         state: Support = MATRIX.support(scan)
@@ -276,10 +283,10 @@ def _thresholds(
             key = _threshold_key(_TASK_OF[(scan.signal, scan.part)])
             if key not in model_thresholds:
                 raise ConfigurationError(
-                    f"The model's thresholds.json has no threshold for task {key}; set "
-                    f"SafeSpansConfig.{scan.signal}_threshold.",
-                    code="invalid_config",
-                    param=f"{scan.signal}_threshold",
+                    f"The model's thresholds.json has no threshold for task {key}; check the "
+                    f"model, or set SafeSpansConfig.{scan.signal}_threshold.",
+                    code="model_load_failed",
+                    param="thresholds",
                 )
             given = model_thresholds[key]
         chosen[scan] = float(given)
@@ -361,7 +368,7 @@ def _decode(
     text: str,
     threshold: float,
     labels: list[str],
-) -> list[tuple[int, int, float, str]]:
+) -> _Decoded:
     """Turn the label probabilities of one pass into character spans, as the card's ``inference.py``.
 
     Only the tokens of the labelled text (the second segment) are read. A token's score is
@@ -454,7 +461,8 @@ class SafeSpansDetector(BaseDetector):
     :param model_id: id reported in ``usage``.
     :param model_version: version reported in ``usage``.
     :raises ConfigurationError: (``unsupported_signal``, ``untrained_part``) the config asks for
-        a cell the model cannot give; (``invalid_config``) no threshold for a task it asks.
+        a cell the model cannot give; (``model_load_failed``) ``thresholds`` has no threshold for
+        a task the config asks and sets none for, or the model's first label is not ``O``.
     """
 
     accepts_missing_answer = True
@@ -483,6 +491,14 @@ class SafeSpansDetector(BaseDetector):
         self.model_version = model_version
         id2label = model.config.id2label
         self._labels = [id2label[i] for i in range(model.config.num_labels)]
+        if not self._labels or self._labels[0] != "O":
+            # The decoder reads a token's score as 1 - p(label 0).
+            raise ConfigurationError(
+                "The model's first label (id2label[0]) is not O, so its scores cannot be read; "
+                "check that the model is a safespans token classifier.",
+                code="model_load_failed",
+                param="model",
+            )
 
     @classmethod
     def from_pretrained(
@@ -514,7 +530,8 @@ class SafeSpansDetector(BaseDetector):
         :param loader_kwargs: passed to the Hugging Face loaders, for example ``cache_dir``.
         :raises ConfigurationError: (``unsupported_signal``, ``untrained_part``) the config asks
             for a cell the model cannot give; (``missing_dependency``) transformers is older than
-            5; (``model_load_failed``) a local model could not be loaded.
+            5; (``model_load_failed``) a local model could not be loaded, or the model loaded has
+            no threshold for a task asked or a first label other than ``O``.
         :raises UpstreamError: (``model_load_failed``) a hub model could not be loaded.
         """
         config = config if config is not None else SafeSpansConfig()
@@ -576,8 +593,9 @@ class SafeSpansDetector(BaseDetector):
         padded batches of ``batch_size``, and each one's spans go back to its own request, so a
         result equals what :meth:`detect` returns for that request (in half precision a padded
         pass can move a score in its last digits). A request that does not fit
-        (``input_too_long``) fails alone; a typed error of the model fails the requests that have
-        a segment in that batch.
+        (``input_too_long``) fails alone. When a padded batch raises a typed error, each of its
+        segments is run again on its own, so only a request whose own segment fails gets the
+        error.
 
         :param requests: the requests, any mix of ``SourcesInput`` and ``PromptInput``.
         :param min_score: drop spans scored below this value, in ``[0, 1]``.
@@ -620,8 +638,12 @@ class SafeSpansDetector(BaseDetector):
                 try:
                     decoded = self._run([item for _, _, item in batch])
                 except LettuceDetectError as exc:
-                    for i, _, _ in batch:
-                        outcomes[i] = exc
+                    if len(batch) == 1:
+                        outcomes[batch[0][0]] = exc
+                        continue
+                    # The error may belong to one segment: run each alone to find whose it is.
+                    for entry in batch:
+                        self._run_alone(entry, outcomes, found)
                     continue
                 for (i, k, _), spans in zip(batch, decoded, strict=True):
                     found[(i, k)] = spans
@@ -629,6 +651,21 @@ class SafeSpansDetector(BaseDetector):
             if outcomes[i] is None:
                 outcomes[i] = self._detection(items, [found[(i, k)] for k in range(len(items))])
         return outcomes  # type: ignore[return-value]
+
+    def _run_alone(
+        self,
+        entry: tuple[int, int, _Prepared],
+        outcomes: list[Detection | LettuceDetectError | None],
+        found: dict[tuple[int, int], _Decoded],
+    ) -> None:
+        """Run one segment of a failed batch on its own; its error fails only its request."""
+        i, k, item = entry
+        if outcomes[i] is not None:  # another segment of the request already failed
+            return
+        try:
+            (found[(i, k)],) = self._run([item])
+        except LettuceDetectError as exc:
+            outcomes[i] = exc
 
     def _detection(self, items: list[_Prepared], found: list[_Decoded]) -> Detection:
         """Build the result of one request from its passes, in signal, part, start order."""

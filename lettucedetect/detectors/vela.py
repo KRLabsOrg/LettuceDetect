@@ -19,7 +19,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from transformers import AutoModel
 
 from lettucedetect.detectors._loading import (
+    config_error,
     default_device,
+    invalid_option,
     log_model_loaded,
     model_load_error,
     place_model,
@@ -191,11 +193,6 @@ def _require_runtime(
             raise _missing_dependency(f"the {package} package")
 
 
-def _invalid_option(message: str, param: str) -> ConfigurationError:
-    """Build the error for an option that is not valid together with the others."""
-    return ConfigurationError(message, code="invalid_config", param=param)
-
-
 def _check_safety_options(config: VelaConfig) -> None:
     """Reject safety options that contradict each other or the signals asked.
 
@@ -204,38 +201,38 @@ def _check_safety_options(config: VelaConfig) -> None:
     """
     asked = set(config.signals)
     if len(asked) != len(config.signals):
-        raise _invalid_option("VelaConfig.signals must not list a signal twice.", "signals")
+        raise invalid_option("VelaConfig.signals must not list a signal twice.", "signals")
     for signal, parts in config.parts.items():
         if signal not in asked:
-            raise _invalid_option(
+            raise invalid_option(
                 f"VelaConfig.parts names {signal!r}, which is not in signals.", "parts"
             )
         if not parts or len(set(parts)) != len(parts):
-            raise _invalid_option(
+            raise invalid_option(
                 f"VelaConfig.parts[{signal!r}] must list each part once, at least one.", "parts"
             )
         for part in parts:
             if part not in ALLOWED_PARTS[signal]:
                 hint = " Only attack scans sources." if part == "source" else ""
-                raise _invalid_option(
+                raise invalid_option(
                     f"The {signal} signal cannot scan the {part}; it scans "
                     f"{', '.join(ALLOWED_PARTS[signal])}.{hint}",
                     "parts",
                 )
     if config.attack_output != "score" and "attack" not in asked:
-        raise _invalid_option(
+        raise invalid_option(
             "VelaConfig.attack_output is set but 'attack' is not in signals.", "attack_output"
         )
     for signal in ("pii", "toxic", "attack", "unsafe"):
         for option in (f"{signal}_threshold", f"{signal}_labels"):
             if getattr(config, option, None) is not None and signal not in asked:
-                raise _invalid_option(
+                raise invalid_option(
                     f"VelaConfig.{option} is set but {signal!r} is not in signals.", option
                 )
     for option in ("pii_labels", "toxic_labels"):
         labels = getattr(config, option)
         if labels is not None and (len(set(labels)) != len(labels) or any(not x for x in labels)):
-            raise _invalid_option(f"VelaConfig.{option} must list each label once.", option)
+            raise invalid_option(f"VelaConfig.{option} must list each label once.", option)
 
 
 class VelaConfig(BaseModel):
@@ -321,13 +318,7 @@ class VelaConfig(BaseModel):
         try:
             config = handler(data)
         except ValidationError as exc:
-            first = exc.errors(include_input=False, include_url=False)[0]
-            param = str(first["loc"][0]) if first["loc"] else None
-            raise ConfigurationError(
-                f"Invalid VelaConfig option {param!r}; see the VelaConfig docstring.",
-                code="invalid_config",
-                param=param,
-            ) from exc
+            raise config_error(exc, "VelaConfig") from exc
         if not config.instructions.strip():
             raise ConfigurationError(
                 "VelaConfig.instructions must not be blank.",
@@ -920,7 +911,7 @@ class VelaDetector(_VelaDetectorBase):
         if chosen.loads_from == "package":
             unknown = sorted(loader_kwargs.keys() - set(HUB_OPTIONS))
             if unknown:
-                raise _invalid_option("A Vela 3 package takes no model loader options.", unknown[0])
+                raise invalid_option("A Vela 3 package takes no model loader options.", unknown[0])
             _require_runtime(_MIN_TRANSFORMERS_PACKAGE, title)
         elif chosen.wording_in_model_files:
             _require_runtime(_MIN_TRANSFORMERS_PACKAGE, title, _D3_RUNTIME_PACKAGES)
@@ -1132,7 +1123,7 @@ class AuditDetector(_VelaDetectorBase):
         package_options = {k: v for k, v in loader_kwargs.items() if k not in HUB_OPTIONS}
         if package_options and dialect.wording.router is None:
             option = sorted(package_options)[0]
-            raise _invalid_option(
+            raise invalid_option(
                 f"audit-small does not accept {option!r}; it takes the download options "
                 f"{', '.join(HUB_OPTIONS)}.",
                 option,

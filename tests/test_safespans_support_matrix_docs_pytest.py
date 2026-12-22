@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 
-from lettucedetect.detectors import SafeSpansConfig
 from lettucedetect.detectors.registry import SAFESPANS_MODELS
 from lettucedetect.detectors.safespans import MATRIX
 from lettucedetect.detectors.types import Part, Signal
@@ -27,11 +26,13 @@ _PARTS: tuple[Part, ...] = ("request", "answer", "source")
 
 
 def _askable() -> list[Scan]:
-    """Return every signal, part and granularity a config can ask."""
-    config = SafeSpansConfig(
-        signals=_SIGNALS, parts=dict.fromkeys(_SIGNALS, _PARTS), allow_untrained=True
-    )
-    return config.scans()
+    """Return every signal over every part, in the form a config asks it.
+
+    ``SafeSpansConfig`` asks spans of toxic and attack and refuses the other signals, so this is
+    not read from a config: every signal is a span, but unsafe, which Vela asks as a request
+    score, as the Vela tables have it.
+    """
+    return [Scan(s, p, "score" if s == "unsafe" else "span") for s in _SIGNALS for p in _PARTS]
 
 
 def _guide() -> dict[str, Table]:

@@ -67,6 +67,22 @@ def test_no_gold_rows_gives_no_row_f1():
     assert script.metrics([[]], [[]]).row_f1 is None
 
 
+def test_the_semeval_f1_is_the_mean_per_post_character_f1_over_every_post():
+    gold = [[(0, 10, "S1")], [(0, 10, "S2")], []]
+    predicted = [[(5, 15, "S2")], [], [(0, 4, "S1")]]
+
+    # Posts: F1 0.5; gold but no prediction 0; a prediction but no gold 0.
+    assert script.metrics(gold, predicted).semeval_f1 == pytest.approx(0.5 / 3)
+
+
+def test_the_semeval_f1_scores_a_post_with_neither_gold_nor_prediction_as_one():
+    gold = [[], [(0, 4, "S1")]]
+    predicted = [[], [(0, 4, None)]]
+
+    assert script.metrics(gold, predicted).semeval_f1 == 1.0
+    assert script.metrics([[]], [[]]).semeval_f1 == 1.0
+
+
 def test_a_folder_is_run_through_the_detector_and_scored(detector, tmp_path):
     _write(
         tmp_path / "a.jsonl",
@@ -168,6 +184,24 @@ def test_the_command_prints_one_line_per_file_and_the_total(
     }
     lines = capsys.readouterr().out.splitlines()
     assert [line.split()[0] for line in lines[1:]] == ["a.jsonl", "all"]
+
+
+def test_the_command_reports_the_semeval_f1_for_task_p_only(
+    detector, tmp_path, monkeypatch, capsys
+):
+    # The stub marks 15-24 and 30-35 of HARMFUL, and nothing of CLEAN: per-post F1 18/23 and 1.
+    _write(tmp_path / "ts.jsonl", [{"text": HARMFUL, "spans": [[15, 24, "S1"]]}, {"text": CLEAN}])
+    monkeypatch.setattr(script, "load", lambda model, **_: _for_task(detector, "P"))
+
+    assert script.main([str(tmp_path)]) == 0
+
+    header, *lines = capsys.readouterr().out.splitlines()
+    assert header.split()[-1] == "semF1"
+    assert lines[-1].split()[-1] == f"{100 * (18 / 23 + 1) / 2:.1f}"
+
+    monkeypatch.setattr(script, "load", lambda model, **_: _for_task(detector, "R"))
+    script.main([str(tmp_path), "--task", "R"])
+    assert "semF1" not in capsys.readouterr().out
 
 
 def test_an_empty_folder_is_refused(detector, tmp_path):

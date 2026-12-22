@@ -530,6 +530,20 @@ def test_a_pilot_model_takes_its_dialect_from_the_library_registry():
     assert run.MODELS["safespans-ultrabert-380m"].dialect == "safespans"
 
 
+def test_a_pilot_model_names_the_family_of_its_registry_table():
+    assert run.MODELS["vela2-0.3b"].family == "vela"
+    assert run.MODELS["vela3-lite"].family == "vela"
+    assert run.MODELS["audit-small"].family == "audit"
+    assert run.MODELS["safespans-mmbert-base"].family == "safespans"
+
+
+def test_a_vela_cell_is_asked_with_the_vela_options():
+    config = run._config("attack", "request", "span", run.MODELS["vela2-0.3b"])
+
+    assert isinstance(config, run.VelaConfig)
+    assert config.attack_output == "spans"
+
+
 def test_a_pilot_model_with_an_unregistered_id_is_refused():
     with pytest.raises(ValueError, match="not a registered"):
         run.Model("org/unknown", 1, "FP32")

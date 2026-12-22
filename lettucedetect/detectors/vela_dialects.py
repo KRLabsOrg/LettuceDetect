@@ -48,6 +48,7 @@ __all__ = [
     "Scan",
     "SpanSchema",
     "Support",
+    "SupportMatrix",
     "Vela3D3Dialect",
     "Vela3Dialect",
     "Vela3Wording",
@@ -310,13 +311,21 @@ def _is_number(value: object) -> TypeGuard[float]:
     return isinstance(value, numbers.Real) and not isinstance(value, bool)
 
 
-class VelaDialect(Protocol):
-    """What the detector needs from a model family."""
+class SupportMatrix(Protocol):
+    """The support matrix of a model family: its name and its cell for each scan."""
 
     @property
     def name(self) -> str:
-        """The dialect's name, as ``get_dialect`` knows it."""
+        """The family's name: the dialect's, as ``get_dialect`` knows it, or ``"safespans"``."""
         ...
+
+    def support(self, scan: Scan) -> Support:
+        """Return how the model family stands on a scan: trained, untrained or unsupported."""
+        ...
+
+
+class VelaDialect(SupportMatrix, Protocol):
+    """What the detector needs from a model family, beyond its support matrix."""
 
     @property
     def default_parts(self) -> Mapping[Signal, tuple[Part, ...]]:
@@ -348,10 +357,6 @@ class VelaDialect(Protocol):
 
         Looked at once, when the detector is built; ``{}`` for a model that needs none.
         """
-        ...
-
-    def support(self, scan: Scan) -> Support:
-        """Return how the model family stands on a scan: its cell of the support matrix."""
         ...
 
     def check_config(self, config: VelaConfig) -> None:
@@ -411,8 +416,10 @@ def _request_text(request: DetectRequest) -> str:
     return text if text.strip() else ""
 
 
-class _SupportMatrix:
-    """The support matrix of a model family: four sets of (signal, part) cells."""
+class _CellSets:
+    """A :class:`SupportMatrix` read from four sets of (signal, part) cells."""
+
+    name: ClassVar[str]
 
     _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]]
     """Trained span cells."""
@@ -573,7 +580,7 @@ def _split_at_chunks(
     return pieces
 
 
-class Vela2Dialect(_SupportMatrix):
+class Vela2Dialect(_CellSets):
     r"""Vela 2.0: state keys ``request``, ``source`` and ``answer``, span questions ``over`` them.
 
     Hallucination is one ``halu`` question over the answer. For ``SourcesInput`` its ``source`` is
@@ -901,7 +908,7 @@ def _failed_question(answer: dict[str, Any], scan: Scan) -> LettuceDetectError:
     return _invalid_output(f"the {what} failed with an error that is not a known one")
 
 
-class _Vela3Family(_SupportMatrix):
+class _Vela3Family(_CellSets):
     """What the Vela 3 dialects share: the support matrix and the reply parser.
 
     The local-package dialect and the d3 dialect differ in how a request becomes questions, not in

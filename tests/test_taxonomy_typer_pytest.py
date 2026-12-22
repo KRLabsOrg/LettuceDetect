@@ -210,7 +210,7 @@ def test_callers_version_is_the_fallback_when_nothing_is_cached(head_loaders, of
 
 def test_local_path_uses_the_callers_version_and_no_cache_lookup(head_loaders, tmp_path):
     boom = MagicMock(side_effect=AssertionError("cache consulted"))
-    with patch("lettucedetect.detectors.encoder.try_to_load_from_cache", boom):
+    with patch("lettucedetect.detectors._loading.try_to_load_from_cache", boom):
         assert TaxonomyTyper.from_pretrained(str(tmp_path)).model_version is None
         typer = TaxonomyTyper.from_pretrained(str(tmp_path), model_version="2024-05")
     assert typer.model_version == "2024-05"

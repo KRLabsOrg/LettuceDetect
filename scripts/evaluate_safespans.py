@@ -16,7 +16,10 @@ own part's spans; a file runs in one ``detect_batch`` at the training length (81
 - span P/R/F1: character overlap, micro, pooled over all rows of the set;
 - example P/R/F1: a row counts as flagged when it has any span;
 - typed F1: the span F1 counting only characters whose label agrees;
-- row-F1: the mean per-row character F1 over the rows that have gold spans.
+- row-F1: the mean per-row character F1 over the rows that have gold spans;
+- semF1 (task P only, for the toxic-spans set): the official SemEval-2021 Task 5 score, the mean
+  per-post character F1 over every row, where a row with no gold and no predicted span scores 1
+  and a row with only one of them 0.
 
 The rows that name a group are also scored by group, as the card's attack-span table is:
 character micro-F1, row-F1 on gold rows and detection (example) F1.
@@ -79,7 +82,11 @@ Span = tuple[int, int, str | None]
 
 @dataclass(frozen=True)
 class Metrics:
-    """The card's metrics of a set of rows; ``row_f1`` is ``None`` when no row has gold spans."""
+    """The card's metrics of a set of rows; ``row_f1`` is ``None`` when no row has gold spans.
+
+    ``semeval_f1`` is the SemEval-2021 Task 5 per-post F1: the mean over every row, the rows
+    without gold spans included.
+    """
 
     rows: int
     gold_rows: int
@@ -91,6 +98,7 @@ class Metrics:
     example_f1: float
     typed_f1: float
     row_f1: float | None
+    semeval_f1: float
 
 
 def _pilot(spans: Sequence[Span]) -> list[PilotSpan]:
@@ -98,8 +106,11 @@ def _pilot(spans: Sequence[Span]) -> list[PilotSpan]:
 
 
 def _row_f1(gold: Sequence[Span], predicted: Sequence[Span]) -> float:
+    """Return the character F1 of one row; no gold and no predicted character scores 1."""
     gold_chars = {i for start, end, _ in gold for i in range(start, end)}
     predicted_chars = {i for start, end, _ in predicted for i in range(start, end)}
+    if not gold_chars and not predicted_chars:
+        return 1.0
     shared = len(gold_chars & predicted_chars)
     return 2 * shared / (len(gold_chars) + len(predicted_chars)) if shared else 0.0
 
@@ -113,7 +124,9 @@ def metrics(gold: Sequence[Sequence[Span]], predicted: Sequence[Sequence[Span]])
     predicted_spans = [_pilot(row) for row in predicted]
     labels = {span.label for row in (*gold_spans, *predicted_spans) for span in row}
     scores = score_spans(gold_spans, predicted_spans, {label for label in labels if label})
-    per_row = [_row_f1(g, p) for g, p in zip(gold, predicted, strict=True) if g]
+    pairs = list(zip(gold, predicted, strict=True))
+    per_row = [_row_f1(g, p) for g, p in pairs if g]
+    per_post = [_row_f1(g, p) for g, p in pairs]
     return Metrics(
         rows=scores.rows,
         gold_rows=len(per_row),
@@ -125,6 +138,7 @@ def metrics(gold: Sequence[Sequence[Span]], predicted: Sequence[Sequence[Span]])
         example_f1=scores.example_f1,
         typed_f1=scores.typed_span_f1 or 0.0,
         row_f1=sum(per_row) / len(per_row) if per_row else None,
+        semeval_f1=sum(per_post) / len(per_post) if per_post else 0.0,
     )
 
 
@@ -273,7 +287,7 @@ def load(
     )
 
 
-def _line(name: str, m: Metrics) -> str:
+def _line(name: str, m: Metrics, *, semeval: bool = False) -> str:
     row_f1 = "-" if m.row_f1 is None else f"{100 * m.row_f1:.1f}"
     figures = (
         m.span_f1,
@@ -288,6 +302,7 @@ def _line(name: str, m: Metrics) -> str:
         f"{name:<24} {m.rows:>6} ({m.gold_rows:>5}) "
         + " ".join(f"{100 * value:>6.1f}" for value in figures)
         + f" {row_f1:>6}"
+        + (f" {100 * m.semeval_f1:>6.1f}" if semeval else "")
     )
 
 
@@ -332,13 +347,16 @@ def main(argv: list[str] | None = None) -> int:
     report = evaluate_folder(
         detector, args.folder, task=args.task, indirect_group=args.indirect_group
     )
+    # The SemEval score is the toxic-spans set's own metric, which that set is read as task P for.
+    semeval = args.task == "P"
     print(
         f"{'set':<24} {'n':>6} {'(pos)':>7} "
         + " ".join(f"{h:>6}" for h in ("spanF1", "spanP", "spanR", "exF1", "exP", "exR", "typed"))
         + f" {'rowF1':>6}"
+        + (f" {'semF1':>6}" if semeval else "")
     )
     for name, result in report.sets.items():
-        print(_line(name, result))
+        print(_line(name, result, semeval=semeval))
     if report.groups:
         print()
         for line in group_lines(report):

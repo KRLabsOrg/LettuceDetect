@@ -80,9 +80,10 @@ def _parts(request: Mapping[str, Any]) -> list[dict[str, Any]]:
     return parts
 
 
-def _config(signal: str, part: str, granularity: str) -> dict[str, Any]:
-    dumped = run._config(signal, part, granularity).model_dump(mode="json")
-    return {field: dumped[field] for field in _CONFIG_FIELDS}
+def _config(signal: str, part: str, granularity: str, model: run.Model) -> dict[str, Any]:
+    """Return the options the runner asked a cell with; a field the model's config lacks is left out."""
+    dumped = run._config(signal, part, granularity, model).model_dump(mode="json")
+    return {field: dumped[field] for field in _CONFIG_FIELDS if field in dumped}
 
 
 def _cell(
@@ -116,7 +117,7 @@ def _cell(
     cell["question"] = run.trained_for(model, signal, part, granularity)
     seen = run.training_data(name, row["group"], signal, [row["id"]]).seen
     cell["seen"] = None if seen is None else row["id"] in seen
-    cell["config"] = _config(signal, part, granularity)
+    cell["config"] = _config(signal, part, granularity, model)
     prediction = saved.get((row["id"], signal, "spans" if granularity == "span" else "score"))
     if prediction is None:
         return {**cell, "state": "no prediction"}

@@ -105,7 +105,7 @@ def test_callers_version_is_the_fallback_when_nothing_is_cached(loaders, offline
 
 def test_local_path_uses_the_callers_version_and_no_cache_lookup(loaders, tmp_path):
     boom = MagicMock(side_effect=AssertionError("cache consulted"))
-    with patch("lettucedetect.detectors.encoder.try_to_load_from_cache", boom):
+    with patch("lettucedetect.detectors._loading.try_to_load_from_cache", boom):
         assert EncoderDetector.from_pretrained(str(tmp_path)).model_version is None
         detector = EncoderDetector.from_pretrained(str(tmp_path), model_version="2024-05")
     assert detector.model_version == "2024-05"

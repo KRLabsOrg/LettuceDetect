@@ -50,7 +50,7 @@ import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from lettucedetect.detectors import (
     AuditDetector,
@@ -73,7 +73,6 @@ from lettucedetect.detectors.vela import AUDIT_MODELS, VELA_MODELS
 from lettucedetect.detectors.vela_dialects import (
     _PII_LABELS,
     _TOXIC_LABELS,
-    AuditDialect,
     Granularity,
     Scan,
     VelaDialect,
@@ -121,15 +120,28 @@ class Model:
 
     def __post_init__(self) -> None:
         """Refuse an id the library's registry does not hold, so the two tables cannot drift."""
-        if not any(self.hub_id in ids for ids in (VELA_MODELS, AUDIT_MODELS, SAFESPANS_MODELS)):
-            raise ValueError(f"{self.hub_id} is not a registered Vela, audit or SafeSpans model id")
+        self.family  # raises for an id no table holds
+
+    @property
+    def family(self) -> Literal["vela", "audit", "safespans"]:
+        """The registry table that holds the model's id, which says what detector runs it.
+
+        :raises ValueError: no table holds the id.
+        """
+        if self.hub_id in VELA_MODELS:
+            return "vela"
+        if self.hub_id in AUDIT_MODELS:
+            return "audit"
+        if self.hub_id in SAFESPANS_MODELS:
+            return "safespans"
+        raise ValueError(f"{self.hub_id} is not a registered Vela, audit or SafeSpans model id")
 
     @property
     def dialect(self) -> str:
         """The dialect the registry holds for the model; ``"safespans"`` for a SafeSpans model."""
-        if self.hub_id in SAFESPANS_MODELS:
-            return support_matrix(self.hub_id).name
-        return AuditDialect.name if self.hub_id in AUDIT_MODELS else VELA_MODELS[self.hub_id]
+        if self.family == "vela":
+            return VELA_MODELS[self.hub_id]
+        return support_matrix(self.hub_id).name
 
 
 # Room to read one 8K-token text on top of the weights, in gigabytes. It is an estimate, unlike the
@@ -350,7 +362,7 @@ def package_path(name: str, given: dict[str, Path]) -> Path | None:
     model = MODELS[name]
     if not model.package:
         return None
-    if name in given or model.dialect == AuditDialect.name:
+    if name in given or model.family == "audit":
         return given.get(name)
     return _cached_package(model.hub_id)
 
@@ -397,9 +409,7 @@ def memory_reason(model: Model, device: str, available: float) -> str | None:
     )
 
 
-def _config(
-    signal: str, part: str, granularity: str = "score", model: Model | None = None
-) -> VelaConfig | SafeSpansConfig:
+def _config(signal: str, part: str, granularity: str, model: Model) -> VelaConfig | SafeSpansConfig:
     """Return the detector options for the rows of a signal scanned over one part.
 
     The runner opts in to untrained parts, so the pilot can measure them; the result is then
@@ -408,7 +418,7 @@ def _config(
     options, which have the same names.
     """
     signal_, part_ = cast(Signal, signal), cast(Part, part)
-    if model is not None and model.hub_id in SAFESPANS_MODELS:
+    if model.family == "safespans":
         return SafeSpansConfig(signals=(signal_,), parts={signal_: (part_,)}, allow_untrained=True)
     return VelaConfig(
         signals=(signal_,),
@@ -617,7 +627,7 @@ def _load(
     if package is None:
         # A registered id: the registry picks the detector and the dialect.
         detector = cast(Detector, load_detector(model.hub_id, device=device, config=config))
-    elif model.dialect == AuditDialect.name:
+    elif model.family == "audit":
         # A folder is not in the registry, so it is built by its own detector class.
         detector = AuditDetector.from_pretrained(
             package, device=device, config=cast(VelaConfig, config), model_version=version
