@@ -436,6 +436,8 @@ for span in result.spans:
 
 **Options.** `SafeSpansConfig` uses the option names of `VelaConfig`: `signals`, `parts` (toxic scans the request and the answer by default), `toxic_threshold` (a float for every part, or a `{part: float}` mapping such as `{"answer": 0.3}`; a part it does not set uses the model's `thresholds.json`, P 0.60 for the request and R 0.15 for the answer), `allow_untrained`, `max_length` (8,192 tokens, the training length) and `batch_size` (8). `min_score` of `detect` filters on top of the threshold. `Detection.usage[0]` has the resolved commit as `model_version` and `input_tokens` and `segments` (the passes through the model) as units.
 
+**Long input and batching.** A pass must fit in `max_length` tokens. The task line and the labelled text are never cut; a context after the task line (the user prompt of a response, the user request of a tool output) is cut first, and the result carries the `input_truncated` warning. When the labelled text does not fit with its task line, the request raises `InvalidInputError` (`input_too_long`); labelling a longer text in windows is not built yet. `detect_batch` runs every pass of every request together: the passes are sorted by length and run in padded batches of `batch_size`, and each one's spans go back to its own request, so a result equals what `detect` returns for that request. A request that does not fit fails only its own `BatchResult`.
+
 **Support matrix.** Asking for a cell that is unsupported raises `ConfigurationError` (`unsupported_signal`) when the detector is built. The model has no hallucination, personal-data or request-score output.
 
 **`safespans`**: KRLabsOrg/safespans-mmbert-base.

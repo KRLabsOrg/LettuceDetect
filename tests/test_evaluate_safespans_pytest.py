@@ -104,8 +104,13 @@ def test_a_task_r_folder_scores_the_response_with_its_prompt_as_context(detector
     assert overall.example_f1 == 1.0
     assert overall.typed_f1 == pytest.approx(2 * 9 / (14 + 9))
     assert overall.row_f1 == pytest.approx(2 * 9 / (14 + 9))
-    first = model.calls[0]["input_ids"][0].tolist()
-    assert first == detector.tokenizer(TASK_LINES["R"] + HARMFUL, HARMFUL)["input_ids"]
+    pad = detector.tokenizer.pad_token_id
+    sent = [
+        [i for i in ids if i != pad] for call in model.calls for ids in call["input_ids"].tolist()
+    ]
+    assert detector.tokenizer(TASK_LINES["R"] + HARMFUL, HARMFUL)["input_ids"] in sent
+    assert detector.tokenizer(TASK_LINES["R"], CLEAN)["input_ids"] in sent
+    assert len(sent) == 2
 
 
 def test_task_r_uses_the_models_r_threshold_and_a_threshold_given_replaces_it(detector, tmp_path):
@@ -189,3 +194,28 @@ def test_the_command_takes_the_task(detector, tmp_path, monkeypatch, capsys):
 def test_an_unknown_task_is_refused():
     with pytest.raises(SystemExit):
         script.main(["folder", "--task", "A"])
+
+
+def test_a_file_runs_at_full_length_through_one_detect_batch(detector, tmp_path, monkeypatch):
+    _write(tmp_path / "a.jsonl", [{"text": HARMFUL, "spans": []}, {"text": CLEAN, "spans": []}])
+    batches = []
+    batch = detector.detect_batch
+    monkeypatch.setattr(detector, "detect_batch", lambda rs: batches.append(rs) or batch(rs))
+    monkeypatch.setattr(detector, "detect", None)
+
+    script.evaluate_folder(detector, tmp_path)
+
+    assert [[r.prompt for r in rs] for rs in batches] == [[HARMFUL, CLEAN]]
+
+
+def test_the_detector_is_loaded_at_the_training_length(monkeypatch):
+    asked = {}
+    monkeypatch.setattr(
+        script.SafeSpansDetector,
+        "from_pretrained",
+        lambda model, **options: asked.update(options) or "detector",
+    )
+
+    script.load("a-model", revision=None, device="cpu", threshold=None)
+
+    assert asked["config"].max_length == 8192

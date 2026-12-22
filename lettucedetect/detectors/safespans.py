@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -26,8 +26,9 @@ from lettucedetect.detectors.encoder import (
     _state_without_lock,
     _tokenizer_lock,
 )
-from lettucedetect.detectors.errors import ConfigurationError
+from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError, LettuceDetectError
 from lettucedetect.detectors.types import (
+    BatchResult,
     DetectedSpan,
     Detection,
     DetectRequest,
@@ -110,9 +111,12 @@ class SafeSpansConfig(BaseModel):
         model's ``thresholds.json``. ``min_score`` of ``detect`` filters on top of it.
     :param allow_untrained: accept a signal on a part the model was not trained for; such a result
         carries an ``untrained_part`` warning. No cell of this release is untrained.
-    :param max_length: the token budget of one pass, task line and text together (the training
-        length by default).
-    :param batch_size: how many texts go through the model in one padded pass.
+    :param max_length: the token budget of one pass, task line, context and text together (the
+        training length by default). A context that does not fit is cut, with an
+        ``input_truncated`` warning; a text that does not fit with its task line raises
+        ``InvalidInputError`` (``input_too_long``).
+    :param batch_size: how many passes go through the model in one padded batch; ``detect_batch``
+        fills the batches with the passes of all its requests.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
@@ -254,11 +258,35 @@ def _thresholds(
 
 @dataclass(frozen=True)
 class _Segment:
-    """One pass of the model: a task line with its context, and the text it labels."""
+    """One pass of the model: a task line, the context after it, and the text it labels.
+
+    The model reads the pair ``(task line + context, text)`` and labels only the text. The context
+    (the user prompt of task R, the user request of an indirect injection) is the part that is cut
+    when the pass does not fit; the task line and the text never are.
+    """
 
     scan: Scan
-    first: str
+    task: str
     text: str
+    context: str | None = None
+
+    @property
+    def task_line(self) -> str:
+        """The card's task line of the segment's task."""
+        return TASK_LINES[self.task]
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """A segment ready to run: the first sequence as it fits, and its length in tokens."""
+
+    segment: _Segment
+    first: str
+    tokens: int
+    truncated: bool
+
+
+_Decoded = list[tuple[int, int, float, str]]
 
 
 def _request_text(request: DetectRequest) -> str | None:
@@ -277,11 +305,11 @@ def _segments(request: DetectRequest, scans: list[Scan]) -> list[_Segment]:
     answer = request.answer if request.answer and request.answer.strip() else None
     segments = []
     for scan in scans:
-        task_line = TASK_LINES[_TASKS[(scan.signal, scan.part)]]
+        task = _TASKS[(scan.signal, scan.part)]
         if scan.part == "request" and prompt is not None:
-            segments.append(_Segment(scan, task_line, prompt))
+            segments.append(_Segment(scan, task, prompt))
         elif scan.part == "answer" and answer is not None:
-            segments.append(_Segment(scan, task_line + (prompt or ""), answer))
+            segments.append(_Segment(scan, task, answer, context=prompt or ""))
     return segments
 
 
@@ -482,79 +510,198 @@ class SafeSpansDetector(BaseDetector):
     def _detect(
         self, request: DetectRequest, *, include_tokens: bool, include_detail: bool
     ) -> Detection:
-        """Run every pass the request needs and return its spans, in signal, part, start order."""
-        segments = _segments(request, self._scans)
+        """Run every pass the request needs: a batch of one."""
+        (outcome,) = self._detect_all([request])
+        if isinstance(outcome, LettuceDetectError):
+            raise outcome
+        return outcome
+
+    def detect_batch(
+        self,
+        requests: Sequence[DetectRequest],
+        *,
+        min_score: float = 0.0,
+        include_tokens: bool = False,
+        include_detail: bool = False,
+    ) -> list[BatchResult]:
+        """Detect spans for many requests, their passes run together; one result per request.
+
+        Every pass of every request is one segment. The segments are sorted by length and run in
+        padded batches of ``batch_size``, and each one's spans go back to its own request, so a
+        result equals what :meth:`detect` returns for that request (in half precision a padded
+        pass can move a score in its last digits). A request that does not fit
+        (``input_too_long``) fails alone; a typed error of the model fails the requests that have
+        a segment in that batch.
+
+        :param requests: the requests, any mix of ``SourcesInput`` and ``PromptInput``.
+        :param min_score: drop spans scored below this value, in ``[0, 1]``.
+        :param include_tokens: not supported, raises ``InvalidInputError``.
+        :param include_detail: not supported, raises ``InvalidInputError``.
+        :returns: one result per request, in input order.
+        :raises InvalidInputError: before any request runs, as :meth:`BaseDetector.detect_batch`.
+        """
+        self._check_batch(requests, min_score, include_tokens, include_detail)
+        return [
+            BatchResult(error=outcome)
+            if isinstance(outcome, LettuceDetectError)
+            else BatchResult(detection=self._drop_spans_below(outcome, min_score))
+            for outcome in self._detect_all(requests)
+        ]
+
+    def _detect_all(
+        self, requests: Sequence[DetectRequest]
+    ) -> list[Detection | LettuceDetectError]:
+        """Run the passes of all requests together; return each request's detection or error."""
+        outcomes: list[Detection | LettuceDetectError | None] = [None] * len(requests)
+        prepared: list[list[_Prepared]] = [[] for _ in requests]
         with _tokenizer_lock(self):
-            found, input_tokens = self._run(segments)
+            for i, request in enumerate(requests):
+                try:
+                    prepared[i] = [self._prepare(s) for s in _segments(request, self._scans)]
+                except LettuceDetectError as exc:
+                    outcomes[i] = exc
+            queue = [
+                (i, k, item)
+                for i, items in enumerate(prepared)
+                if outcomes[i] is None
+                for k, item in enumerate(items)
+            ]
+            queue.sort(key=lambda entry: entry[2].tokens)
+            found: dict[tuple[int, int], _Decoded] = {}
+            size = self.config.batch_size
+            for at in range(0, len(queue), size):
+                batch = queue[at : at + size]
+                try:
+                    decoded = self._run([item for _, _, item in batch])
+                except LettuceDetectError as exc:
+                    for i, _, _ in batch:
+                        outcomes[i] = exc
+                    continue
+                for (i, k, _), spans in zip(batch, decoded, strict=True):
+                    found[(i, k)] = spans
+        for i, items in enumerate(prepared):
+            if outcomes[i] is None:
+                outcomes[i] = self._detection(items, [found[(i, k)] for k in range(len(items))])
+        return outcomes  # type: ignore[return-value]
+
+    def _detection(self, items: list[_Prepared], found: list[_Decoded]) -> Detection:
+        """Build the result of one request from its passes, in signal, part, start order."""
         spans = [
             DetectedSpan(
                 start=start,
                 end=end,
-                text=segment.text[start:end],
+                text=item.segment.text[start:end],
                 score=score,
                 category=category,
-                signal=segment.scan.signal,
-                part=segment.scan.part,
+                signal=item.segment.scan.signal,
+                part=item.segment.scan.part,
             )
-            for segment, decoded in zip(segments, found, strict=True)
+            for item, decoded in zip(items, found, strict=True)
             for start, end, score, category in decoded
         ]
+        warnings = list(self._warnings)
+        if any(item.truncated for item in items):
+            warnings.append(
+                ResultWarning(
+                    code="input_truncated",
+                    message=(
+                        f"A context did not fit in max_length={self.config.max_length} tokens "
+                        "and was cut; the labelled text was read whole."
+                    ),
+                )
+            )
         return Detection(
             spans=spans,
             usage=[
                 Usage(
                     model_id=self.model_id,
                     model_version=self.model_version,
-                    units={"input_tokens": input_tokens, "segments": len(segments)},
+                    units={
+                        "input_tokens": sum(item.tokens for item in items),
+                        "segments": len(items),
+                    },
                 )
             ],
-            warnings=list(self._warnings),
+            warnings=warnings,
         )
 
-    def _run(self, segments: list[_Segment]) -> tuple[list[list[tuple[int, int, float, str]]], int]:
-        """Run the segments in padded batches; return each one's spans and the tokens read."""
-        found: list[list[tuple[int, int, float, str]]] = []
-        input_tokens = 0
-        size = self.config.batch_size
+    def _length(self, first: str, text: str) -> int:
+        return len(self.tokenizer(first, text)["input_ids"])
+
+    def _prepare(self, segment: _Segment) -> _Prepared:
+        """Fit a segment into ``max_length``: cut its context if needed, never the task line or text.
+
+        :raises InvalidInputError: (``input_too_long``) the task line and the text alone do not
+            fit.
+        """
+        limit = self.config.max_length
+        bare = self._length(segment.task_line, segment.text)
+        if bare > limit:
+            raise InvalidInputError(
+                f"The labelled {segment.scan.part} takes {bare} tokens with its task line, but "
+                f"max_length is {limit}; pass a shorter text or raise max_length.",
+                code="input_too_long",
+                param="request",
+            )
+        context = segment.context or ""
+        first = segment.task_line + context
+        tokens = self._length(first, segment.text) if context else bare
+        if tokens <= limit:
+            return _Prepared(segment, first, tokens, truncated=False)
+        # Keep as many context tokens as fit: cut at a token end, then shorten until it fits
+        # (the tokens of a cut text can differ from those of the whole at the cut).
+        offsets = self.tokenizer(context, add_special_tokens=False, return_offsets_mapping=True)[
+            "offset_mapping"
+        ]
+        keep = min(len(offsets), max(limit - bare, 0))
+        while keep > 0:
+            first = segment.task_line + context[: offsets[keep - 1][1]]
+            tokens = self._length(first, segment.text)
+            if tokens <= limit:
+                break
+            keep -= 1
+        if keep == 0:
+            first, tokens = segment.task_line, bare
+        logger.debug(
+            "input_truncated: a %s context was cut to %d of %d tokens (max_length=%d)",
+            segment.scan.part,
+            keep,
+            len(offsets),
+            limit,
+        )
+        return _Prepared(segment, first, tokens, truncated=True)
+
+    def _run(self, batch: list[_Prepared]) -> list[_Decoded]:
+        """Run one padded pass over prepared segments; return each one's spans."""
         device = getattr(self.model, "device", None)
-        for at in range(0, len(segments), size):
-            batch = segments[at : at + size]
-            encoded = self.tokenizer(
-                [segment.first for segment in batch],
-                [segment.text for segment in batch],
-                truncation="longest_first",
-                max_length=self.config.max_length,
-                padding=True,
-                return_offsets_mapping=True,
-                return_tensors="pt",
+        encoded = self.tokenizer(
+            [item.first for item in batch],
+            [item.segment.text for item in batch],
+            padding=True,
+            return_offsets_mapping=True,
+            return_tensors="pt",
+        )
+        offsets = encoded.pop("offset_mapping").tolist()
+        sequence_ids = [encoded.sequence_ids(i) for i in range(len(batch))]
+        inputs = {
+            key: value.to(device) if isinstance(device, torch.device) else value
+            for key, value in encoded.items()
+        }
+        with torch.no_grad():
+            logits = self.model(**inputs).logits
+        if logits.dim() != 3 or logits.shape[-1] != len(self._labels):
+            raise _invalid_output_error()
+        probabilities = torch.softmax(logits.float(), -1).cpu()
+        if not torch.isfinite(probabilities).all():
+            raise _invalid_output_error()
+        return [
+            _decode(
+                probabilities[i],
+                [tuple(pair) for pair in offsets[i]],
+                sequence_ids[i],
+                item.segment.text,
+                self._threshold[item.segment.scan],
+                self._labels,
             )
-            offsets = encoded.pop("offset_mapping").tolist()
-            sequence_ids = [encoded.sequence_ids(i) for i in range(len(batch))]
-            inputs = {
-                key: value.to(device) if isinstance(device, torch.device) else value
-                for key, value in encoded.items()
-            }
-            with torch.no_grad():
-                logits = self.model(**inputs).logits
-            if logits.dim() != 3 or logits.shape[-1] != len(self._labels):
-                raise _invalid_output_error()
-            probabilities = torch.softmax(logits.float(), -1).cpu()
-            if not torch.isfinite(probabilities).all():
-                raise _invalid_output_error()
-            input_tokens += (
-                int(encoded["attention_mask"].sum())
-                if "attention_mask" in encoded
-                else (sum(len(ids) for ids in encoded["input_ids"]))
-            )
-            for i, segment in enumerate(batch):
-                found.append(
-                    _decode(
-                        probabilities[i],
-                        [tuple(pair) for pair in offsets[i]],
-                        sequence_ids[i],
-                        segment.text,
-                        self._threshold[segment.scan],
-                        self._labels,
-                    )
-                )
-        return found, input_tokens
+            for i, item in enumerate(batch)
+        ]

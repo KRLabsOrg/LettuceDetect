@@ -6,7 +6,8 @@ the text, the label an S-code. For task R the text is the assistant response, an
 user prompt it answers (empty when the row has none). Other keys are ignored. Each row is run
 through :class:`~lettucedetect.detectors.SafeSpansDetector` as a ``PromptInput``: for task P the
 text is the prompt (the request), for task R the answer, with the row's prompt as the request.
-Only the task's part is scanned. The spans are scored as the card scores them:
+Only the task's part is scanned; a file runs in one ``detect_batch`` at the training length
+(8192 tokens). The spans are scored as the card scores them:
 
 - span P/R/F1: character overlap, micro, pooled over all rows of the set;
 - example P/R/F1: a row counts as flagged when it has any span;
@@ -125,10 +126,18 @@ def _request(row: _Row, task: str) -> PromptInput:
     return PromptInput(prompt=row.text)
 
 
-def _predict(detector: SafeSpansDetector, row: _Row, task: str) -> list[Span]:
-    detection = detector.detect(_request(row, task))
+def _predict(detector: SafeSpansDetector, rows: Sequence[_Row], task: str) -> list[list[Span]]:
+    """Run the rows through one ``detect_batch``; a row that fails stops the evaluation."""
+    results = detector.detect_batch([_request(row, task) for row in rows])
     part = TASKS[task]
-    return [(span.start, span.end, span.category) for span in detection.spans if span.part == part]
+    return [
+        [
+            (span.start, span.end, span.category)
+            for span in result.get_or_raise().spans
+            if span.part == part
+        ]
+        for result in results
+    ]
 
 
 def evaluate_folder(
@@ -148,7 +157,7 @@ def evaluate_folder(
     for path in paths:
         rows = _read(path)
         gold = [row.spans for row in rows]
-        predicted = [_predict(detector, row, task) for row in rows]
+        predicted = _predict(detector, rows, task)
         results[path.name] = metrics(gold, predicted)
         all_gold += gold
         all_predicted += predicted
