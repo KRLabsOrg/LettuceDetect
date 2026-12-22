@@ -3,8 +3,8 @@
 Every ``*.jsonl`` file of the folder is a set of rows, one JSON object a line, with the prompt as
 ``text`` and its gold spans as ``spans``: ``[[start, end, label], ...]`` in characters of the
 text, the label an S-code. Other keys are ignored. Each text is run through
-:class:`~lettucedetect.detectors.SafeSpansDetector` as the request of a ``PromptInput``, and
-scored as the card scores it:
+:class:`~lettucedetect.detectors.SafeSpansDetector` as the request of a ``PromptInput``, a file
+in one ``detect_batch`` at the training length (8192 tokens), and scored as the card scores it:
 
 - span P/R/F1: character overlap, micro, pooled over all rows of the set;
 - example P/R/F1: a row counts as flagged when it has any span;
@@ -97,9 +97,13 @@ def _read(path: Path) -> list[tuple[str, list[Span]]]:
     return rows
 
 
-def _predict(detector: SafeSpansDetector, text: str) -> list[Span]:
-    detection = detector.detect(PromptInput(prompt=text))
-    return [(span.start, span.end, span.category) for span in detection.spans]
+def _predict(detector: SafeSpansDetector, texts: Sequence[str]) -> list[list[Span]]:
+    """Run the texts through one ``detect_batch``; a text that fails stops the evaluation."""
+    results = detector.detect_batch([PromptInput(prompt=text) for text in texts])
+    return [
+        [(span.start, span.end, span.category) for span in result.get_or_raise().spans]
+        for result in results
+    ]
 
 
 def evaluate_folder(detector: SafeSpansDetector, folder: Path) -> dict[str, Metrics]:
@@ -116,7 +120,7 @@ def evaluate_folder(detector: SafeSpansDetector, folder: Path) -> dict[str, Metr
     for path in paths:
         rows = _read(path)
         gold = [spans for _, spans in rows]
-        predicted = [_predict(detector, text) for text, _ in rows]
+        predicted = _predict(detector, [text for text, _ in rows])
         results[path.name] = metrics(gold, predicted)
         all_gold += gold
         all_predicted += predicted
