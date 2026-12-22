@@ -4,8 +4,9 @@ Every ``*.jsonl`` file of the folder is a set of rows, one JSON object a line, w
 text as ``text`` and its gold spans as ``spans``: ``[[start, end, label], ...]`` in characters of
 the text. An optional ``group`` names the row's group; other keys are ignored. Each text is run
 through :class:`~lettucedetect.detectors.SafeSpansDetector` as the request of a ``PromptInput``,
-and the spans of the task's signal are scored as the card scores them: task P (``--task P``, the
-default) on the toxic spans of a prompt, task A on the attack spans of a user message.
+a file in one ``detect_batch`` at the training length (8192 tokens), and the spans of the task's
+signal are scored as the card scores them: task P (``--task P``, the default) on the toxic spans
+of a prompt, task A on the attack spans of a user message.
 
 - span P/R/F1: character overlap, micro, pooled over all rows of the set;
 - example P/R/F1: a row counts as flagged when it has any span;
@@ -137,9 +138,13 @@ def _signal(task: str) -> Signal:
     return TASKS[task]
 
 
-def _predict(detector: SafeSpansDetector, text: str, signal: Signal) -> list[Span]:
-    detection = detector.detect(PromptInput(prompt=text))
-    return [(s.start, s.end, s.category) for s in detection.spans if s.signal == signal]
+def _predict(detector: SafeSpansDetector, texts: Sequence[str], signal: Signal) -> list[list[Span]]:
+    """Run the texts through one ``detect_batch``; a text that fails stops the evaluation."""
+    results = detector.detect_batch([PromptInput(prompt=text) for text in texts])
+    return [
+        [(s.start, s.end, s.category) for s in result.get_or_raise().spans if s.signal == signal]
+        for result in results
+    ]
 
 
 def evaluate_folder(detector: SafeSpansDetector, folder: Path, task: str = "P") -> Report:
@@ -156,7 +161,8 @@ def evaluate_folder(detector: SafeSpansDetector, folder: Path, task: str = "P") 
     sets: dict[str, Metrics] = {}
     scored: list[tuple[_Row, list[Span]]] = []
     for path in paths:
-        rows = [(row, _predict(detector, row.text, signal)) for row in _read(path)]
+        read = _read(path)
+        rows = list(zip(read, _predict(detector, [row.text for row in read], signal), strict=True))
         sets[path.name] = metrics([row.gold for row, _ in rows], [p for _, p in rows])
         scored += rows
     sets["all"] = metrics([row.gold for row, _ in scored], [p for _, p in scored])

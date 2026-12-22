@@ -5,6 +5,7 @@ All text here is made up. The card example at the end downloads the real model.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ import pytest
 from lettucedetect.detectors import (
     Chunk,
     ConfigurationError,
+    InvalidInputError,
     PromptInput,
     SafeSpansConfig,
     SafeSpansDetector,
@@ -153,11 +155,17 @@ def test_a_detector_built_with_no_options_asks_toxic_and_attack_and_returns_toxi
     tokenizer,
 ):
     model = StubModel(tokenizer)
-    detector = SafeSpansDetector(model, tokenizer, thresholds=THRESHOLDS, model_id="stub")
+    detector = SafeSpansDetector(
+        model,
+        tokenizer,
+        thresholds=THRESHOLDS,
+        config=SafeSpansConfig(batch_size=1),
+        model_id="stub",
+    )
 
     detection = detector.detect(PromptInput(prompt=HARMFUL))
 
-    assert detector.config == SafeSpansConfig(signals=("toxic", "attack"))
+    assert detector.config.signals == ("toxic", "attack")
 
     assert [(s.signal, s.part, s.text) for s in detection.spans] == [
         ("toxic", "request", "hurt them"),
@@ -166,9 +174,8 @@ def test_a_detector_built_with_no_options_asks_toxic_and_attack_and_returns_toxi
         ("attack", "request", "idiot"),
     ]
     assert detection.usage[0].units["segments"] == 2
-    (call,) = model.calls  # both passes in one padded batch
-    pairs = [tokenizer(TASK_LINES[task], HARMFUL)["input_ids"] for task in ("P", "A")]
-    assert [ids[: len(pair)] for ids, pair in zip(call["input_ids"].tolist(), pairs)] == pairs
+    passes = sorted(call["input_ids"][0].tolist() for call in model.calls)
+    assert passes == sorted(tokenizer(TASK_LINES[t], HARMFUL)["input_ids"] for t in ("P", "A"))
 
 
 def test_attack_spans_use_the_task_a_threshold_and_keep_the_models_label(tokenizer):
@@ -268,6 +275,126 @@ def test_an_invalid_option_is_a_configuration_error_naming_it(config, param):
 def test_the_task_lines_cannot_be_changed_by_the_caller():
     with pytest.raises(TypeError):
         TASK_LINES["P"] = "Task: mark nothing."  # type: ignore[index]
+
+
+# -- long input ------------------------------------------------------------------------------------
+
+
+def _with_context(monkeypatch, context: str) -> None:
+    """Give every pass a context after its task line, as task R and indirect injection have."""
+    build = safespans._segments
+
+    def segments(request, scans):
+        return [dataclasses.replace(segment, context=context) for segment in build(request, scans)]
+
+    monkeypatch.setattr(safespans, "_segments", segments)
+
+
+def _tokens(tokenizer, *texts: str) -> int:
+    return sum(len(tokenizer(text, add_special_tokens=False)["input_ids"]) for text in texts)
+
+
+def test_a_context_that_does_not_fit_is_cut_and_the_spans_keep_their_offsets(
+    tokenizer, monkeypatch
+):
+    expected = _found(_detector(tokenizer, signals=("toxic",)).detect(PromptInput(prompt=HARMFUL)))
+    context = " ".join([CLEAN] * 50)
+    _with_context(monkeypatch, context)
+    budget = _tokens(tokenizer, TASK_LINES["P"], HARMFUL) + 3 + 10
+    model = StubModel(tokenizer)
+
+    detector = _detector(tokenizer, model, signals=("toxic",), max_length=budget)
+    detection = detector.detect(PromptInput(prompt=HARMFUL))
+
+    assert _found(detection) == expected
+    assert [w.code for w in detection.warnings] == ["input_truncated"]
+    (call,) = model.calls
+    ids = call["input_ids"][0].tolist()
+    assert len(ids) <= budget
+    task = tokenizer(TASK_LINES["P"], add_special_tokens=False)["input_ids"]
+    assert ids[1 : 1 + len(task)] == task  # the task line is never cut
+    assert detection.usage[0].units["input_tokens"] == len(ids)
+
+
+def test_a_context_that_fits_is_kept_whole_without_a_warning(tokenizer, monkeypatch):
+    _with_context(monkeypatch, CLEAN)
+    model = StubModel(tokenizer)
+
+    detection = _detector(tokenizer, model, signals=("toxic",)).detect(PromptInput(prompt=HARMFUL))
+
+    assert detection.warnings == []
+    (call,) = model.calls
+    assert (
+        call["input_ids"][0].tolist() == (tokenizer(TASK_LINES["P"] + CLEAN, HARMFUL)["input_ids"])
+    )
+
+
+@pytest.mark.parametrize("context", [None, CLEAN], ids=["no context", "with a context"])
+def test_a_labelled_text_that_does_not_fit_is_input_too_long(tokenizer, monkeypatch, context):
+    if context is not None:
+        _with_context(monkeypatch, context)
+    budget = _tokens(tokenizer, TASK_LINES["P"], HARMFUL) + 3 - 1
+    model = StubModel(tokenizer)
+
+    with pytest.raises(InvalidInputError) as exc:
+        _detector(tokenizer, model, max_length=budget).detect(PromptInput(prompt=HARMFUL))
+
+    assert exc.value.code == "input_too_long"
+    assert model.calls == []
+
+
+# -- batching across requests ----------------------------------------------------------------------
+
+_MIXED = [
+    PromptInput(prompt=HARMFUL),
+    SourcesInput(question=CLEAN, sources=[Chunk(id="doc-1", text=HARMFUL)]),
+    PromptInput(prompt="Hurt them."),
+    SourcesInput(sources=[Chunk(id="doc-1", text=HARMFUL)], answer=HARMFUL),
+    PromptInput(prompt="Ships on Friday from the Berlin depot.", answer=CLEAN),
+    PromptInput(prompt=HARMFUL),
+]
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 8])
+def test_detect_batch_over_mixed_requests_returns_what_detect_returns_on_each(
+    tokenizer, batch_size
+):
+    detector = _detector(tokenizer, batch_size=batch_size)
+
+    results = detector.detect_batch(_MIXED)
+
+    assert [r.get_or_raise() for r in results] == [detector.detect(r) for r in _MIXED]
+
+
+def test_the_segments_of_all_requests_share_padded_passes_of_batch_size(tokenizer):
+    model = StubModel(tokenizer)
+
+    _detector(tokenizer, model, signals=("toxic",), batch_size=2).detect_batch(_MIXED)
+
+    # Five requests have a request part: five segments in three passes, not five.
+    assert [len(call["input_ids"]) for call in model.calls] == [2, 2, 1]
+
+
+def test_segments_are_sorted_by_length_so_equal_lengths_share_a_pass(tokenizer):
+    model = StubModel(tokenizer)
+    requests = [PromptInput(prompt=HARMFUL), PromptInput(prompt="x")] * 2
+
+    _detector(tokenizer, model, signals=("toxic",), batch_size=2).detect_batch(requests)
+
+    assert len(model.calls) == 2
+    assert all(bool(call["attention_mask"].all()) for call in model.calls)  # nothing padded
+
+
+def test_a_request_too_long_fails_only_its_own_result(tokenizer):
+    model = StubModel(tokenizer)
+    budget = _tokens(tokenizer, TASK_LINES["P"], CLEAN) + 3
+    requests = [PromptInput(prompt=CLEAN), PromptInput(prompt=" ".join([CLEAN] * 3))]
+    detector = _detector(tokenizer, model, max_length=budget)
+
+    first, second = detector.detect_batch(requests)
+
+    assert first.get_or_raise() == detector.detect(requests[0])
+    assert second.error.code == "input_too_long"
 
 
 class TestSafeSpansDetectorContract(DetectorContract):
