@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from lettucedetect.datasets.hallucination_dataset import HallucinationDataset
+from lettucedetect.datasets.hallucination_dataset import HallucinationDataset, HallucinationSample
 from lettucedetect.detectors.base import BaseDetector
 from lettucedetect.detectors.prompt_utils import PromptUtils
 from lettucedetect.detectors.transformer import TransformerDetector
@@ -417,6 +417,21 @@ class TestAnswerStartToken:
         # The answer tokens should be at the end (before trailing [SEP])
         # Verify by checking that the text at answer_start offset is non-empty
         assert offsets[answer_start][1].item() > offsets[answer_start][0].item()
+
+    def test_labels_of_an_answer_with_leading_whitespace(self, local_wordpiece_tokenizer):
+        """Label offsets are positions in the answer, even when it starts with whitespace."""
+        sample = HallucinationSample(
+            prompt="the capital",
+            answer="  paris is short",
+            labels=[{"start": 8, "end": 10, "label": "x"}],  # "is"
+            split="train",
+            task_type="qa",
+            dataset="test",
+            language="en",
+        )
+        item = HallucinationDataset([sample], local_wordpiece_tokenizer, max_length=512)[0]
+        # [CLS] the capital [SEP] paris is short [SEP]
+        assert item["labels"].tolist()[4:7] == [0, 1, 0]
 
 
 class TestMinConfidenceFilter:

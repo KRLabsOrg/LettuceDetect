@@ -775,17 +775,11 @@ class EncoderDetector(BaseDetector):
             if total > self.max_length:
                 full_tokens = int(total)
         token_preds = torch.argmax(probabilities, dim=-1)
-        if answer_start_token < offsets.size(0):
-            answer_char_offset = offsets[answer_start_token][0].item()
-        else:
-            answer_char_offset = 0
         tokens: list[dict] = []
         for i in range(answer_start_token, seq_len):
             start, end = offsets[i].tolist()
             if start == end:  # special token such as the trailing [SEP]: zero-width at the end
                 start = end = len(answer)
-            else:
-                start, end = start - answer_char_offset, end - answer_char_offset
             tokens.append(
                 {
                     "token": self.tokenizer.decode([input_ids[i]]),
@@ -975,21 +969,14 @@ class EncoderDetector(BaseDetector):
             return token_probs
 
         # output_format == "spans"
-        if answer_start_token < offsets.size(0):
-            answer_char_offset = offsets[answer_start_token][0].item()
-        else:
-            answer_char_offset = 0
-
         spans: list[dict] = []
         current_span: dict | None = None
 
         for i in range(answer_start_token, token_preds.size(0)):
-            token_start, token_end = offsets[i].tolist()
-            if token_start == token_end:
+            # Offsets of the answer tokens are already relative to the answer.
+            rel_start, rel_end = offsets[i].tolist()
+            if rel_start == rel_end:
                 continue
-
-            rel_start = token_start - answer_char_offset
-            rel_end = token_end - answer_char_offset
 
             is_hallucination = token_preds[i].item() == 1
             confidence = probabilities[i, 1].item() if is_hallucination else 0.0
@@ -1191,18 +1178,13 @@ class EncoderDetector(BaseDetector):
             self.tokenizer, prompt, answer, self.max_length
         )
 
-        if answer_start_token < offsets.size(0):
-            answer_char_offset = offsets[answer_start_token][0].item()
-        else:
-            answer_char_offset = 0
-
         # Collect answer-region offsets (skip special tokens with zero length).
         answer_offsets: list[tuple[int, int]] = []
         for i in range(answer_start_token, offsets.size(0)):
             s, e = offsets[i].tolist()
             if s == e:
                 continue
-            answer_offsets.append((s - answer_char_offset, e - answer_char_offset))
+            answer_offsets.append((s, e))
 
         spans: list[dict] = []
         current_span: dict | None = None
