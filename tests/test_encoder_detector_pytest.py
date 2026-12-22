@@ -990,6 +990,27 @@ def test_a_span_that_fails_validation_is_an_upstream_error(local_wordpiece_token
     assert [result.ok for result in results] == [False, True]
 
 
+def test_spans_of_an_answer_with_leading_whitespace_point_into_the_answer(
+    local_wordpiece_tokenizer,
+):
+    def flag_all(input_ids=None, attention_mask=None, **kwargs):
+        return SimpleNamespace(
+            logits=torch.stack([-torch.ones(input_ids.shape), torch.ones(input_ids.shape)], dim=-1)
+        )
+
+    det = EncoderDetector(
+        MagicMock(side_effect=flag_all),
+        local_wordpiece_tokenizer,
+        config=EncoderConfig(max_length=512),
+        model_id="stub-encoder",
+    )
+    answer = "  paris is short"
+    detection = det.detect(PromptInput(prompt="the capital", answer=answer), include_tokens=True)
+    assert [(s.start, s.end, s.text) for s in detection.spans] == [(2, 16, "paris is short")]
+    assert [(t.start, t.end) for t in detection.tokens] == [(2, 7), (8, 10), (11, 16)]
+    assert all(answer[t.start : t.end] == t.token for t in detection.tokens)
+
+
 # -- pickling and copying -------------------------------------------------------------------
 
 

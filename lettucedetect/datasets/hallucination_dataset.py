@@ -195,19 +195,9 @@ class HallucinationDataset(Dataset):
             self.tokenizer, sample.prompt, sample.answer, self.max_length
         )
         # Adjust the token labels based on the annotated hallucination spans.
-        # Compute the character offset of the first answer token.
-
-        answer_char_offset = offsets[answer_start][0] if answer_start < len(offsets) else None
-
+        # Offsets of the answer tokens are already relative to the answer.
         for i in range(answer_start, encoding["input_ids"].shape[1]):
-            token_start, token_end = offsets[i]
-            # Adjust token offsets relative to answer text.
-            token_abs_start = (
-                token_start - answer_char_offset if answer_char_offset is not None else token_start
-            )
-            token_abs_end = (
-                token_end - answer_char_offset if answer_char_offset is not None else token_end
-            )
+            token_abs_start, token_abs_end = offsets[i]
 
             # Default label is 0 (supported content).
             token_label = 0
