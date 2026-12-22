@@ -568,6 +568,7 @@ def test_a_safespans_model_is_a_hub_model_trained_for_its_toxic_and_attack_cells
         ("toxic", "request", None),
         ("toxic", "answer", None),
         ("attack", "request", "span"),
+        ("attack", "source", "span"),
     ]:
         assert run.trained_for(model, signal, part, granularity) == TRAINED
         assert run.supports(model, signal, part, granularity)

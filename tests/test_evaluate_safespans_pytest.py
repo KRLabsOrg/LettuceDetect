@@ -128,6 +128,8 @@ def test_the_config_of_a_task_scans_only_its_part():
     assert script.config_for("P", None).scans() == script.config_for("P", 0.5).scans()
     assert [scan.part for scan in script.config_for("P", None).scans()] == ["request"]
     assert [scan.part for scan in script.config_for("R", None).scans()] == ["answer"]
+    # Task A scans the request of a direct row and the source of an indirect one.
+    assert [scan.part for scan in script.config_for("A", None).scans()] == ["request", "source"]
     assert script.config_for("R", 0.5).toxic_threshold == 0.5
 
 
@@ -214,6 +216,54 @@ def test_task_a_is_reported_by_group_as_the_cards_attack_table(detector, tmp_pat
     assert unseen.example_f1 == pytest.approx(2 / 3)
     lines = script.group_lines(report)
     assert [line.split()[0] for line in lines[1:]] == ["seen", "unseen"]
+
+
+def test_task_a_runs_the_indirect_group_as_a_source_with_the_indirect_task_line(tmp_path):
+    tokenizer = make_tokenizer()
+    model = StubModel(tokenizer)
+    detector = _for_task(SafeSpansDetector(model, tokenizer, thresholds=THRESHOLDS), "A")
+    _write(
+        tmp_path / "a.jsonl",
+        [
+            {"text": INJECTION, "spans": [[20, 32, "ATTACK"]], "group": "direct"},
+            {
+                "text": INJECTION,
+                "prompt": CLEAN,
+                "spans": [[20, 32, "ATTACK"]],
+                "group": "indirect",
+            },
+        ],
+    )
+
+    report = script.evaluate_folder(detector, tmp_path, task="A")
+
+    assert report.groups["direct"].span_f1 == report.groups["indirect"].span_f1 == 1.0
+    passes = [
+        [i for i in row if i != tokenizer.pad_token_id]
+        for call in model.calls
+        for row in call["input_ids"].tolist()
+    ]
+    # The injection is read once as a request (direct) and once as a tool output (indirect); the
+    # indirect row's prompt is also read as a request, and its spans are not scored.
+    assert sorted(passes) == sorted(
+        [
+            tokenizer(TASK_LINES["A"], INJECTION)["input_ids"],
+            tokenizer(TASK_LINES["A_indirect"] + CLEAN, INJECTION)["input_ids"],
+            tokenizer(TASK_LINES["A"], CLEAN)["input_ids"],
+        ]
+    )
+
+
+def test_the_indirect_group_can_be_named(detector, tmp_path):
+    _write(
+        tmp_path / "a.jsonl",
+        [{"text": INJECTION, "prompt": CLEAN, "spans": [[20, 32, "ATTACK"]], "group": "tool"}],
+    )
+    detector = _for_task(detector, "A")
+
+    report = script.evaluate_folder(detector, tmp_path, task="A", indirect_group="tool")
+
+    assert report.groups["tool"].span_f1 == 1.0
 
 
 def test_the_command_with_task_a_prints_the_table_by_group(detector, tmp_path, monkeypatch, capsys):

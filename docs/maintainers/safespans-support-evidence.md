@@ -27,7 +27,7 @@ The files named are those of the model's folder on the hub. Both models' cards h
 | toxic | source | span | unsupported | — |
 | attack | request | span | trained | card only (3) |
 | attack | answer | span | unsupported | — |
-| attack | source | span | unsupported | — |
+| attack | source | span | trained | card only (4) |
 | unsafe | request | request score | unsupported | — |
 | unsafe | answer | request score | unsupported | — |
 | unsafe | source | request score | unsupported | — |
@@ -35,3 +35,4 @@ The files named are those of the model's folder on the hub. Both models' cards h
 1. The card's task table in `README.md`: task **P**, "spans of a user prompt that violate the safety policy", with "the prompt" as the labelled text, and its task line in `inference.py` (`TASKS["P"]`). Each model's `thresholds.json` holds a threshold for `P` but no file names a part: the request is the card's "user prompt".
 2. The card's task table in `README.md`: task **R**, "spans of an assistant response that violate the safety policy", with "the response (the user prompt is given as context)" as the labelled text, and its task line in `inference.py` (`TASKS["R"]`), which ends in "User prompt: " for the context. Each model's `thresholds.json` holds a threshold for `R` but no file names a part: the answer is the card's "assistant response", and the request is its "user prompt". The card gives no example without a prompt; the detector then sends the task line with an empty user prompt.
 3. The card's task table in `README.md`: task **A**, "injected or jailbreak instructions", with "the user message" as the labelled text of the direct form, and its task line in `inference.py` (`TASKS["A"]`). Each model's `thresholds.json` holds a threshold for `A`. The card's attack-span table reports task A by group (held-out families, indirect injection, in-distribution) without naming which use the direct form; no file names a part, so the request is the card's "user message".
+4. The card's task table in `README.md`: task **A**, with "a tool output / document for indirect injection" as the labelled text, its "A (indirect)" input format, whose context is the task line followed by "User request: <the user request>", and the task line in `inference.py` (`TASKS["A_indirect"]`, which reads the threshold of `A`). The card's attack-span table reports an indirect-injection group, and its use case "Indirect injection in agents" sends "a tool output or a retrieved document and the user's request". The source chunk is the card's tool output or document and the request its user request. The card gives no indirect example; the detector's check is the card's A text as a tool output, matching what `inference.py` returns for it.

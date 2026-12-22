@@ -4,11 +4,14 @@ Every ``*.jsonl`` file of the folder is a set of rows, one JSON object a line, w
 text as ``text`` and its gold spans as ``spans``: ``[[start, end, label], ...]`` in characters of
 the text. For task R the text is the assistant response, and ``prompt`` the user prompt it
 answers (empty when the row has none). An optional ``group`` names the row's group; other keys
-are ignored. Each row is run through :class:`~lettucedetect.detectors.SafeSpansDetector` as a
-``PromptInput``: for task P (toxic spans) and task A (attack spans) the text is the prompt (the
-request), for task R (toxic spans) the answer, with the row's prompt as the request. Only the
-task's signal and part are asked; a file runs in one ``detect_batch`` at the training length
-(8192 tokens). The spans are scored as the card scores them:
+are ignored. Each row is run through :class:`~lettucedetect.detectors.SafeSpansDetector`: for task
+P (toxic spans) and task A (attack spans) the text is the prompt (the request) of a
+``PromptInput``, for task R (toxic spans) the answer, with the row's prompt as the request. For
+task A the rows of the indirect group (``indirect`` unless ``--indirect-group`` names another) are
+an indirect injection: the text is the one source chunk of a ``SourcesInput`` and the row's
+``prompt`` its question, so the chunk is labelled after the card's indirect task line, with the
+prompt as the user request. Only the task's signal and parts are asked, and a row is scored on its
+own part's spans; a file runs in one ``detect_batch`` at the training length (8192 tokens). The spans are scored as the card scores them:
 
 - span P/R/F1: character overlap, micro, pooled over all rows of the set;
 - example P/R/F1: a row counts as flagged when it has any span;
@@ -21,7 +24,7 @@ character micro-F1, row-F1 on gold rows and detection (example) F1.
 Usage::
 
     python -m scripts.evaluate_safespans FOLDER [--task P|R|A] [--model ID] [--revision SHA]
-        [--device cpu] [--threshold T]
+        [--device cpu] [--threshold T] [--indirect-group NAME]
 """
 
 from __future__ import annotations
@@ -32,13 +35,21 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from lettucedetect.detectors import PromptInput, SafeSpansConfig, SafeSpansDetector
+from lettucedetect.detectors import (
+    Chunk,
+    DetectRequest,
+    PromptInput,
+    SafeSpansConfig,
+    SafeSpansDetector,
+    SourcesInput,
+)
 from lettucedetect.detectors.registry import SAFESPANS_MODELS
 from lettucedetect.detectors.types import Part, Signal
 from scripts.safety_pilot.score import PilotSpan, score_spans
 
 __all__ = [
     "DEFAULT_MODEL",
+    "INDIRECT_GROUP",
     "TASKS",
     "Metrics",
     "Report",
@@ -57,6 +68,10 @@ TASKS: dict[str, tuple[Signal, Part]] = {
     "R": ("toxic", "answer"),
     "A": ("attack", "request"),
 }
+# The tasks whose indirect group is labelled as a source (the card's A indirect), and that group's
+# name unless the caller names another.
+_SOURCE_TASKS = frozenset({"A"})
+INDIRECT_GROUP = "indirect"
 
 # A span as the test sets and this script hold it: start, end and label.
 Span = tuple[int, int, str | None]
@@ -154,23 +169,34 @@ def _task(task: str) -> tuple[Signal, Part]:
     return TASKS[task]
 
 
-def _request(row: _Row, part: Part) -> PromptInput:
+def _part(row: _Row, task: str, indirect_group: str) -> Part:
+    """Return the part a row is labelled as: a source for the indirect group of task A."""
+    _, part = _task(task)
+    return "source" if task in _SOURCE_TASKS and row.group == indirect_group else part
+
+
+def _request(row: _Row, part: Part) -> DetectRequest:
     if part == "answer":
         return PromptInput(prompt=row.prompt, answer=row.text)
+    if part == "source":
+        return SourcesInput(question=row.prompt or None, sources=[Chunk(id="row", text=row.text)])
     return PromptInput(prompt=row.text)
 
 
-def _predict(detector: SafeSpansDetector, rows: Sequence[_Row], task: str) -> list[list[Span]]:
+def _predict(
+    detector: SafeSpansDetector, rows: Sequence[_Row], task: str, indirect_group: str
+) -> list[list[Span]]:
     """Run the rows through one ``detect_batch``; a row that fails stops the evaluation."""
-    signal, part = _task(task)
-    results = detector.detect_batch([_request(row, part) for row in rows])
+    signal, _ = _task(task)
+    parts = [_part(row, task, indirect_group) for row in rows]
+    results = detector.detect_batch([_request(row, part) for row, part in zip(rows, parts)])
     return [
         [
             (span.start, span.end, span.category)
             for span in result.get_or_raise().spans
             if (span.signal, span.part) == (signal, part)
         ]
-        for result in results
+        for result, part in zip(results, parts, strict=True)
     ]
 
 
@@ -178,11 +204,18 @@ def _scored(scored: Sequence[tuple[_Row, list[Span]]]) -> Metrics:
     return metrics([row.spans for row, _ in scored], [predicted for _, predicted in scored])
 
 
-def evaluate_folder(detector: SafeSpansDetector, folder: Path, *, task: str = "P") -> Report:
+def evaluate_folder(
+    detector: SafeSpansDetector,
+    folder: Path,
+    *,
+    task: str = "P",
+    indirect_group: str = INDIRECT_GROUP,
+) -> Report:
     """Score each ``*.jsonl`` file of the folder on the task's spans.
 
     :param task: ``P`` (the text is a user prompt), ``R`` (an assistant response) or ``A`` (a
-        user message, for attack spans).
+        user message, for attack spans, or a tool output or document in the indirect group).
+    :param indirect_group: the group whose task A rows are an indirect injection.
     :returns: the metrics by file name and of all rows as ``"all"``, and by group.
     :raises ValueError: the script does not score the task.
     :raises SystemExit: the folder has no ``.jsonl`` file.
@@ -195,7 +228,7 @@ def evaluate_folder(detector: SafeSpansDetector, folder: Path, *, task: str = "P
     scored: list[tuple[_Row, list[Span]]] = []
     for path in paths:
         rows = _read(path)
-        pairs = list(zip(rows, _predict(detector, rows, task), strict=True))
+        pairs = list(zip(rows, _predict(detector, rows, task, indirect_group), strict=True))
         sets[path.name] = _scored(pairs)
         scored += pairs
     sets["all"] = _scored(scored)
@@ -208,10 +241,14 @@ def evaluate_folder(detector: SafeSpansDetector, folder: Path, *, task: str = "P
 
 
 def config_for(task: str, threshold: float | None) -> SafeSpansConfig:
-    """Return the config that asks a task: its signal over its part only, at the given threshold."""
+    """Return the config that asks a task: its signal over its parts only, at the given threshold.
+
+    Task A asks the request and the sources, for its direct and its indirect rows.
+    """
     signal, part = _task(task)
+    parts: tuple[Part, ...] = (part, "source") if task in _SOURCE_TASKS else (part,)
     return SafeSpansConfig(
-        signals=(signal,), parts={signal: (part,)}, **{f"{signal}_threshold": threshold}
+        signals=(signal,), parts={signal: parts}, **{f"{signal}_threshold": threshold}
     )
 
 
@@ -279,6 +316,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--threshold", type=float, default=None, help="the span threshold; the model's by default"
     )
+    parser.add_argument(
+        "--indirect-group",
+        default=INDIRECT_GROUP,
+        help="the group whose task A rows are a tool output or document (indirect injection)",
+    )
     args = parser.parse_args(argv)
     detector = load(
         args.model,
@@ -287,7 +329,9 @@ def main(argv: list[str] | None = None) -> int:
         threshold=args.threshold,
         task=args.task,
     )
-    report = evaluate_folder(detector, args.folder, task=args.task)
+    report = evaluate_folder(
+        detector, args.folder, task=args.task, indirect_group=args.indirect_group
+    )
     print(
         f"{'set':<24} {'n':>6} {'(pos)':>7} "
         + " ".join(f"{h:>6}" for h in ("spanF1", "spanP", "spanR", "exF1", "exP", "exR", "typed"))

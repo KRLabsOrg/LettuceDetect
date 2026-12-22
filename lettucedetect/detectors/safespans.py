@@ -67,6 +67,7 @@ _TASKS: dict[tuple[Signal, Part], str] = {
     ("toxic", "request"): "P",
     ("toxic", "answer"): "R",
     ("attack", "request"): "A",
+    ("attack", "source"): "A_indirect",
 }
 
 _PART_ORDER: tuple[Part, ...] = ("request", "answer", "source")
@@ -82,10 +83,10 @@ _EXTRA_HINT = "pip install 'lettucedetect[safespans]'"
 class SafeSpansMatrix(_SupportMatrix):
     """The support matrix of the safespans models; the same for every size.
 
-    The three tasks of the card map onto cells: P is toxic over the request, R toxic over the
-    answer, A attack over the request. A cell this release does not ask yet is unsupported. The
-    model has no hallucination, personal-data or request-score output, so those cells are
-    unsupported for good.
+    The tasks of the card map onto cells: P is toxic over the request, R toxic over the answer,
+    A attack over the request, and A indirect attack over each source chunk. A cell this release
+    does not ask yet is unsupported. The model has no hallucination, personal-data or
+    request-score output, so those cells are unsupported for good.
     """
 
     name = "safespans"
@@ -114,7 +115,8 @@ class SafeSpansConfig(BaseModel):
         rejected when the detector is built.
     :param parts: the parts of the request a signal scans, by signal. Unset, toxic scans the
         request (the question of a :class:`SourcesInput`, the prompt of a :class:`PromptInput`)
-        and the answer, whichever the request has; attack scans the request.
+        and the answer, whichever the request has; attack scans the request. The sources are
+        scanned only when asked (``{"attack": ("request", "source")}``), each chunk on its own.
     :param toxic_threshold: the score (``1 - p(O)``) above which a token is part of a toxic span:
         one float for every part, or a ``{part: float}`` mapping. A part it does not set uses the
         model's ``thresholds.json``. ``min_score`` of ``detect`` filters on top of it.
@@ -284,6 +286,7 @@ class _Segment:
     task: str
     text: str
     context: str | None = None
+    source_id: str | None = None
 
     @property
     def task_line(self) -> str:
@@ -314,7 +317,8 @@ def _segments(request: DetectRequest, scans: list[Scan]) -> list[_Segment]:
     """Return the passes a request needs; a part with no text is skipped.
 
     The answer is task R: its task line ends in "User prompt: ", which the request follows, or
-    nothing when the request has none.
+    nothing when the request has none. Each source chunk is one pass of task A indirect, in the
+    order given, with the request after its "User request: " in the same way.
     """
     prompt = _request_text(request)
     answer = request.answer if request.answer and request.answer.strip() else None
@@ -325,6 +329,12 @@ def _segments(request: DetectRequest, scans: list[Scan]) -> list[_Segment]:
             segments.append(_Segment(scan, task, prompt))
         elif scan.part == "answer" and answer is not None:
             segments.append(_Segment(scan, task, answer, context=prompt or ""))
+        elif scan.part == "source" and isinstance(request, SourcesInput):
+            segments.extend(
+                _Segment(scan, task, chunk.text, context=prompt or "", source_id=chunk.id)
+                for chunk in request.sources
+                if chunk.text.strip()
+            )
     return segments
 
 
@@ -613,6 +623,7 @@ class SafeSpansDetector(BaseDetector):
                 category=category,
                 signal=item.segment.scan.signal,
                 part=item.segment.scan.part,
+                source_id=item.segment.source_id,
             )
             for item, decoded in zip(items, found, strict=True)
             for start, end, score, category in decoded
