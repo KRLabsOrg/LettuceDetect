@@ -1,0 +1,76 @@
+"""The safespans support matrix in the docs is the one the detector enforces, and says what it rests on.
+
+The guide's SafeSpans section has one table, for every safespans model, and so does the
+maintainers' evidence file, with an Evidence column added. Every row must be the cell the detector
+returns and every combination a config can ask must have a row. In the evidence file every trained
+cell has a grade and a note, and every note is one a row refers to.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from lettucedetect.detectors import SafeSpansConfig
+from lettucedetect.detectors.registry import SAFESPANS_MODELS
+from lettucedetect.detectors.safespans import MATRIX
+from lettucedetect.detectors.types import Part, Signal
+from lettucedetect.detectors.vela_dialects import Scan
+from tests.support_matrix_docs import Table, disagreements, evidence_problems, section, tables
+
+DOCS = Path(__file__).resolve().parents[1] / "docs"
+GUIDE = DOCS / "guide" / "detection-methods.md"
+EVIDENCE = DOCS / "maintainers" / "safespans-support-evidence.md"
+_SIGNALS: tuple[Signal, ...] = ("hallucination", "pii", "toxic", "attack", "unsafe")
+_PARTS: tuple[Part, ...] = ("request", "answer", "source")
+
+
+def _askable() -> list[Scan]:
+    """Return every signal, part and granularity a config can ask."""
+    config = SafeSpansConfig(
+        signals=_SIGNALS, parts=dict.fromkeys(_SIGNALS, _PARTS), allow_untrained=True
+    )
+    return config.scans()
+
+
+def _guide() -> dict[str, Table]:
+    return tables(section(GUIDE.read_text(encoding="utf-8"), "SafeSpans"), with_evidence=False)
+
+
+def _evidence() -> dict[str, Table]:
+    return tables(EVIDENCE.read_text(encoding="utf-8"), with_evidence=True)
+
+
+_FILES = {"guide": _guide, "evidence": _evidence}
+
+
+@pytest.mark.parametrize("file", sorted(_FILES))
+def test_each_file_has_one_safespans_table_naming_every_registered_model(file):
+    found = _FILES[file]()
+    assert sorted(found) == [MATRIX.name]
+    for model_id in SAFESPANS_MODELS:
+        assert model_id in found[MATRIX.name].models
+
+
+@pytest.mark.parametrize("file", sorted(_FILES))
+def test_the_table_is_the_cells_the_detector_enforces(file):
+    cells = _FILES[file]()[MATRIX.name].cells
+    assert disagreements("the safespans matrix", cells, MATRIX.support, _askable()) == []
+
+
+def test_every_trained_cell_says_what_it_rests_on():
+    assert evidence_problems(_evidence()[MATRIX.name]) == []
+
+
+def test_toxic_over_the_request_rests_on_the_card_alone():
+    grade, notes = _evidence()[MATRIX.name].evidence[("toxic", "request", "span")]
+    assert grade == "card only"
+    assert notes
+
+
+def test_a_cell_changed_in_the_guide_alone_is_caught():
+    cells = {**_guide()[MATRIX.name].cells, ("toxic", "answer", "span"): "trained"}
+    assert disagreements("the safespans matrix", cells, MATRIX.support, _askable()) == [
+        "('toxic', 'answer', 'span'): docs say trained, the safespans matrix says unsupported"
+    ]

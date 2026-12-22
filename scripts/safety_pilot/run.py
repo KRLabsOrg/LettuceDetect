@@ -52,7 +52,15 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from lettucedetect.detectors import AuditDetector, VelaConfig, VelaDetector, load_detector
+from lettucedetect.detectors import (
+    AuditDetector,
+    SafeSpansConfig,
+    SafeSpansDetector,
+    VelaConfig,
+    VelaDetector,
+    load_detector,
+)
+from lettucedetect.detectors.registry import SAFESPANS_MODELS, support_matrix
 from lettucedetect.detectors.types import (
     DetectedSpan,
     DetectRequest,
@@ -68,7 +76,7 @@ from lettucedetect.detectors.vela_dialects import (
     AuditDialect,
     Granularity,
     Scan,
-    get_dialect,
+    VelaDialect,
 )
 from scripts.safety_pilot import standing
 from scripts.safety_pilot.sample import DEFAULT_OUT
@@ -113,12 +121,14 @@ class Model:
 
     def __post_init__(self) -> None:
         """Refuse an id the library's registry does not hold, so the two tables cannot drift."""
-        if self.hub_id not in VELA_MODELS and self.hub_id not in AUDIT_MODELS:
-            raise ValueError(f"{self.hub_id} is not a registered Vela or audit model id")
+        if not any(self.hub_id in ids for ids in (VELA_MODELS, AUDIT_MODELS, SAFESPANS_MODELS)):
+            raise ValueError(f"{self.hub_id} is not a registered Vela, audit or SafeSpans model id")
 
     @property
     def dialect(self) -> str:
-        """The dialect the registry holds for the model."""
+        """The dialect the registry holds for the model; ``"safespans"`` for a SafeSpans model."""
+        if self.hub_id in SAFESPANS_MODELS:
+            return support_matrix(self.hub_id).name
         return AuditDialect.name if self.hub_id in AUDIT_MODELS else VELA_MODELS[self.hub_id]
 
 
@@ -165,6 +175,7 @@ MODELS: dict[str, Model] = {
     "vela3-mini": Model("vllm-sr/vela3-mini", 10.223, _on_d3(1.142, "d3-mini", 9.081)),
     "vela3-flash": Model("vllm-sr/vela3-flash", 20.821, _on_d3(4.031, "d3-flash", 16.790)),
     "vela3-turbo": Model("vllm-sr/vela3-turbo", 58.335, _on_d3(6.159, "d3-turbo", 52.176)),
+    "safespans-mmbert-base": Model("KRLabsOrg/safespans-mmbert-base", 1.230, _FP32),
 }
 
 # What each model card publishes, listed beside the cell of the same signal. It is always another
@@ -385,14 +396,19 @@ def memory_reason(model: Model, device: str, available: float) -> str | None:
     )
 
 
-def _config(signal: str, part: str, granularity: str = "score") -> VelaConfig:
+def _config(
+    signal: str, part: str, granularity: str = "score", model: Model | None = None
+) -> VelaConfig | SafeSpansConfig:
     """Return the detector options for the rows of a signal scanned over one part.
 
     The runner opts in to untrained parts, so the pilot can measure them; the result is then
     marked as zero-shot on an untrained part, never as the model's intended use. The attack signal
-    is asked as a score unless ``granularity`` is ``"span"``.
+    is asked as a score unless ``granularity`` is ``"span"``. A SafeSpans model takes its own
+    options, which have the same names.
     """
     signal_, part_ = cast(Signal, signal), cast(Part, part)
+    if model is not None and model.hub_id in SAFESPANS_MODELS:
+        return SafeSpansConfig(signals=(signal_,), parts={signal_: (part_,)}, allow_untrained=True)
     return VelaConfig(
         signals=(signal_,),
         parts={signal_: (part_,)},
@@ -441,7 +457,7 @@ def supports(model: Model, signal: str, part: str, granularity: str | None = Non
         one form, which is the default.
     """
     scan = _scan(signal, part, granularity)
-    return get_dialect(model.dialect).support(scan) != "unsupported"
+    return support_matrix(model.hub_id).support(scan) != "unsupported"
 
 
 def _jobs(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
@@ -478,11 +494,12 @@ def cells(rows: list[dict[str, Any]]) -> dict[tuple[str, str, str, str], list[di
 def trained_for(model: Model, signal: str, part: str, granularity: str | None = None) -> str:
     """Return whether the model was trained to answer this signal on this part.
 
-    It is the support matrix cell of the model's dialect: trained, untrained or unsupported. The
-    maintainers' evidence file (``docs/maintainers/vela-support-evidence.md``) gives what
-    each cell rests on; all sizes of a family share it.
+    It is the cell of the model's support matrix in the registry: trained, untrained or
+    unsupported. The maintainers' evidence files (``docs/maintainers/vela-support-evidence.md``,
+    ``docs/maintainers/safespans-support-evidence.md``) give what each cell rests on; all sizes of
+    a family share it.
     """
-    return get_dialect(model.dialect).support(_scan(signal, part, granularity))
+    return support_matrix(model.hub_id).support(_scan(signal, part, granularity))
 
 
 def training_data(name: str, group: str, signal: str, row_ids: Iterable[str]) -> TrainingData:
@@ -581,36 +598,62 @@ def not_run_path(pilot: Path, name: str) -> Path:
     return pilot / f"not-run-{name}.txt"
 
 
+Detector = VelaDetector | AuditDetector | SafeSpansDetector
+
+
 def _load(
-    name: str, model: Model, config: VelaConfig, device: str, package: Path | None
-) -> tuple[VelaDetector | AuditDetector, Any]:
+    name: str, model: Model, config: VelaConfig | SafeSpansConfig, device: str, package: Path | None
+) -> tuple[Detector, Any]:
     """Load the model for the first job; return its detector and the dialect to reuse.
 
     The dialect is the loaded detector's own: a package's is worded by its own files, so the jobs
-    that follow ask with the same wording.
+    that follow ask with the same wording. A SafeSpans detector has none, so it is ``None``.
     """
     version = None
     if package is not None and re.fullmatch(r"[0-9a-f]{40}", package.name):
         version = package.name
-    detector: VelaDetector | AuditDetector
+    detector: Detector
     if package is None:
         # A registered id: the registry picks the detector and the dialect.
-        detector = cast(
-            "VelaDetector | AuditDetector",
-            load_detector(model.hub_id, device=device, config=config),
-        )
+        detector = cast(Detector, load_detector(model.hub_id, device=device, config=config))
     elif model.dialect == AuditDialect.name:
         # A folder is not in the registry, so it is built by its own detector class.
         detector = AuditDetector.from_pretrained(
-            package, device=device, config=config, model_version=version
+            package, device=device, config=cast(VelaConfig, config), model_version=version
         )
     else:
         detector = VelaDetector.from_pretrained(
-            package, device=device, config=config, model_version=version, dialect=model.dialect
+            package,
+            device=device,
+            config=cast(VelaConfig, config),
+            model_version=version,
+            dialect=model.dialect,
         )
     where = f"at commit {detector.model_version}" if package is None else f"from {package.name}"
     print(f"{name:<12} loaded {model.hub_id} {where}")
-    return detector, detector._dialect
+    return detector, getattr(detector, "_dialect", None)
+
+
+def _rebuild(
+    loaded: Detector, config: VelaConfig | SafeSpansConfig, dialect: str | VelaDialect | None
+) -> Detector:
+    """Return a detector on the model already loaded, asked with other options."""
+    if isinstance(loaded, SafeSpansDetector):
+        return SafeSpansDetector(
+            loaded.model,
+            loaded.tokenizer,
+            thresholds=loaded.thresholds,
+            config=cast(SafeSpansConfig, config),
+            model_id=loaded.model_id,
+            model_version=loaded.model_version,
+        )
+    return type(loaded)(
+        loaded.model,
+        config=cast(VelaConfig, config),
+        model_id=loaded.model_id,
+        model_version=loaded.model_version,
+        dialect=cast("str | VelaDialect", dialect),
+    )
 
 
 def run_model(
@@ -623,25 +666,19 @@ def run_model(
 ) -> None:
     """Score one model on every group of the pilot and print the aggregates."""
     predictions: list[dict[str, Any]] = []
-    loaded: VelaDetector | AuditDetector | None = None
+    loaded: Detector | None = None
     dialect: Any = model.dialect
     for (group, signal, part, granularity), job_rows in cells(rows).items():
         if not supports(model, signal, part, granularity):
             if not is_attack_spans(signal, granularity):  # a model without them has no such cell
                 print(_not_supported_line(name, group, signal, part))
             continue
-        config = _config(signal, part, granularity)
+        config = _config(signal, part, granularity, model)
         if loaded is None:
             detector, dialect = _load(name, model, config, device, package)
             loaded = detector
         else:  # the same loaded model, asked another question
-            detector = type(loaded)(
-                loaded.model,
-                config=config,
-                model_id=loaded.model_id,
-                model_version=loaded.model_version,
-                dialect=dialect,
-            )
+            detector = _rebuild(loaded, config, dialect)
         started = time.perf_counter()
         gold_spans: list[list[PilotSpan]] = []
         predicted: list[list[PilotSpan]] = []

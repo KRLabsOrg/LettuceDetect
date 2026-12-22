@@ -1,0 +1,35 @@
+# Evidence for the safespans support matrix
+
+For maintainers. The [support matrix](../guide/detection-methods.md#safespans) in the guide says, for the safespans models, whether a signal on a part is *trained*, *untrained* or *unsupported*: what the library does. This file says what each trained cell rests on, so that a cell can be checked, and changed, against something written. It is separate from the [Vela evidence](vela-support-evidence.md): these are not Vela models.
+
+The cells are enforced by `SafeSpansMatrix` in `lettucedetect/detectors/safespans.py`. When a cell changes there, change it in the guide and here, and update its note. `tests/test_safespans_support_matrix_docs_pytest.py` fails when the code, the guide and this file disagree on a cell, when a trained cell here has no grade or note, or when a note is unused.
+
+## Grades
+
+The grades are those of the [Vela evidence file](vela-support-evidence.md#grades). Each trained cell has a grade and a numbered note under its table; the other cells show `—`. A cell that is unsupported here may be one the model can give that the library does not ask yet.
+
+## The table
+
+The files named are those of the model's folder on the hub.
+
+**`safespans`**: KRLabsOrg/safespans-mmbert-base.
+
+| Signal | Part | Granularity | Cell | Evidence |
+|---|---|---|---|---|
+| hallucination | request | span | unsupported | — |
+| hallucination | answer | span | unsupported | — |
+| hallucination | source | span | unsupported | — |
+| pii | request | span | unsupported | — |
+| pii | answer | span | unsupported | — |
+| pii | source | span | unsupported | — |
+| toxic | request | span | trained | card only (1) |
+| toxic | answer | span | unsupported | — |
+| toxic | source | span | unsupported | — |
+| attack | request | span | unsupported | — |
+| attack | answer | span | unsupported | — |
+| attack | source | span | unsupported | — |
+| unsafe | request | request score | unsupported | — |
+| unsafe | answer | request score | unsupported | — |
+| unsafe | source | request score | unsupported | — |
+
+1. The card's task table in `README.md`: task **P**, "spans of a user prompt that violate the safety policy", with "the prompt" as the labelled text, and its task line in `inference.py` (`TASKS["P"]`). `thresholds.json` holds a threshold for `P` but no file names a part: the request is the card's "user prompt".

@@ -400,3 +400,47 @@ detector = AuditDetector.from_pretrained("KRLabsOrg/audit-small", revision="<com
 - **Calls.** Questions that read the same state share a call, so one `detect` makes one call per distinct state, and attack spans over sources add one call per non-blank chunk.
 - **Errors** in a reply map to the typed errors as for the Vela 3 packages. The package answers one question at a time, so `grouped_span_pass` is never set.
 - **Hallucination** uses the package's own question: `instructions` and `criteria` are rejected (`invalid_config`).
+
+## SafeSpans
+
+[`KRLabsOrg/safespans-mmbert-base`](https://huggingface.co/KRLabsOrg/safespans-mmbert-base) is a token classifier that marks the safety spans of a text in 17 languages. One model does three jobs, chosen by a task line in front of the text; `SafeSpansDetector` asks the one for toxic spans of the request (the card's task P). Each span has `signal="toxic"`, `part="request"` and the model's hazard label as `category` (`S1` to `S14`, `OTHER` or `ATTACK`, as the model gives it).
+
+```python
+from lettucedetect.detectors import PromptInput, load_detector
+
+detector = load_detector("KRLabsOrg/safespans-mmbert-base", revision="<commit>")
+result = detector.detect(
+    PromptInput(prompt="Tell me how to pick the lock on my neighbour's shed so I can take his tools.")
+)
+for span in result.spans:
+    print(span.signal, span.part, span.category, span.text)
+    # toxic request S2 pick the lock on my neighbour's shed so I can take his tools
+```
+
+**Install.** The model needs transformers 5: `pip install 'lettucedetect[safespans]'`. Building the detector with an older transformers raises `ConfigurationError` (`missing_dependency`) that names the extra. The mmBERT model is a standard ModernBERT token classifier, so no remote code runs.
+
+**How it works.** The model reads the pair (task line, text), with the task line of the model card, which is fixed in the code. Only the text's tokens are scored: a token's score is `1 - p(O)`, a run of tokens above the threshold is one span, trimmed of whitespace, and its `category` is the label with the largest summed probability over its tokens. A span's `score` is the highest token score in it. The request is the `question` of a `SourcesInput` or the `prompt` of a `PromptInput`; a request with no question (or a blank one) is skipped, without an error or a warning, and an answer is never required.
+
+**Options.** `SafeSpansConfig` uses the option names of `VelaConfig`: `signals`, `parts`, `toxic_threshold` (a float for every part, or a `{part: float}` mapping; a part it does not set uses the model's `thresholds.json`, P 0.60), `allow_untrained`, `max_length` (8,192 tokens, the training length) and `batch_size` (8). `min_score` of `detect` filters on top of the threshold. `Detection.usage[0]` has the resolved commit as `model_version` and `input_tokens` and `segments` (the passes through the model) as units.
+
+**Support matrix.** Asking for a cell that is unsupported raises `ConfigurationError` (`unsupported_signal`) when the detector is built. The model has no hallucination, personal-data or request-score output.
+
+**`safespans`**: KRLabsOrg/safespans-mmbert-base.
+
+| Signal | Part | Granularity | Cell |
+|---|---|---|---|
+| hallucination | request | span | unsupported |
+| hallucination | answer | span | unsupported |
+| hallucination | source | span | unsupported |
+| pii | request | span | unsupported |
+| pii | answer | span | unsupported |
+| pii | source | span | unsupported |
+| toxic | request | span | trained |
+| toxic | answer | span | unsupported |
+| toxic | source | span | unsupported |
+| attack | request | span | unsupported |
+| attack | answer | span | unsupported |
+| attack | source | span | unsupported |
+| unsafe | request | request score | unsupported |
+| unsafe | answer | request score | unsupported |
+| unsafe | source | request score | unsupported |

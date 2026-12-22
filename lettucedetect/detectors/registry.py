@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import BaseModel
 
@@ -11,6 +11,7 @@ from lettucedetect.detectors.encoder import EncoderConfig, EncoderDetector
 from lettucedetect.detectors.errors import ConfigurationError, InvalidInputError
 from lettucedetect.detectors.generative import GenerativeConfig, GenerativeDetector
 from lettucedetect.detectors.llm_client import LLMClient
+from lettucedetect.detectors.safespans import MATRIX, SafeSpansConfig, SafeSpansDetector
 from lettucedetect.detectors.vela import (
     AUDIT_MODELS,
     VELA_MODELS,
@@ -18,8 +19,15 @@ from lettucedetect.detectors.vela import (
     VelaConfig,
     VelaDetector,
 )
+from lettucedetect.detectors.vela_dialects import AuditDialect, Scan, Support, get_dialect
 
-__all__ = ["load_detector"]
+__all__ = ["SAFESPANS_MODELS", "load_detector", "support_matrix"]
+
+# The registry's safespans ids, each with whether loading it runs the model's own code
+# (``trust_remote_code``). mmBERT is a standard ModernBERT token classifier and needs none.
+SAFESPANS_MODELS: dict[str, bool] = {
+    "KRLabsOrg/safespans-mmbert-base": False,
+}
 
 # The prompt language of every encoder id: the default of ``lang``. The multilingual
 # ``lettucedect-v2-mmbert-base`` uses the English template.
@@ -55,7 +63,34 @@ _REGISTRY: dict[str, type[BaseDetector]] = {
     "KRLabsOrg/lettucedect-v2-qwen-2b": GenerativeDetector,
     **dict.fromkeys(VELA_MODELS, VelaDetector),
     **dict.fromkeys(AUDIT_MODELS, AuditDetector),
+    **dict.fromkeys(SAFESPANS_MODELS, SafeSpansDetector),
 }
+
+
+class SupportMatrix(Protocol):
+    """The support matrix of a model: its cell for each signal, part and granularity."""
+
+    def support(self, scan: Scan) -> Support:
+        """Return the cell: trained, untrained or unsupported."""
+        ...
+
+
+def support_matrix(model_id: str) -> SupportMatrix:
+    """Return the support matrix of a registered Vela, audit or safespans id.
+
+    :raises InvalidInputError: (``unknown_model_id``) the id is not one of those.
+    """
+    if model_id in VELA_MODELS:
+        return get_dialect(VELA_MODELS[model_id])
+    if model_id in AUDIT_MODELS:
+        return get_dialect(AuditDialect.name)
+    if model_id in SAFESPANS_MODELS:
+        return MATRIX
+    raise InvalidInputError(
+        "Only a Vela, audit or safespans id has a support matrix.",
+        code="unknown_model_id",
+        param="model_id",
+    )
 
 
 def _not_accepted(model_id: str, argument: str) -> ConfigurationError:
@@ -122,6 +157,11 @@ def load_detector(
     ``dialect`` are not accepted. A Vela server is not in the registry: build it with
     :meth:`VelaDetector.from_server`.
 
+    A safespans id (``KRLabsOrg/safespans-mmbert-base``) loads through
+    :meth:`SafeSpansDetector.from_pretrained`, with ``trust_remote_code`` fixed per id by the
+    registry. Its ``options`` are ``revision``, the fields of :class:`SafeSpansConfig` (or
+    ``config``) and the loaders' keyword arguments; ``client`` is not accepted.
+
     Example::
 
         detector = load_detector("KRLabsOrg/lettucedect-v2-qwen-2b", client=client)
@@ -132,7 +172,7 @@ def load_detector(
     :param model_version: version reported in ``usage``.
     :param options: options of the detector class of the id, see above.
     :returns: an :class:`EncoderDetector`, a :class:`GenerativeDetector`, a
-        :class:`VelaDetector` or an :class:`AuditDetector`.
+        :class:`VelaDetector`, an :class:`AuditDetector` or a :class:`SafeSpansDetector`.
     :raises InvalidInputError: (``unknown_model_id``) ``model_id`` is not in the registry.
     :raises ConfigurationError: (``client_required``) a generative id without ``client``;
         (``invalid_config``) an argument the detector class of the id does not accept.
@@ -155,6 +195,20 @@ def load_detector(
             options["dialect"] = VELA_MODELS[model_id]
         return detector_class.from_pretrained(
             model_id, device=device, model_version=model_version, config=config, **options
+        )
+    if detector_class is SafeSpansDetector:
+        if client is not None:
+            raise _not_accepted(model_id, "client")
+        if "trust_remote_code" in options:
+            raise _not_accepted(model_id, "trust_remote_code")
+        config = _pop_config(SafeSpansConfig, options)
+        return SafeSpansDetector.from_pretrained(
+            model_id,
+            device=device,
+            model_version=model_version,
+            config=config,
+            trust_remote_code=SAFESPANS_MODELS[model_id],
+            **options,
         )
     if detector_class is EncoderDetector:
         if client is not None:

@@ -22,6 +22,7 @@ from lettucedetect.detectors.response_cache import (
     SyncCacheBase,
     make_cache_key,
 )
+from lettucedetect.detectors.safespans import SafeSpansConfig, SafeSpansDetector
 from lettucedetect.detectors.transformer import TransformerDetector
 from lettucedetect.detectors.types import (
     BatchResult,
@@ -65,6 +66,8 @@ __all__ = [
     "RAGFactCheckerDetector",
     "ResponseCache",
     "ResultWarning",
+    "SafeSpansConfig",
+    "SafeSpansDetector",
     "SourcesInput",
     "Span",
     "SyncCacheBase",

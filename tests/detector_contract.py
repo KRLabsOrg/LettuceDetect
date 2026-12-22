@@ -68,6 +68,7 @@ from lettucedetect.detectors.base import BaseDetector
 from lettucedetect.detectors.errors import InvalidInputError, UpstreamError
 from lettucedetect.detectors.types import (
     BatchResult,
+    DetectedSpan,
     Detection,
     DetectRequest,
     PromptInput,
@@ -133,6 +134,16 @@ def _texts_of(request: DetectRequest) -> list[str]:
     return [text for text in texts if text]
 
 
+def _part_text(request: DetectRequest, span: DetectedSpan) -> str:
+    """Return the text a span's offsets index: its part of the request."""
+    if span.part == "request":
+        return (request.question or "") if isinstance(request, SourcesInput) else request.prompt
+    if span.part == "source":
+        assert isinstance(request, SourcesInput), "a source span in a request with no sources"
+        return next(chunk.text for chunk in request.sources if chunk.id == span.source_id)
+    return request.answer or ""
+
+
 def _assert_empty(directory: Path, what: str) -> None:
     left = sorted(path.name for path in directory.rglob("*"))
     assert not left, f"a call left files in the temporary {what}: {left}"
@@ -161,13 +172,17 @@ class DetectorContract:
     # -- result shape ----------------------------------------------------------------------
 
     def test_span_text_equals_answer_between_offsets(self) -> None:
-        """Every span's text equals the answer between its offsets, for both request kinds."""
+        """Every span's text equals the text of its part between its offsets, for both request kinds.
+
+        The part is the answer unless the span says otherwise: the request, or the source chunk
+        its ``source_id`` names.
+        """
         detector = self.make_detector()
         for request in self._requests():
             spans = detector.detect(request).spans
             assert spans, "the sample request must produce at least one span"
             for span in spans:
-                assert request.answer[span.start : span.end] == span.text
+                assert _part_text(request, span)[span.start : span.end] == span.text
 
     def test_every_span_has_a_numeric_score_and_min_score_filters_on_it(self) -> None:
         """Every span has a numeric score in [0, 1], and min_score keeps exactly the spans at or above it."""

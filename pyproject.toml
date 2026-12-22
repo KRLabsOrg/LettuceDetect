@@ -63,6 +63,10 @@ vela = [
     # The Vela 3 d3 base model's remote code imports PIL.
     "pillow",
 ]
+safespans = [
+    "transformers>=5",
+    "tokenizers",
+]
 docs = [
     "mkdocs-material>=9.0",
     "mkdocstrings[python]>=0.24",

@@ -17,6 +17,7 @@ from lettucedetect.detectors import (
     GenerativeDetector,
     InMemoryCache,
     RAGFactCheckerDetector,
+    SafeSpansDetector,
     VelaConfig,
     VelaDetector,
     load_detector,
@@ -69,6 +70,7 @@ VELA_DIALECTS = {
     "vllm-sr/vela3-turbo": "vela3_d3",
 }
 AUDIT_IDS = ["KRLabsOrg/audit-small", "KRLabsOrg/audit-large", "KRLabsOrg/audit-9b"]
+SAFESPANS_IDS = ["KRLabsOrg/safespans-mmbert-base"]
 ENCODER_ID = ENCODER_IDS[0]
 GENERATIVE_ID = GENERATIVE_IDS[0]
 
@@ -99,7 +101,7 @@ def loaders(local_wordpiece_tokenizer):
 
 def test_the_registry_holds_exactly_the_known_ids():
     assert sorted(registry._REGISTRY) == sorted(
-        ENCODER_IDS + GENERATIVE_IDS + list(VELA_DIALECTS) + AUDIT_IDS
+        ENCODER_IDS + GENERATIVE_IDS + list(VELA_DIALECTS) + AUDIT_IDS + SAFESPANS_IDS
     )
 
 
@@ -309,7 +311,7 @@ def test_invalid_encoder_options_raise_before_loading(loaders):
 
 
 def test_there_is_no_public_way_to_register_and_no_rag_fact_checker_entry():
-    assert registry.__all__ == ["load_detector"]
+    assert registry.__all__ == ["SAFESPANS_MODELS", "load_detector", "support_matrix"]
     assert [name for name in vars(registry) if "register" in name.lower()] == []
     assert [name for name in detectors.__all__ if "regist" in name.lower()] == []
     assert RAGFactCheckerDetector not in registry._REGISTRY.values()
@@ -318,4 +320,5 @@ def test_there_is_no_public_way_to_register_and_no_rag_fact_checker_entry():
         GenerativeDetector,
         VelaDetector,
         AuditDetector,
+        SafeSpansDetector,
     }

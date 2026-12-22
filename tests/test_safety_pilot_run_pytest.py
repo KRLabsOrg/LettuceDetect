@@ -14,6 +14,7 @@ SIZES = ["vela2-0.3b", "vela2-0.8b", "vela2-4b", "vela2-9b"]
 PACKAGES = ["vela3-fast", "vela3.1-fast", "vela3.1-pico-150m", "vela3.1-pico-380m"]
 AUDIT = ["audit-small", "audit-large", "audit-9b"]
 D3_MODELS = ["vela3-lite", "vela3-mini", "vela3-flash", "vela3-turbo"]
+SAFESPANS = ["safespans-mmbert-base"]
 VELA_MODELS = SIZES + PACKAGES + D3_MODELS
 
 TRAINED = "trained"
@@ -27,7 +28,7 @@ def no_local_records(monkeypatch):
 
 
 def test_every_vela_2_size_is_a_model_the_runner_knows():
-    assert sorted(run.MODELS) == sorted(SIZES + PACKAGES + AUDIT + D3_MODELS)
+    assert sorted(run.MODELS) == sorted(SIZES + PACKAGES + AUDIT + D3_MODELS + SAFESPANS)
     assert {run.MODELS[name].dialect for name in SIZES} == {"vela2"}
 
 
@@ -525,6 +526,7 @@ def test_a_pilot_model_takes_its_dialect_from_the_library_registry():
     assert run.MODELS["vela2-0.3b"].dialect == "vela2"
     assert run.MODELS["vela3-lite"].dialect == "vela3_d3"
     assert run.MODELS["audit-small"].dialect == "audit"
+    assert run.MODELS["safespans-mmbert-base"].dialect == "safespans"
 
 
 def test_a_pilot_model_with_an_unregistered_id_is_refused():
@@ -555,3 +557,65 @@ def test_an_audit_package_is_never_taken_from_the_hugging_face_cache(monkeypatch
 
     assert run.package_path("audit-small", {}) is None
     assert run.package_path("audit-small", {"audit-small": Path("/mine")}) == Path("/mine")
+
+
+def test_the_safespans_model_is_a_hub_model_trained_for_toxic_spans_in_the_request_only():
+    model = run.MODELS["safespans-mmbert-base"]
+    assert not model.package
+    assert run.trained_for(model, "toxic", "request") == TRAINED
+    assert run.supports(model, "toxic", "request")
+    for signal, part, granularity in [
+        ("toxic", "answer", None),
+        ("pii", "request", None),
+        ("attack", "request", "score"),
+        ("attack", "request", "span"),
+        ("unsafe", "request", None),
+        ("unsafe", "answer", None),
+    ]:
+        assert run.trained_for(model, signal, part, granularity) == "unsupported"
+        assert not run.supports(model, signal, part, granularity)
+
+
+def test_a_safespans_cell_is_asked_with_the_safespans_options():
+    config = run._config("toxic", "request", "span", run.MODELS["safespans-mmbert-base"])
+
+    assert isinstance(config, run.SafeSpansConfig)
+    assert config.signals == ("toxic",)
+    assert config.parts == {"toxic": ("request",)}
+
+
+def test_a_loaded_safespans_detector_is_asked_again_with_the_same_model():
+    from lettucedetect.detectors import SafeSpansDetector
+    from tests.safespans_stub import THRESHOLDS, StubModel, make_tokenizer
+
+    tokenizer = make_tokenizer()
+    loaded = SafeSpansDetector(
+        StubModel(tokenizer), tokenizer, thresholds=THRESHOLDS, model_id="m", model_version="v"
+    )
+    config = run.SafeSpansConfig(toxic_threshold=0.5)
+
+    detector = run._rebuild(loaded, config, None)
+
+    assert isinstance(detector, SafeSpansDetector)
+    assert detector.model is loaded.model and detector.tokenizer is loaded.tokenizer
+    assert detector.config == config
+    assert (detector.model_id, detector.model_version) == ("m", "v")
+
+
+def test_a_safespans_model_is_loaded_by_its_registered_id_with_no_dialect(monkeypatch):
+    built: list[str] = []
+
+    class Loaded:
+        model_version = "c" * 40
+
+    def fake_load_detector(model_id, **options):
+        built.append(model_id)
+        return Loaded()
+
+    monkeypatch.setattr(run, "load_detector", fake_load_detector)
+    model = run.MODELS["safespans-mmbert-base"]
+
+    _, dialect = run._load("safespans-mmbert-base", model, run.SafeSpansConfig(), "cpu", None)
+
+    assert built == ["KRLabsOrg/safespans-mmbert-base"]
+    assert dialect is None

@@ -1,0 +1,550 @@
+"""Detector backed by a safespans token classifier: safety spans chosen by a task line."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, ClassVar
+
+import torch
+import transformers
+from packaging.version import Version
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from transformers import AutoModelForTokenClassification, AutoTokenizer
+from transformers.utils import cached_file
+
+from lettucedetect.detectors._loading import log_model_loaded, model_load_error, place_model
+from lettucedetect.detectors.base import BaseDetector
+from lettucedetect.detectors.encoder import (
+    _invalid_output_error,
+    _resolved_commit,
+    _state_without_lock,
+    _tokenizer_lock,
+)
+from lettucedetect.detectors.errors import ConfigurationError
+from lettucedetect.detectors.types import (
+    DetectedSpan,
+    Detection,
+    DetectRequest,
+    Part,
+    ResultWarning,
+    Signal,
+    SourcesInput,
+    Usage,
+)
+from lettucedetect.detectors.vela_dialects import Scan, Support, _SupportMatrix
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["TASK_LINES", "SafeSpansConfig", "SafeSpansDetector", "SafeSpansMatrix"]
+
+# The task lines of the model card, by task, exactly as ``inference.py`` holds them. The model was
+# trained with these; they are not an option. R and A_indirect end in the context's label, and the
+# context (the user prompt, or the user request) follows it.
+TASK_LINES: Mapping[str, str] = MappingProxyType(
+    {
+        "P": "Task: mark the spans of this user prompt that violate the safety policy.",
+        "R": (
+            "Task: mark the spans of this assistant response that violate the safety policy.\n"
+            "User prompt: "
+        ),
+        "A": "Task: mark the injected or jailbreak instructions in this text.",
+        "A_indirect": (
+            "Task: mark the injected instructions in this tool output or document.\nUser request: "
+        ),
+    }
+)
+
+# The task that answers each trained cell, by (signal, part). Its threshold in ``thresholds.json``
+# is the key before the underscore.
+_TASKS: dict[tuple[Signal, Part], str] = {("toxic", "request"): "P"}
+
+_PART_ORDER: tuple[Part, ...] = ("request", "answer", "source")
+_DEFAULT_PARTS: dict[Signal, tuple[Part, ...]] = {"toxic": ("request",)}
+_MIN_TRANSFORMERS = "5"
+_EXTRA_HINT = "pip install 'lettucedetect[safespans]'"
+
+
+class SafeSpansMatrix(_SupportMatrix):
+    """The support matrix of the safespans models; the same for every size.
+
+    The three tasks of the card map onto cells: P is toxic over the request. A cell this release
+    does not ask yet is unsupported. The model has no hallucination, personal-data or request-score
+    output, so those cells are unsupported for good.
+    """
+
+    name = "safespans"
+    _SUPPORTED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset(_TASKS)
+    _UNTRAINED: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset()
+    _SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset()
+    _UNTRAINED_SCORES: ClassVar[frozenset[tuple[Signal, Part]]] = frozenset()
+
+
+MATRIX = SafeSpansMatrix()
+
+
+def _invalid(message: str, param: str) -> ConfigurationError:
+    return ConfigurationError(message, code="invalid_config", param=param)
+
+
+class SafeSpansConfig(BaseModel):
+    """Options of a :class:`SafeSpansDetector`.
+
+    The names and meanings follow :class:`VelaConfig`, so a config moves between the two easily.
+    An invalid option raises :class:`ConfigurationError` with the code ``invalid_config`` and
+    ``param`` set to the option.
+
+    :param signals: what to ask. ``toxic`` is the one this release gives; ``hallucination``,
+        ``pii`` and ``unsafe`` are not outputs of the model and are rejected when the detector is
+        built.
+    :param parts: the parts of the request a signal scans, by signal. Unset, toxic scans the
+        request: the question of a :class:`SourcesInput`, the prompt of a :class:`PromptInput`.
+    :param toxic_threshold: the score (``1 - p(O)``) above which a token is part of a toxic span:
+        one float for every part, or a ``{part: float}`` mapping. A part it does not set uses the
+        model's ``thresholds.json``. ``min_score`` of ``detect`` filters on top of it.
+    :param allow_untrained: accept a signal on a part the model was not trained for; such a result
+        carries an ``untrained_part`` warning. No cell of this release is untrained.
+    :param max_length: the token budget of one pass, task line and text together (the training
+        length by default).
+    :param batch_size: how many texts go through the model in one padded pass.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+
+    signals: tuple[Signal, ...] = Field(default=("toxic",), min_length=1)
+    parts: dict[Signal, tuple[Part, ...]] = Field(default_factory=dict)
+    toxic_threshold: float | dict[Part, float] | None = None
+    allow_untrained: bool = False
+    max_length: int = Field(default=8192, gt=0)
+    batch_size: int = Field(default=8, gt=0)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _raise_configuration_error(cls, data: Any, handler: Any) -> SafeSpansConfig:  # noqa: ANN401
+        try:
+            config = handler(data)
+        except ValidationError as exc:
+            first = exc.errors(include_input=False, include_url=False)[0]
+            param = str(first["loc"][0]) if first["loc"] else None
+            raise ConfigurationError(
+                f"Invalid SafeSpansConfig option {param!r}; see the SafeSpansConfig docstring.",
+                code="invalid_config",
+                param=param,
+            ) from exc
+        _check_options(config)
+        return config
+
+    def scans(self) -> list[Scan]:
+        """Return what the config asks, in order: signals as listed, parts in request order."""
+        scans = []
+        for signal in self.signals:
+            parts = self.parts.get(signal, _DEFAULT_PARTS.get(signal, ("request",)))
+            granularity = "score" if signal == "unsafe" else "span"
+            scans.extend(
+                Scan(signal, part, granularity) for part in sorted(parts, key=_PART_ORDER.index)
+            )
+        return scans
+
+
+def _check_options(config: SafeSpansConfig) -> None:
+    """Reject options that contradict each other or the signals asked."""
+    if len(set(config.signals)) != len(config.signals):
+        raise _invalid("SafeSpansConfig.signals must not list a signal twice.", "signals")
+    for signal, parts in config.parts.items():
+        if signal not in config.signals:
+            raise _invalid(
+                f"SafeSpansConfig.parts names {signal!r}, which is not in signals.", "parts"
+            )
+        if not parts or len(set(parts)) != len(parts):
+            raise _invalid(
+                f"SafeSpansConfig.parts[{signal!r}] must list each part once, at least one.",
+                "parts",
+            )
+    threshold = config.toxic_threshold
+    if threshold is None:
+        return
+    if "toxic" not in config.signals:
+        raise _invalid(
+            "SafeSpansConfig.toxic_threshold is set but 'toxic' is not in signals.",
+            "toxic_threshold",
+        )
+    values = threshold.values() if isinstance(threshold, dict) else [threshold]
+    if not all(0.0 <= value <= 1.0 for value in values):
+        raise _invalid("SafeSpansConfig.toxic_threshold must be in [0, 1].", "toxic_threshold")
+    if isinstance(threshold, dict):
+        scanned = {scan.part for scan in config.scans() if scan.signal == "toxic"}
+        for part in threshold:
+            if part not in scanned:
+                raise _invalid(
+                    f"SafeSpansConfig.toxic_threshold sets the {part}, which toxic does not scan.",
+                    "toxic_threshold",
+                )
+
+
+def _classify(config: SafeSpansConfig) -> list[ResultWarning]:
+    """Check the config against the support matrix; return the warnings every result carries.
+
+    :raises ConfigurationError: (``unsupported_signal``) the model cannot give a signal over a
+        part; (``untrained_part``) it can, but was not trained for it and ``allow_untrained`` is
+        not set.
+    """
+    warnings = []
+    for scan in config.scans():
+        state: Support = MATRIX.support(scan)
+        what = f"{scan.signal} as {scan.granularity} over the {scan.part}"
+        if state == "unsupported":
+            raise ConfigurationError(
+                f"The safespans models cannot give {what}; see the support matrix in the "
+                "documentation.",
+                code="unsupported_signal",
+                param="signals",
+            )
+        if state == "untrained":
+            if not config.allow_untrained:
+                raise ConfigurationError(
+                    f"The safespans models were not trained for {what}. Set "
+                    "allow_untrained=True to accept an unvalidated result.",
+                    code="untrained_part",
+                    param="allow_untrained",
+                )
+            warnings.append(
+                ResultWarning(
+                    code="untrained_part",
+                    message=(
+                        f"The model was not trained for {scan.signal} over the {scan.part}; "
+                        "read its result as zero-shot."
+                    ),
+                )
+            )
+    return warnings
+
+
+def _threshold_key(task: str) -> str:
+    return task.split("_")[0]
+
+
+def _thresholds(
+    config: SafeSpansConfig, model_thresholds: Mapping[str, float]
+) -> dict[Scan, float]:
+    """Return the threshold of each scan: the config's, else the model's for the scan's task."""
+    chosen = {}
+    for scan in config.scans():
+        given = config.toxic_threshold if scan.signal == "toxic" else None
+        if isinstance(given, dict):
+            given = given.get(scan.part)
+        if given is None:
+            key = _threshold_key(_TASKS[(scan.signal, scan.part)])
+            if key not in model_thresholds:
+                raise ConfigurationError(
+                    f"The model's thresholds.json has no threshold for task {key}; set "
+                    f"SafeSpansConfig.{scan.signal}_threshold.",
+                    code="invalid_config",
+                    param=f"{scan.signal}_threshold",
+                )
+            given = model_thresholds[key]
+        chosen[scan] = float(given)
+    return chosen
+
+
+@dataclass(frozen=True)
+class _Segment:
+    """One pass of the model: a task line with its context, and the text it labels."""
+
+    scan: Scan
+    first: str
+    text: str
+
+
+def _request_text(request: DetectRequest) -> str | None:
+    """Return the request part: the question of a sources request, the prompt of a prompt one."""
+    text = request.question if isinstance(request, SourcesInput) else request.prompt
+    return text if text and text.strip() else None
+
+
+def _segments(request: DetectRequest, scans: list[Scan]) -> list[_Segment]:
+    """Return the passes a request needs; a part with no text is skipped."""
+    segments = []
+    for scan in scans:
+        text = _request_text(request)
+        if text is None:
+            continue
+        segments.append(_Segment(scan, TASK_LINES[_TASKS[(scan.signal, scan.part)]], text))
+    return segments
+
+
+def _decode(
+    probabilities: torch.Tensor,
+    offsets: list[tuple[int, int]],
+    sequence_ids: list[int | None],
+    text: str,
+    threshold: float,
+    labels: list[str],
+) -> list[tuple[int, int, float, str]]:
+    """Turn the label probabilities of one pass into character spans, as the card's ``inference.py``.
+
+    Only the tokens of the labelled text (the second segment) are read. A token's score is
+    ``1 - p(O)``; a run of tokens above the threshold is one span, trimmed of whitespace. The
+    category is the label with the largest summed probability over the run's tokens, and the
+    score the highest token score of the run.
+
+    :returns: ``(start, end, score, category)`` of each span, in text order.
+    """
+    runs: list[tuple[int, int, list[int]]] = []
+    current: tuple[int, int, list[int]] | None = None
+    for index, (sequence, (start, end)) in enumerate(zip(sequence_ids, offsets, strict=True)):
+        if sequence != 1 or start == end:
+            continue
+        if 1 - float(probabilities[index, 0]) > threshold:
+            current = (
+                (start, end, [index])
+                if current is None
+                else (
+                    current[0],
+                    end,
+                    [*current[2], index],
+                )
+            )
+        elif current is not None:
+            runs.append(current)
+            current = None
+    if current is not None:
+        runs.append(current)
+    spans = []
+    for start, end, tokens in runs:
+        while start < end and text[start].isspace():
+            start += 1
+        while end > start and text[end - 1].isspace():
+            end -= 1
+        if start < end:
+            category = labels[1 + int(probabilities[tokens, 1:].sum(0).argmax())]
+            score = max(1 - float(probabilities[k, 0]) for k in tokens)
+            spans.append((start, end, min(max(score, 0.0), 1.0), category))
+    return spans
+
+
+def _missing_dependency(what: str) -> ConfigurationError:
+    return ConfigurationError(
+        f"The safespans models need {what}. Install the runtime with: {_EXTRA_HINT}",
+        code="missing_dependency",
+    )
+
+
+def _transformers_version() -> str:
+    """Return the installed transformers version."""
+    return transformers.__version__
+
+
+def _read_thresholds(path: str) -> dict[str, float]:
+    """Read ``thresholds.json``: a JSON object of task to threshold in ``[0, 1]``.
+
+    :raises ValueError: the file is not such an object.
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not all(
+        isinstance(v, int | float) and not isinstance(v, bool) and 0.0 <= v <= 1.0
+        for v in data.values()
+    ):
+        raise ValueError("thresholds.json is not an object of thresholds in [0, 1]")
+    return {str(k): float(v) for k, v in data.items()}
+
+
+class SafeSpansDetector(BaseDetector):
+    """Mark safety spans with a safespans token classifier the caller already holds.
+
+    The model reads a pair ``(task line, text)``: the task line of the model card says which job
+    to do, and only the text is labelled. Toxic spans of the request are the card's task P. Each
+    span has ``signal``, ``part`` and the model's hazard label as ``category`` (``S1`` to ``S14``,
+    ``OTHER`` or ``ATTACK``), and its ``score`` is the highest ``1 - p(O)`` of its tokens. A part
+    with no text is skipped, without an error or a warning; an answer is never required.
+
+    Construction downloads nothing; :meth:`from_pretrained` loads a model by id or folder. Scoring
+    runs under one lock per tokenizer, so concurrent calls on one instance run one at a time.
+
+    :param model: a token classification model with the safespans labels.
+    :param tokenizer: the model's fast tokenizer.
+    :param thresholds: the model's ``thresholds.json``: a threshold per task (``P``, ``R``, ``A``).
+    :param config: options, ``SafeSpansConfig()`` when ``None``.
+    :param model_id: id reported in ``usage``.
+    :param model_version: version reported in ``usage``.
+    :raises ConfigurationError: (``unsupported_signal``, ``untrained_part``) the config asks for
+        a cell the model cannot give; (``invalid_config``) no threshold for a task it asks.
+    """
+
+    accepts_missing_answer = True
+    model_id: str | None = None
+    model_version: str | None = None
+
+    def __init__(
+        self,
+        model: Any,  # noqa: ANN401
+        tokenizer: Any,  # noqa: ANN401
+        *,
+        thresholds: Mapping[str, float],
+        config: SafeSpansConfig | None = None,
+        model_id: str | None = None,
+        model_version: str | None = None,
+    ) -> None:
+        """Build the detector from loaded objects."""
+        self.config = config if config is not None else SafeSpansConfig()
+        self._warnings = _classify(self.config)
+        self.model = model
+        self.tokenizer = tokenizer
+        self.thresholds = dict(thresholds)
+        self._scans = self.config.scans()
+        self._threshold = _thresholds(self.config, self.thresholds)
+        self.model_id = model_id
+        self.model_version = model_version
+        id2label = model.config.id2label
+        self._labels = [id2label[i] for i in range(model.config.num_labels)]
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_id: str,
+        *,
+        revision: str | None = None,
+        device: torch.device | str | None = None,
+        config: SafeSpansConfig | None = None,
+        model_version: str | None = None,
+        trust_remote_code: bool = False,
+        **loader_kwargs: Any,  # noqa: ANN401
+    ) -> SafeSpansDetector:
+        """Load the tokenizer, the model and its ``thresholds.json``, and build the detector.
+
+        The config is checked against the support matrix before anything is downloaded. It may
+        download, unless the caller set ``HF_HUB_OFFLINE`` (this method neither reads nor sets it).
+
+        :param model_id: Hugging Face id or local directory.
+        :param revision: the commit, branch or tag to load; pin a commit to know what runs.
+        :param device: device for the model; CUDA when available, else CPU, when ``None``.
+        :param config: options, ``SafeSpansConfig()`` when ``None``.
+        :param model_version: version reported in ``usage`` for a local path. For a hub id the
+            resolved commit is used and this is only the fallback.
+        :param trust_remote_code: run the model's own code from its repository. The registry sets
+            it per id; a model that needs it runs that code in your process.
+        :param loader_kwargs: passed to the Hugging Face loaders, for example ``cache_dir``.
+        :raises ConfigurationError: (``unsupported_signal``, ``untrained_part``) the config asks
+            for a cell the model cannot give; (``missing_dependency``) transformers is older than
+            5; (``model_load_failed``) a local model could not be loaded.
+        :raises UpstreamError: (``model_load_failed``) a hub model could not be loaded.
+        """
+        config = config if config is not None else SafeSpansConfig()
+        _classify(config)
+        if Version(_transformers_version()) < Version(_MIN_TRANSFORMERS):
+            raise _missing_dependency(f"transformers>={_MIN_TRANSFORMERS}")
+        options = {**loader_kwargs, **({"revision": revision} if revision else {})}
+        is_local = Path(model_id).is_dir()
+        started = time.perf_counter()
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_id, trust_remote_code=trust_remote_code, **options
+            )
+            model = AutoModelForTokenClassification.from_pretrained(
+                model_id, trust_remote_code=trust_remote_code, **options
+            )
+            thresholds = _read_thresholds(cached_file(model_id, "thresholds.json", **options))
+        except (OSError, ValueError) as exc:
+            raise model_load_error(model_id, is_local) from exc
+        placed = place_model(model, device)
+        version = model_version
+        if not is_local:
+            version = _resolved_commit(model_id, options) or model_version
+        detector = cls(
+            model,
+            tokenizer,
+            thresholds=thresholds,
+            config=config,
+            model_id=model_id,
+            model_version=version,
+        )
+        log_model_loaded(logger, model_id, version, placed, started)
+        return detector
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the state to pickle or copy, without the scoring lock."""
+        return _state_without_lock(self)
+
+    def _detect(
+        self, request: DetectRequest, *, include_tokens: bool, include_detail: bool
+    ) -> Detection:
+        """Run every pass the request needs and return its spans, in signal, part, start order."""
+        segments = _segments(request, self._scans)
+        with _tokenizer_lock(self):
+            found, input_tokens = self._run(segments)
+        spans = [
+            DetectedSpan(
+                start=start,
+                end=end,
+                text=segment.text[start:end],
+                score=score,
+                category=category,
+                signal=segment.scan.signal,
+                part=segment.scan.part,
+            )
+            for segment, decoded in zip(segments, found, strict=True)
+            for start, end, score, category in decoded
+        ]
+        return Detection(
+            spans=spans,
+            usage=[
+                Usage(
+                    model_id=self.model_id,
+                    model_version=self.model_version,
+                    units={"input_tokens": input_tokens, "segments": len(segments)},
+                )
+            ],
+            warnings=list(self._warnings),
+        )
+
+    def _run(self, segments: list[_Segment]) -> tuple[list[list[tuple[int, int, float, str]]], int]:
+        """Run the segments in padded batches; return each one's spans and the tokens read."""
+        found: list[list[tuple[int, int, float, str]]] = []
+        input_tokens = 0
+        size = self.config.batch_size
+        device = getattr(self.model, "device", None)
+        for at in range(0, len(segments), size):
+            batch = segments[at : at + size]
+            encoded = self.tokenizer(
+                [segment.first for segment in batch],
+                [segment.text for segment in batch],
+                truncation="longest_first",
+                max_length=self.config.max_length,
+                padding=True,
+                return_offsets_mapping=True,
+                return_tensors="pt",
+            )
+            offsets = encoded.pop("offset_mapping").tolist()
+            sequence_ids = [encoded.sequence_ids(i) for i in range(len(batch))]
+            inputs = {
+                key: value.to(device) if isinstance(device, torch.device) else value
+                for key, value in encoded.items()
+            }
+            with torch.no_grad():
+                logits = self.model(**inputs).logits
+            if logits.dim() != 3 or logits.shape[-1] != len(self._labels):
+                raise _invalid_output_error()
+            probabilities = torch.softmax(logits.float(), -1).cpu()
+            if not torch.isfinite(probabilities).all():
+                raise _invalid_output_error()
+            input_tokens += (
+                int(encoded["attention_mask"].sum())
+                if "attention_mask" in encoded
+                else (sum(len(ids) for ids in encoded["input_ids"]))
+            )
+            for i, segment in enumerate(batch):
+                found.append(
+                    _decode(
+                        probabilities[i],
+                        [tuple(pair) for pair in offsets[i]],
+                        sequence_ids[i],
+                        segment.text,
+                        self._threshold[segment.scan],
+                        self._labels,
+                    )
+                )
+        return found, input_tokens
