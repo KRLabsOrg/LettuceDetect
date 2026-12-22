@@ -69,6 +69,12 @@ def test_toxic_over_the_request_rests_on_the_card_alone():
     assert notes
 
 
+def test_attack_over_the_request_rests_on_the_card_alone():
+    grade, notes = _evidence()[MATRIX.name].evidence[("attack", "request", "span")]
+    assert grade == "card only"
+    assert notes
+
+
 def test_a_cell_changed_in_the_guide_alone_is_caught():
     cells = {**_guide()[MATRIX.name].cells, ("toxic", "answer", "span"): "trained"}
     assert disagreements("the safespans matrix", cells, MATRIX.support, _askable()) == [

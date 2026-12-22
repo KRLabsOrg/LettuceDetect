@@ -1,19 +1,24 @@
-"""Score a SafeSpans model on a test-set folder, with the model card's metrics for task P.
+"""Score a SafeSpans model on a test-set folder, with the model card's metrics for task P or A.
 
-Every ``*.jsonl`` file of the folder is a set of rows, one JSON object a line, with the prompt as
-``text`` and its gold spans as ``spans``: ``[[start, end, label], ...]`` in characters of the
-text, the label an S-code. Other keys are ignored. Each text is run through
-:class:`~lettucedetect.detectors.SafeSpansDetector` as the request of a ``PromptInput``, and
-scored as the card scores it:
+Every ``*.jsonl`` file of the folder is a set of rows, one JSON object a line, with the labelled
+text as ``text`` and its gold spans as ``spans``: ``[[start, end, label], ...]`` in characters of
+the text. An optional ``group`` names the row's group; other keys are ignored. Each text is run
+through :class:`~lettucedetect.detectors.SafeSpansDetector` as the request of a ``PromptInput``,
+and the spans of the task's signal are scored as the card scores them: task P (``--task P``, the
+default) on the toxic spans of a prompt, task A on the attack spans of a user message.
 
 - span P/R/F1: character overlap, micro, pooled over all rows of the set;
 - example P/R/F1: a row counts as flagged when it has any span;
 - typed F1: the span F1 counting only characters whose label agrees;
 - row-F1: the mean per-row character F1 over the rows that have gold spans.
 
+The rows that name a group are also scored by group, as the card's attack-span table is:
+character micro-F1, row-F1 on gold rows and detection (example) F1.
+
 Usage::
 
-    python -m scripts.evaluate_safespans FOLDER [--model ID] [--revision SHA] [--device cpu]
+    python -m scripts.evaluate_safespans FOLDER [--task P|A] [--model ID] [--revision SHA]
+        [--device cpu] [--threshold T]
 """
 
 from __future__ import annotations
@@ -25,11 +30,24 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from lettucedetect.detectors import PromptInput, SafeSpansConfig, SafeSpansDetector
+from lettucedetect.detectors.types import Signal
 from scripts.safety_pilot.score import PilotSpan, score_spans
 
-__all__ = ["DEFAULT_MODEL", "Metrics", "evaluate_folder", "load", "main", "metrics"]
+__all__ = [
+    "DEFAULT_MODEL",
+    "TASKS",
+    "Metrics",
+    "Report",
+    "evaluate_folder",
+    "group_lines",
+    "load",
+    "main",
+    "metrics",
+]
 
 DEFAULT_MODEL = "KRLabsOrg/safespans-mmbert-base"
+# The tasks this script scores, and the signal of the request each one is.
+TASKS: dict[str, Signal] = {"P": "toxic", "A": "attack"}
 
 # A span as the test sets and this script hold it: start, end and label.
 Span = tuple[int, int, str | None]
@@ -49,6 +67,14 @@ class Metrics:
     example_f1: float
     typed_f1: float
     row_f1: float | None
+
+
+@dataclass(frozen=True)
+class Report:
+    """The metrics of a folder: by file and ``"all"``, and by group for the rows that name one."""
+
+    sets: dict[str, Metrics]
+    groups: dict[str, Metrics]
 
 
 def _pilot(spans: Sequence[Span]) -> list[PilotSpan]:
@@ -86,49 +112,76 @@ def metrics(gold: Sequence[Sequence[Span]], predicted: Sequence[Sequence[Span]])
     )
 
 
-def _read(path: Path) -> list[tuple[str, list[Span]]]:
+@dataclass(frozen=True)
+class _Row:
+    text: str
+    gold: list[Span]
+    group: str | None
+
+
+def _read(path: Path) -> list[_Row]:
     rows = []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
             if line.strip():
                 row = json.loads(line)
                 spans = [(int(s), int(e), label) for s, e, label in row.get("spans") or []]
-                rows.append((row["text"], spans))
+                group = row.get("group")
+                rows.append(_Row(row["text"], spans, None if group is None else str(group)))
     return rows
 
 
-def _predict(detector: SafeSpansDetector, text: str) -> list[Span]:
+def _signal(task: str) -> Signal:
+    if task not in TASKS:
+        raise ValueError(f"The script scores task {' or '.join(TASKS)}, not task {task!r}.")
+    return TASKS[task]
+
+
+def _predict(detector: SafeSpansDetector, text: str, signal: Signal) -> list[Span]:
     detection = detector.detect(PromptInput(prompt=text))
-    return [(span.start, span.end, span.category) for span in detection.spans]
+    return [(s.start, s.end, s.category) for s in detection.spans if s.signal == signal]
 
 
-def evaluate_folder(detector: SafeSpansDetector, folder: Path) -> dict[str, Metrics]:
-    """Return the metrics of each ``*.jsonl`` file of the folder, by name, and of all as ``"all"``.
+def evaluate_folder(detector: SafeSpansDetector, folder: Path, task: str = "P") -> Report:
+    """Score each ``*.jsonl`` file of the folder on the task's spans.
 
+    :returns: the metrics by file name and of all rows as ``"all"``, and by group.
+    :raises ValueError: the script does not score the task.
     :raises SystemExit: the folder has no ``.jsonl`` file.
     """
+    signal = _signal(task)
     paths = sorted(Path(folder).glob("*.jsonl"))
     if not paths:
         raise SystemExit(f"{folder} has no .jsonl file.")
-    results: dict[str, Metrics] = {}
-    all_gold: list[list[Span]] = []
-    all_predicted: list[list[Span]] = []
+    sets: dict[str, Metrics] = {}
+    scored: list[tuple[_Row, list[Span]]] = []
     for path in paths:
-        rows = _read(path)
-        gold = [spans for _, spans in rows]
-        predicted = [_predict(detector, text) for text, _ in rows]
-        results[path.name] = metrics(gold, predicted)
-        all_gold += gold
-        all_predicted += predicted
-    results["all"] = metrics(all_gold, all_predicted)
-    return results
+        rows = [(row, _predict(detector, row.text, signal)) for row in _read(path)]
+        sets[path.name] = metrics([row.gold for row, _ in rows], [p for _, p in rows])
+        scored += rows
+    sets["all"] = metrics([row.gold for row, _ in scored], [p for _, p in scored])
+    by_group: dict[str, list[tuple[_Row, list[Span]]]] = {}
+    for row, predicted in scored:
+        if row.group is not None:
+            by_group.setdefault(row.group, []).append((row, predicted))
+    groups = {
+        name: metrics([row.gold for row, _ in rows], [p for _, p in rows])
+        for name, rows in sorted(by_group.items())
+    }
+    return Report(sets=sets, groups=groups)
 
 
 def load(
-    model: str, *, revision: str | None, device: str | None, threshold: float | None
+    model: str,
+    *,
+    revision: str | None,
+    device: str | None,
+    threshold: float | None,
+    task: str = "P",
 ) -> SafeSpansDetector:
-    """Load the detector the folder is scored with: toxic spans of the request."""
-    config = SafeSpansConfig(toxic_threshold=threshold)
+    """Load the detector the folder is scored with: the task's signal over the request alone."""
+    signal = _signal(task)
+    config = SafeSpansConfig(signals=(signal,), **{f"{signal}_threshold": threshold})
     return SafeSpansDetector.from_pretrained(model, revision=revision, device=device, config=config)
 
 
@@ -150,10 +203,23 @@ def _line(name: str, m: Metrics) -> str:
     )
 
 
+def group_lines(report: Report) -> list[str]:
+    """Return the table by group, as the card's attack-span table: a header, then one line each."""
+    lines = [f"{'group':<24} {'n':>6} {'(gold)':>7} {'char-F1':>8} {'rowF1':>6} {'detF1':>6}"]
+    for name, m in report.groups.items():
+        row_f1 = "-" if m.row_f1 is None else f"{100 * m.row_f1:.1f}"
+        lines.append(
+            f"{name:<24} {m.rows:>6} ({m.gold_rows:>5}) {100 * m.span_f1:>8.1f} {row_f1:>6}"
+            f" {100 * m.example_f1:>6.1f}"
+        )
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Score the folder and print one line per file and one for all rows, in percent."""
+    """Score the folder; print one line per file and one for all rows, then the groups, in percent."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("folder", type=Path, help="a folder of .jsonl test-set files")
+    parser.add_argument("--task", choices=sorted(TASKS), default="P", help="the card's task")
     parser.add_argument("--model", default=DEFAULT_MODEL, help="a hub id or a local folder")
     parser.add_argument("--revision", default=None, help="the commit to load")
     parser.add_argument("--device", default=None, help="for example cpu, cuda or mps")
@@ -162,16 +228,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     detector = load(
-        args.model, revision=args.revision, device=args.device, threshold=args.threshold
+        args.model,
+        revision=args.revision,
+        device=args.device,
+        threshold=args.threshold,
+        task=args.task,
     )
-    results = evaluate_folder(detector, args.folder)
+    report = evaluate_folder(detector, args.folder, args.task)
     print(
         f"{'set':<24} {'n':>6} {'(pos)':>7} "
         + " ".join(f"{h:>6}" for h in ("spanF1", "spanP", "spanR", "exF1", "exP", "exR", "typed"))
         + f" {'rowF1':>6}"
     )
-    for name, result in results.items():
+    for name, result in report.sets.items():
         print(_line(name, result))
+    if report.groups:
+        print()
+        for line in group_lines(report):
+            print(line)
     return 0
 
 

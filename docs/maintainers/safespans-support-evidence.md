@@ -25,7 +25,7 @@ The files named are those of the model's folder on the hub.
 | toxic | request | span | trained | card only (1) |
 | toxic | answer | span | unsupported | — |
 | toxic | source | span | unsupported | — |
-| attack | request | span | unsupported | — |
+| attack | request | span | trained | card only (2) |
 | attack | answer | span | unsupported | — |
 | attack | source | span | unsupported | — |
 | unsafe | request | request score | unsupported | — |
@@ -33,3 +33,4 @@ The files named are those of the model's folder on the hub.
 | unsafe | source | request score | unsupported | — |
 
 1. The card's task table in `README.md`: task **P**, "spans of a user prompt that violate the safety policy", with "the prompt" as the labelled text, and its task line in `inference.py` (`TASKS["P"]`). `thresholds.json` holds a threshold for `P` but no file names a part: the request is the card's "user prompt".
+2. The card's task table in `README.md`: task **A**, "injected or jailbreak instructions", with "the user message" as the labelled text of the direct form, and its task line in `inference.py` (`TASKS["A"]`). `thresholds.json` holds a threshold for `A`. The card's attack-span table reports task A by group (held-out families, indirect injection, in-distribution) without naming which use the direct form; no file names a part, so the request is the card's "user message".

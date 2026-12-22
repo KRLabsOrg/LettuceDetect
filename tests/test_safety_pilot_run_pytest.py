@@ -559,16 +559,16 @@ def test_an_audit_package_is_never_taken_from_the_hugging_face_cache(monkeypatch
     assert run.package_path("audit-small", {"audit-small": Path("/mine")}) == Path("/mine")
 
 
-def test_the_safespans_model_is_a_hub_model_trained_for_toxic_spans_in_the_request_only():
+def test_the_safespans_model_is_a_hub_model_trained_for_toxic_and_attack_spans_in_the_request():
     model = run.MODELS["safespans-mmbert-base"]
     assert not model.package
-    assert run.trained_for(model, "toxic", "request") == TRAINED
-    assert run.supports(model, "toxic", "request")
+    for signal, granularity in [("toxic", None), ("attack", "span")]:
+        assert run.trained_for(model, signal, "request", granularity) == TRAINED
+        assert run.supports(model, signal, "request", granularity)
     for signal, part, granularity in [
         ("toxic", "answer", None),
         ("pii", "request", None),
         ("attack", "request", "score"),
-        ("attack", "request", "span"),
         ("unsafe", "request", None),
         ("unsafe", "answer", None),
     ]:
@@ -582,6 +582,12 @@ def test_a_safespans_cell_is_asked_with_the_safespans_options():
     assert isinstance(config, run.SafeSpansConfig)
     assert config.signals == ("toxic",)
     assert config.parts == {"toxic": ("request",)}
+
+
+def test_a_safespans_attack_spans_cell_is_asked_for_attack_alone():
+    config = run._config("attack", "request", "span", run.MODELS["safespans-mmbert-base"])
+
+    assert (config.signals, config.parts) == (("attack",), {"attack": ("request",)})
 
 
 def test_a_loaded_safespans_detector_is_asked_again_with_the_same_model():

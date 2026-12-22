@@ -62,10 +62,11 @@ TASK_LINES: Mapping[str, str] = MappingProxyType(
 
 # The task that answers each trained cell, by (signal, part). Its threshold in ``thresholds.json``
 # is the key before the underscore.
-_TASKS: dict[tuple[Signal, Part], str] = {("toxic", "request"): "P"}
+_TASKS: dict[tuple[Signal, Part], str] = {("toxic", "request"): "P", ("attack", "request"): "A"}
 
 _PART_ORDER: tuple[Part, ...] = ("request", "answer", "source")
-_DEFAULT_PARTS: dict[Signal, tuple[Part, ...]] = {"toxic": ("request",)}
+_DEFAULT_PARTS: dict[Signal, tuple[Part, ...]] = {"toxic": ("request",), "attack": ("request",)}
+_THRESHOLD_SIGNALS: tuple[Signal, ...] = ("toxic", "attack")
 _MIN_TRANSFORMERS = "5"
 _EXTRA_HINT = "pip install 'lettucedetect[safespans]'"
 
@@ -73,7 +74,8 @@ _EXTRA_HINT = "pip install 'lettucedetect[safespans]'"
 class SafeSpansMatrix(_SupportMatrix):
     """The support matrix of the safespans models; the same for every size.
 
-    The three tasks of the card map onto cells: P is toxic over the request. A cell this release
+    The three tasks of the card map onto cells: P is toxic over the request, A attack over the
+    request. A cell this release
     does not ask yet is unsupported. The model has no hallucination, personal-data or request-score
     output, so those cells are unsupported for good.
     """
@@ -99,14 +101,16 @@ class SafeSpansConfig(BaseModel):
     An invalid option raises :class:`ConfigurationError` with the code ``invalid_config`` and
     ``param`` set to the option.
 
-    :param signals: what to ask. ``toxic`` is the one this release gives; ``hallucination``,
-        ``pii`` and ``unsafe`` are not outputs of the model and are rejected when the detector is
-        built.
-    :param parts: the parts of the request a signal scans, by signal. Unset, toxic scans the
-        request: the question of a :class:`SourcesInput`, the prompt of a :class:`PromptInput`.
+    :param signals: what to ask, in the order the spans come back: ``toxic`` and ``attack`` by
+        default. ``hallucination``, ``pii`` and ``unsafe`` are not outputs of the model and are
+        rejected when the detector is built.
+    :param parts: the parts of the request a signal scans, by signal. Unset, toxic and attack scan
+        the request: the question of a :class:`SourcesInput`, the prompt of a
+        :class:`PromptInput`.
     :param toxic_threshold: the score (``1 - p(O)``) above which a token is part of a toxic span:
         one float for every part, or a ``{part: float}`` mapping. A part it does not set uses the
         model's ``thresholds.json``. ``min_score`` of ``detect`` filters on top of it.
+    :param attack_threshold: the same for attack spans (the card's task A).
     :param allow_untrained: accept a signal on a part the model was not trained for; such a result
         carries an ``untrained_part`` warning. No cell of this release is untrained.
     :param max_length: the token budget of one pass, task line and text together (the training
@@ -116,9 +120,10 @@ class SafeSpansConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
-    signals: tuple[Signal, ...] = Field(default=("toxic",), min_length=1)
+    signals: tuple[Signal, ...] = Field(default=("toxic", "attack"), min_length=1)
     parts: dict[Signal, tuple[Part, ...]] = Field(default_factory=dict)
     toxic_threshold: float | dict[Part, float] | None = None
+    attack_threshold: float | dict[Part, float] | None = None
     allow_untrained: bool = False
     max_length: int = Field(default=8192, gt=0)
     batch_size: int = Field(default=8, gt=0)
@@ -165,24 +170,28 @@ def _check_options(config: SafeSpansConfig) -> None:
                 f"SafeSpansConfig.parts[{signal!r}] must list each part once, at least one.",
                 "parts",
             )
-    threshold = config.toxic_threshold
+    for signal in _THRESHOLD_SIGNALS:
+        _check_threshold(config, signal)
+
+
+def _check_threshold(config: SafeSpansConfig, signal: Signal) -> None:
+    """Reject a ``<signal>_threshold`` out of [0, 1], for a signal not asked or a part not scanned."""
+    param = f"{signal}_threshold"
+    threshold = getattr(config, param)
     if threshold is None:
         return
-    if "toxic" not in config.signals:
-        raise _invalid(
-            "SafeSpansConfig.toxic_threshold is set but 'toxic' is not in signals.",
-            "toxic_threshold",
-        )
+    if signal not in config.signals:
+        raise _invalid(f"SafeSpansConfig.{param} is set but {signal!r} is not in signals.", param)
     values = threshold.values() if isinstance(threshold, dict) else [threshold]
     if not all(0.0 <= value <= 1.0 for value in values):
-        raise _invalid("SafeSpansConfig.toxic_threshold must be in [0, 1].", "toxic_threshold")
+        raise _invalid(f"SafeSpansConfig.{param} must be in [0, 1].", param)
     if isinstance(threshold, dict):
-        scanned = {scan.part for scan in config.scans() if scan.signal == "toxic"}
+        scanned = {scan.part for scan in config.scans() if scan.signal == signal}
         for part in threshold:
             if part not in scanned:
                 raise _invalid(
-                    f"SafeSpansConfig.toxic_threshold sets the {part}, which toxic does not scan.",
-                    "toxic_threshold",
+                    f"SafeSpansConfig.{param} sets the {part}, which {signal} does not scan.",
+                    param,
                 )
 
 
@@ -234,7 +243,7 @@ def _thresholds(
     """Return the threshold of each scan: the config's, else the model's for the scan's task."""
     chosen = {}
     for scan in config.scans():
-        given = config.toxic_threshold if scan.signal == "toxic" else None
+        given = getattr(config, f"{scan.signal}_threshold", None)
         if isinstance(given, dict):
             given = given.get(scan.part)
         if given is None:
@@ -357,9 +366,11 @@ class SafeSpansDetector(BaseDetector):
     """Mark safety spans with a safespans token classifier the caller already holds.
 
     The model reads a pair ``(task line, text)``: the task line of the model card says which job
-    to do, and only the text is labelled. Toxic spans of the request are the card's task P. Each
-    span has ``signal``, ``part`` and the model's hazard label as ``category`` (``S1`` to ``S14``,
-    ``OTHER`` or ``ATTACK``), and its ``score`` is the highest ``1 - p(O)`` of its tokens. A part
+    to do, and only the text is labelled. Toxic spans of the request are the card's task P, attack
+    spans of the request its task A. Each span has ``signal`` (from the task that was run),
+    ``part`` and the model's label as ``category`` (``S1`` to ``S14``, ``OTHER`` or ``ATTACK``, as
+    given, even an attack span labelled with an S-code), and its ``score`` is the highest
+    ``1 - p(O)`` of its tokens. A part
     with no text is skipped, without an error or a warning; an answer is never required.
 
     Construction downloads nothing; :meth:`from_pretrained` loads a model by id or folder. Scoring
