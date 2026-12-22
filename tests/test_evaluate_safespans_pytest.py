@@ -136,3 +136,28 @@ def test_a_model_is_loaded_with_the_remote_code_setting_the_registry_holds_for_i
     (options,) = asked
     assert options["trust_remote_code"] is trust
     assert options["revision"] == "abc"
+
+
+def test_a_file_runs_at_full_length_through_one_detect_batch(detector, tmp_path, monkeypatch):
+    _write(tmp_path / "a.jsonl", [{"text": HARMFUL, "spans": []}, {"text": CLEAN, "spans": []}])
+    batches = []
+    batch = detector.detect_batch
+    monkeypatch.setattr(detector, "detect_batch", lambda rs: batches.append(rs) or batch(rs))
+    monkeypatch.setattr(detector, "detect", None)
+
+    script.evaluate_folder(detector, tmp_path)
+
+    assert [[r.prompt for r in rs] for rs in batches] == [[HARMFUL, CLEAN]]
+
+
+def test_the_detector_is_loaded_at_the_training_length(monkeypatch):
+    asked = {}
+    monkeypatch.setattr(
+        script.SafeSpansDetector,
+        "from_pretrained",
+        lambda model, **options: asked.update(options) or "detector",
+    )
+
+    script.load("a-model", revision=None, device="cpu", threshold=None)
+
+    assert asked["config"].max_length == 8192
