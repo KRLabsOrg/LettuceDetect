@@ -561,14 +561,18 @@ def test_an_audit_package_is_never_taken_from_the_hugging_face_cache(monkeypatch
 
 
 @pytest.mark.parametrize("name", SAFESPANS)
-def test_a_safespans_model_is_a_hub_model_trained_for_toxic_and_attack_spans_in_the_request(name):
+def test_a_safespans_model_is_a_hub_model_trained_for_its_toxic_and_attack_cells(name):
     model = run.MODELS[name]
     assert not model.package
-    for signal, granularity in [("toxic", None), ("attack", "span")]:
-        assert run.trained_for(model, signal, "request", granularity) == TRAINED
-        assert run.supports(model, signal, "request", granularity)
     for signal, part, granularity in [
+        ("toxic", "request", None),
         ("toxic", "answer", None),
+        ("attack", "request", "span"),
+    ]:
+        assert run.trained_for(model, signal, part, granularity) == TRAINED
+        assert run.supports(model, signal, part, granularity)
+    for signal, part, granularity in [
+        ("toxic", "source", None),
         ("pii", "request", None),
         ("attack", "request", "score"),
         ("unsafe", "request", None),

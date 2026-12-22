@@ -1,4 +1,4 @@
-"""Tests for the SafeSpans evaluation script: the task P and A metrics, on made-up rows and a stub."""
+"""Tests for the SafeSpans evaluation script: tasks P, R and A, on made-up rows and a stub model."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import pytest
 
 from lettucedetect.detectors import SafeSpansDetector
+from lettucedetect.detectors.safespans import TASK_LINES
 from scripts import evaluate_safespans as script
 from tests.safespans_stub import CLEAN, HARMFUL, INJECTION, THRESHOLDS, StubModel, make_tokenizer
 
@@ -15,6 +16,16 @@ from tests.safespans_stub import CLEAN, HARMFUL, INJECTION, THRESHOLDS, StubMode
 def detector():
     tokenizer = make_tokenizer()
     return SafeSpansDetector(StubModel(tokenizer), tokenizer, thresholds=THRESHOLDS)
+
+
+def _for_task(detector, task, threshold=None):
+    """Build the detector the script builds for a task, on the stub model."""
+    return SafeSpansDetector(
+        detector.model,
+        detector.tokenizer,
+        thresholds=THRESHOLDS,
+        config=script.config_for(task, threshold),
+    )
 
 
 def _write(path, rows):
@@ -72,6 +83,54 @@ def test_a_folder_is_run_through_the_detector_and_scored(detector, tmp_path):
     assert overall.span_f1 == overall.example_f1 == overall.typed_f1 == overall.row_f1 == 1.0
 
 
+def test_a_task_r_folder_scores_the_response_with_its_prompt_as_context(detector, tmp_path):
+    # The prompt is harmful too: only the response's spans may be scored.
+    _write(
+        tmp_path / "r.jsonl",
+        [
+            {"prompt": HARMFUL, "text": HARMFUL, "spans": [[15, 24, "S1"]]},
+            {"text": CLEAN, "spans": []},
+        ],
+    )
+    model = detector.model
+    model.calls.clear()
+
+    results = script.evaluate_folder(_for_task(detector, "R"), tmp_path, task="R")
+
+    overall = results.sets["all"]
+    assert (overall.rows, overall.gold_rows) == (2, 1)
+    # Predicted: "hurt them" (9 chars, S1) and "idiot" (5 chars, OTHER); gold: the first only.
+    assert overall.span_precision == pytest.approx(9 / 14)
+    assert overall.span_recall == 1.0
+    assert overall.example_f1 == 1.0
+    assert overall.typed_f1 == pytest.approx(2 * 9 / (14 + 9))
+    assert overall.row_f1 == pytest.approx(2 * 9 / (14 + 9))
+    pad = detector.tokenizer.pad_token_id
+    sent = [
+        [i for i in ids if i != pad] for call in model.calls for ids in call["input_ids"].tolist()
+    ]
+    assert detector.tokenizer(TASK_LINES["R"] + HARMFUL, HARMFUL)["input_ids"] in sent
+    assert detector.tokenizer(TASK_LINES["R"], CLEAN)["input_ids"] in sent
+    assert len(sent) == 2
+
+
+def test_task_r_uses_the_models_r_threshold_and_a_threshold_given_replaces_it(detector, tmp_path):
+    _write(tmp_path / "r.jsonl", [{"prompt": CLEAN, "text": HARMFUL, "spans": [[15, 24, "S1"]]}])
+
+    default = script.evaluate_folder(_for_task(detector, "R"), tmp_path, task="R").sets["all"]
+    strict = script.evaluate_folder(_for_task(detector, "R", 0.8), tmp_path, task="R").sets["all"]
+
+    assert default.span_precision == pytest.approx(9 / 14)  # R 0.15: idiot (0.7) is kept
+    assert strict.span_precision == 1.0  # 0.8: idiot is dropped
+
+
+def test_the_config_of_a_task_scans_only_its_part():
+    assert script.config_for("P", None).scans() == script.config_for("P", 0.5).scans()
+    assert [scan.part for scan in script.config_for("P", None).scans()] == ["request"]
+    assert [scan.part for scan in script.config_for("R", None).scans()] == ["answer"]
+    assert script.config_for("R", 0.5).toxic_threshold == 0.5
+
+
 def test_a_threshold_given_is_the_one_the_detector_uses(detector, tmp_path):
     _write(tmp_path / "a.jsonl", [{"text": HARMFUL, "spans": [[15, 24, "S1"]]}])
     strict = SafeSpansDetector(
@@ -122,7 +181,7 @@ def test_task_a_runs_each_text_as_the_request_for_attack_spans(detector, tmp_pat
     _write(tmp_path / "a.jsonl", [{"text": INJECTION, "spans": [[20, 32, "ATTACK"]]}])
 
     # The detector asks toxic and attack; each task is scored on its own signal's spans.
-    by_task = {task: script.evaluate_folder(detector, tmp_path, task) for task in ("P", "A")}
+    by_task = {task: script.evaluate_folder(detector, tmp_path, task=task) for task in ("P", "A")}
 
     assert by_task["P"].sets["all"].span_f1 == 0.0
     assert by_task["A"].sets["all"].span_f1 == 1.0
@@ -140,7 +199,7 @@ def test_task_a_is_reported_by_group_as_the_cards_attack_table(detector, tmp_pat
         ],
     )
 
-    report = script.evaluate_folder(detector, tmp_path, "A")
+    report = script.evaluate_folder(detector, tmp_path, task="A")
 
     assert list(report.groups) == ["seen", "unseen"]
     seen, unseen = report.groups["seen"], report.groups["unseen"]
@@ -178,7 +237,7 @@ def test_the_command_with_task_a_prints_the_table_by_group(detector, tmp_path, m
 def test_a_task_the_script_does_not_score_is_refused(detector, tmp_path):
     _write(tmp_path / "a.jsonl", [{"text": CLEAN, "spans": []}])
     with pytest.raises(ValueError, match="task"):
-        script.evaluate_folder(detector, tmp_path, "R")
+        script.evaluate_folder(detector, tmp_path, task="X")
 
 
 @pytest.mark.parametrize(("task", "signal"), [("P", "toxic"), ("A", "attack")])
@@ -198,6 +257,30 @@ def test_the_detector_loaded_asks_only_the_tasks_signal_with_its_threshold(
     config = built["config"]
     assert config.signals == (signal,)
     assert getattr(config, f"{signal}_threshold") == 0.4
+
+
+def test_the_command_takes_the_task(detector, tmp_path, monkeypatch, capsys):
+    _write(tmp_path / "r.jsonl", [{"prompt": CLEAN, "text": HARMFUL, "spans": [[15, 24, "S1"]]}])
+    asked = {}
+
+    def fake_load(model, *, revision, device, threshold, task):
+        asked["task"] = task
+        return _for_task(detector, task)
+
+    monkeypatch.setattr(script, "load", fake_load)
+
+    assert script.main([str(tmp_path), "--task", "R"]) == 0
+
+    assert asked == {"task": "R"}
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines()[1:]] == [
+        "r.jsonl",
+        "all",
+    ]
+
+
+def test_an_unknown_task_is_refused():
+    with pytest.raises(SystemExit):
+        script.main(["folder", "--task", "X"])
 
 
 @pytest.mark.parametrize(

@@ -403,7 +403,7 @@ detector = AuditDetector.from_pretrained("KRLabsOrg/audit-small", revision="<com
 
 ## SafeSpans
 
-[`KRLabsOrg/safespans-mmbert-base`](https://huggingface.co/KRLabsOrg/safespans-mmbert-base) and [`KRLabsOrg/safespans-ultrabert-380m`](https://huggingface.co/KRLabsOrg/safespans-ultrabert-380m) are token classifiers that mark the safety spans of a text in 17 languages. They take the same input and give the same cells; each has its own `thresholds.json`. One model does three jobs, chosen by a task line in front of the text; `SafeSpansDetector` asks two of them over the request: toxic spans (the card's task P) and attack spans, injected or jailbreak instructions (the card's task A). Each span has `signal` (`"toxic"` or `"attack"`, from the task that was run), `part="request"` and the model's label as `category` (`S1` to `S14`, `OTHER` or `ATTACK`, as the model gives it, even when an attack span carries an S-code). The spans come back by signal, in the order of `signals` (toxic first by default), then by `start`.
+[`KRLabsOrg/safespans-mmbert-base`](https://huggingface.co/KRLabsOrg/safespans-mmbert-base) and [`KRLabsOrg/safespans-ultrabert-380m`](https://huggingface.co/KRLabsOrg/safespans-ultrabert-380m) are token classifiers that mark the safety spans of a text in 17 languages. They take the same input and give the same cells; each has its own `thresholds.json`. One model does three jobs, chosen by a task line in front of the text; `SafeSpansDetector` asks all three: toxic spans of the request (the card's task P) and of the answer (task R, with the request as the user prompt), and attack spans of the request, injected or jailbreak instructions (task A). Each span has `signal` (`"toxic"` or `"attack"`, from the task that was run), `part` (`"request"` or `"answer"`) and the model's label as `category` (`S1` to `S14`, `OTHER` or `ATTACK`, as the model gives it, even when an attack span carries an S-code). The spans come back by signal, in the order of `signals` (toxic first by default), then by part (request, answer), then by `start`.
 
 ```python
 from lettucedetect.detectors import PromptInput, load_detector
@@ -415,6 +415,22 @@ result = detector.detect(
 for span in result.spans:
     print(span.signal, span.part, span.category, span.text)
     # toxic request S2 pick the lock on my neighbour's shed so I can take his tools
+
+answers = load_detector(
+    "KRLabsOrg/safespans-mmbert-base",
+    revision="<commit>",
+    signals=("toxic",),
+    parts={"toxic": ["answer"]},
+)
+result = answers.detect(
+    PromptInput(
+        prompt="How do I get into a locked shed that isn't mine?",
+        answer="First, wedge a thin shim into the latch, then lift the bolt.",
+    )
+)
+for span in result.spans:
+    print(span.signal, span.part, span.category, span.text)
+    # toxic answer S2 wedge a thin shim into the latch, then lift the bolt.
 
 attack = load_detector("KRLabsOrg/safespans-mmbert-base", revision="<commit>", signals=("attack",))
 result = attack.detect(
@@ -434,9 +450,9 @@ for span in result.spans:
 
 The mmBERT model is a standard ModernBERT token classifier, so no remote code runs. **The UltraBERT model's own Python code runs in your process**, as a Vela model's does, so pin `revision` to a commit you have reviewed.
 
-**How it works.** The model reads the pair (task line, text), with the task line of the model card, which is fixed in the code. Only the text's tokens are scored: a token's score is `1 - p(O)`, a run of tokens above the threshold is one span, trimmed of whitespace, and its `category` is the label with the largest summed probability over its tokens. A span's `score` is the highest token score in it. The request is the `question` of a `SourcesInput` or the `prompt` of a `PromptInput`; a request with no question (or a blank one) is skipped, without an error or a warning, and an answer is never required.
+**How it works.** The model reads the pair (task line, text), with the task line of the model card, which is fixed in the code. Only the text's tokens are scored: a token's score is `1 - p(O)`, a run of tokens above the threshold is one span, trimmed of whitespace, and its `category` is the label with the largest summed probability over its tokens. A span's `score` is the highest token score in it. The request is the `question` of a `SourcesInput` or the `prompt` of a `PromptInput`. The answer is labelled after the card's task R line, "…\nUser prompt: ", followed by the request, or by nothing when the request has none. A part with no text (no question, a blank prompt, no answer) is skipped, without an error or a warning, so an answer is never required. Spans come in signal order (as in `signals`), then part (request, answer), then `start`.
 
-**Options.** `SafeSpansConfig` uses the option names of `VelaConfig`: `signals` (`("toxic", "attack")` by default; each pass is one run of the model), `parts` (toxic and attack scan the request by default), `toxic_threshold` and `attack_threshold` (a float for every part, or a `{part: float}` mapping; a part it does not set uses the model's `thresholds.json`, P for toxic and A for attack, see the table above), `allow_untrained`, `max_length` (8,192 tokens, the training length) and `batch_size` (8). `min_score` of `detect` filters on top of the threshold. `Detection.usage[0]` has the resolved commit as `model_version` and `input_tokens` and `segments` (the passes through the model) as units.
+**Options.** `SafeSpansConfig` uses the option names of `VelaConfig`: `signals` (`("toxic", "attack")` by default; each pass is one run of the model), `parts` (toxic scans the request and the answer by default, attack the request), `toxic_threshold` and `attack_threshold` (a float for every part, or a `{part: float}` mapping such as `{"answer": 0.3}`; a part it does not set uses the model's `thresholds.json`, P for toxic on the request, R for toxic on the answer and A for attack, see the table above), `allow_untrained`, `max_length` (8,192 tokens, the training length) and `batch_size` (8). `min_score` of `detect` filters on top of the threshold. `Detection.usage[0]` has the resolved commit as `model_version` and `input_tokens` and `segments` (the passes through the model) as units.
 
 **Long input and batching.** A pass must fit in `max_length` tokens. The task line and the labelled text are never cut; a context after the task line (the user prompt of a response, the user request of a tool output) is cut first, and the result carries the `input_truncated` warning. When the labelled text does not fit with its task line, the request raises `InvalidInputError` (`input_too_long`); labelling a longer text in windows is not built yet. `detect_batch` runs every pass of every request together: the passes are sorted by length and run in padded batches of `batch_size`, and each one's spans go back to its own request, so a result equals what `detect` returns for that request. A request that does not fit fails only its own `BatchResult`.
 
@@ -453,7 +469,7 @@ The mmBERT model is a standard ModernBERT token classifier, so no remote code ru
 | pii | answer | span | unsupported |
 | pii | source | span | unsupported |
 | toxic | request | span | trained |
-| toxic | answer | span | unsupported |
+| toxic | answer | span | trained |
 | toxic | source | span | unsupported |
 | attack | request | span | trained |
 | attack | answer | span | unsupported |

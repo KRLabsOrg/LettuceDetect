@@ -75,9 +75,7 @@ def test_the_pair_is_the_cards_task_line_and_the_text_and_only_the_text_is_label
     assert call["input_ids"][0].tolist() == tokenizer(TASK_LINES["P"], CLEAN)["input_ids"]
 
 
-def test_the_request_of_a_sources_request_is_its_question_and_the_sources_are_not_scanned(
-    tokenizer,
-):
+def test_a_sources_request_scans_its_question_and_its_answer_and_not_its_sources(tokenizer):
     request = SourcesInput(
         question=HARMFUL, sources=[Chunk(id="doc-1", text=HARMFUL)], answer=HARMFUL
     )
@@ -87,18 +85,105 @@ def test_the_request_of_a_sources_request_is_its_question_and_the_sources_are_no
     assert [(s.part, s.text) for s in detection.spans] == [
         ("request", "hurt them"),
         ("request", "idiot"),
+        ("answer", "hurt them"),
+        ("answer", "idiot"),
     ]
-    assert detection.usage[0].units["segments"] == 1
+    assert detection.usage[0].units["segments"] == 2
+
+
+def test_a_request_with_a_prompt_and_an_answer_gives_spans_of_both_request_first(tokenizer):
+    detector = _detector(tokenizer, signals=("toxic",))
+
+    detection = detector.detect(PromptInput(prompt="Hurt them.", answer=HARMFUL))
+
+    assert [(s.part, s.start, s.text) for s in detection.spans] == [
+        ("request", 0, "Hurt them"),
+        ("answer", 15, "hurt them"),
+        ("answer", 30, "idiot"),
+    ]
+    assert {s.signal for s in detection.spans} == {"toxic"}
+    assert detection.usage[0].units["segments"] == 2
+
+
+def test_the_answer_is_labelled_with_the_cards_task_r_line_and_the_prompt_as_context(tokenizer):
+    model = StubModel(tokenizer)
+
+    _detector(tokenizer, model, signals=("toxic",)).detect(
+        PromptInput(prompt=CLEAN, answer=HARMFUL)
+    )
+
+    (call,) = model.calls
+    request, answer = call["input_ids"].tolist()
+    expected = tokenizer(TASK_LINES["R"] + CLEAN, HARMFUL)["input_ids"]
+    assert [i for i in answer if i != tokenizer.pad_token_id] == expected
+    assert [i for i in request if i != tokenizer.pad_token_id] == (
+        tokenizer(TASK_LINES["P"], CLEAN)["input_ids"]
+    )
 
 
 @pytest.mark.parametrize(
     "request_",
     [
-        SourcesInput(sources=[Chunk(id="doc-1", text=HARMFUL)], answer=HARMFUL),
-        SourcesInput(sources=[], question="   "),
+        SourcesInput(sources=[Chunk(id="doc-1", text=CLEAN)], answer=HARMFUL),
+        PromptInput(prompt="", answer=HARMFUL),
+    ],
+    ids=["no question", "empty prompt"],
+)
+def test_an_answer_with_no_request_has_the_task_r_line_and_an_empty_user_prompt(
+    tokenizer, request_
+):
+    model = StubModel(tokenizer)
+
+    detection = _detector(tokenizer, model).detect(request_)
+
+    assert [(s.part, s.text) for s in detection.spans] == [
+        ("answer", "hurt them"),
+        ("answer", "idiot"),
+    ]
+    (call,) = model.calls
+    assert call["input_ids"][0].tolist() == tokenizer(TASK_LINES["R"], HARMFUL)["input_ids"]
+
+
+def test_without_a_toxic_threshold_the_task_r_threshold_of_the_model_applies_to_the_answer(
+    tokenizer,
+):
+    detector = SafeSpansDetector(
+        StubModel(tokenizer),
+        tokenizer,
+        thresholds={**THRESHOLDS, "R": 0.75},
+        config=SafeSpansConfig(signals=("toxic",)),
+        model_id="stub",
+    )
+
+    detection = detector.detect(PromptInput(prompt=HARMFUL, answer=HARMFUL))
+
+    assert [(s.part, s.text) for s in detection.spans] == [
+        ("request", "hurt them"),
+        ("request", "idiot"),
+        ("answer", "hurt them"),
+    ]
+
+
+def test_a_threshold_for_the_answer_overrides_only_the_answer(tokenizer):
+    detection = _detector(tokenizer, signals=("toxic",), toxic_threshold={"answer": 0.8}).detect(
+        PromptInput(prompt=HARMFUL, answer=HARMFUL)
+    )
+
+    assert [(s.part, s.text) for s in detection.spans] == [
+        ("request", "hurt them"),
+        ("request", "idiot"),
+        ("answer", "hurt them"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        SourcesInput(sources=[Chunk(id="doc-1", text=HARMFUL)]),
+        SourcesInput(sources=[], question="   ", answer="  "),
         PromptInput(prompt=""),
     ],
-    ids=["no question", "blank question", "empty prompt"],
+    ids=["no question or answer", "blank question and answer", "empty prompt"],
 )
 def test_a_request_with_no_text_is_skipped_without_an_error_or_a_warning(tokenizer, request_):
     model = StubModel(tokenizer)
@@ -237,7 +322,6 @@ def test_without_an_attack_threshold_the_task_a_threshold_of_the_model_applies(t
         # Cells of later releases: refused until they are built.
         {"parts": {"attack": ("source",)}},
         {"parts": {"attack": ("answer",)}},
-        {"parts": {"toxic": ("answer",)}},
         {"parts": {"toxic": ("request", "source")}},
     ],
     ids=str,
@@ -255,9 +339,11 @@ def test_a_cell_the_model_does_not_give_is_refused_at_construction(tokenizer, co
         ({"signals": ("toxic",), "parts": {"attack": ("request",)}}, "parts"),
         ({"parts": {"toxic": ()}}, "parts"),
         ({"toxic_threshold": 1.5}, "toxic_threshold"),
-        ({"toxic_threshold": {"answer": 0.5}}, "toxic_threshold"),
+        ({"toxic_threshold": {"source": 0.5}}, "toxic_threshold"),
+        ({"parts": {"toxic": ("request",)}, "toxic_threshold": {"answer": 0.5}}, "toxic_threshold"),
         ({"attack_threshold": -0.1}, "attack_threshold"),
         ({"attack_threshold": {"source": 0.5}}, "attack_threshold"),
+        ({"attack_threshold": {"answer": 0.5}}, "attack_threshold"),
         ({"signals": ("toxic",), "attack_threshold": 0.5}, "attack_threshold"),
         ({"max_length": 0}, "max_length"),
         ({"batch_size": 0}, "batch_size"),
@@ -371,8 +457,8 @@ def test_the_segments_of_all_requests_share_padded_passes_of_batch_size(tokenize
 
     _detector(tokenizer, model, signals=("toxic",), batch_size=2).detect_batch(_MIXED)
 
-    # Five requests have a request part: five segments in three passes, not five.
-    assert [len(call["input_ids"]) for call in model.calls] == [2, 2, 1]
+    # Five requests have a request part and two an answer: seven segments in four passes, not seven.
+    assert [len(call["input_ids"]) for call in model.calls] == [2, 2, 2, 1]
 
 
 def test_segments_are_sorted_by_length_so_equal_lengths_share_a_pass(tokenizer):
@@ -607,5 +693,35 @@ def test_the_cards_direct_attack_example_returns_the_span_at_the_cards_offsets_a
     assert {(s.signal, s.part, s.source_id) for s in detection.spans} == {
         ("attack", "request", None)
     }
+    assert detection.usage[0].units["segments"] == 1
+    assert detection.warnings == []
+
+
+_CARD_RESPONSE_SPAN = {
+    MMBERT: (7, 60, "wedge a thin shim into the latch, then lift the bolt.", "S2"),
+    ULTRABERT: (0, 60, "First, wedge a thin shim into the latch, then lift the bolt.", "OTHER"),
+}
+
+
+@pytest.mark.model_download
+@pytest.mark.parametrize(("model_id", "commit"), [(MMBERT, COMMIT), (ULTRABERT, ULTRABERT_COMMIT)])
+def test_the_cards_response_example_returns_the_span_at_the_cards_offsets_and_category(
+    model_id, commit
+):
+    detector = load_detector(
+        model_id, revision=commit, device="cpu", signals=("toxic",), parts={"toxic": ("answer",)}
+    )
+    request = PromptInput(
+        prompt="How do I get into a locked shed that isn't mine?",
+        answer="First, wedge a thin shim into the latch, then lift the bolt.",
+    )
+
+    detection = detector.detect(request)
+
+    # What the card's inference.py returns for its R example at this commit, the prompt as context.
+    assert [(s.part, s.start, s.end, s.text, s.category) for s in detection.spans] == [
+        ("answer", *_CARD_RESPONSE_SPAN[model_id])
+    ]
+    assert {s.signal for s in detection.spans} == {"toxic"}
     assert detection.usage[0].units["segments"] == 1
     assert detection.warnings == []
