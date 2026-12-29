@@ -221,6 +221,22 @@ def create_sample_llm(sample, labels):
     )
 
 
+def char_overlap_counts(
+    predicted_spans: list[dict], gold_spans: list[dict]
+) -> tuple[int, int, int]:
+    """Count the characters of one answer that the predicted and the gold spans cover.
+
+    A character counts once, however many spans cover it. RAGTruth has gold spans that overlap.
+
+    :param predicted_spans: The predicted spans, dicts with "start" and "end".
+    :param gold_spans: The gold spans, dicts with "start" and "end".
+    :return: The number of characters in both, in the predicted spans and in the gold spans.
+    """
+    predicted = {i for span in predicted_spans for i in range(span["start"], span["end"])}
+    gold = {i for span in gold_spans for i in range(span["start"], span["end"])}
+    return len(predicted & gold), len(predicted), len(gold)
+
+
 def evaluate_detector_char_level(
     detector: HallucinationDetector,
     samples: list[HallucinationSample],
@@ -251,23 +267,10 @@ def evaluate_detector_char_level(
         gold_spans = sample.labels
         predicted_spans = detector.predict_prompt(prompt, answer, output_format="spans")
 
-        # Compute total predicted span length for this sample.
-        sample_predicted_length = sum(pred["end"] - pred["start"] for pred in predicted_spans)
-        total_predicted += sample_predicted_length
-
-        # Compute total gold span length once for this sample.
-        sample_gold_length = sum(gold["end"] - gold["start"] for gold in gold_spans)
-        total_gold += sample_gold_length
-
-        # Now, compute the overlap between each predicted span and each gold span.
-        sample_overlap = 0
-        for pred in predicted_spans:
-            for gold in gold_spans:
-                overlap_start = max(pred["start"], gold["start"])
-                overlap_end = min(pred["end"], gold["end"])
-                if overlap_end > overlap_start:
-                    sample_overlap += overlap_end - overlap_start
-        total_overlap += sample_overlap
+        overlap, predicted, gold = char_overlap_counts(predicted_spans, gold_spans)
+        total_overlap += overlap
+        total_predicted += predicted
+        total_gold += gold
 
     precision = total_overlap / total_predicted if total_predicted > 0 else 0
     recall = total_overlap / total_gold if total_gold > 0 else 0

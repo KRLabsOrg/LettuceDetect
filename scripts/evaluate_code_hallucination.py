@@ -27,6 +27,7 @@ from sklearn.metrics import auc, classification_report, precision_recall_fscore_
 from tqdm import tqdm
 
 from lettucedetect.datasets.hallucination_dataset import HallucinationSample
+from lettucedetect.models.evaluator import char_overlap_counts
 
 # Simpler prompt for code hallucination detection (no structured output dependency)
 CODE_HALLUCINATION_PROMPT = Template("""<task>
@@ -168,15 +169,10 @@ def evaluate_char_level(
         predicted_spans = predict_with_llm(client, model, sample.prompt, sample.answer, temperature)
         gold_spans = sample.labels
 
-        total_predicted += sum(p["end"] - p["start"] for p in predicted_spans)
-        total_gold += sum(g["end"] - g["start"] for g in gold_spans)
-
-        for pred in predicted_spans:
-            for gold in gold_spans:
-                overlap_start = max(pred["start"], gold["start"])
-                overlap_end = min(pred["end"], gold["end"])
-                if overlap_end > overlap_start:
-                    total_overlap += overlap_end - overlap_start
+        overlap, predicted, gold = char_overlap_counts(predicted_spans, gold_spans)
+        total_overlap += overlap
+        total_predicted += predicted
+        total_gold += gold
 
         time.sleep(0.5)  # Rate limit
 
