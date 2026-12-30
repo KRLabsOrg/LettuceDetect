@@ -54,6 +54,7 @@ All notable changes to LettuceDetect are documented here.
 - `pydantic`, `httpx`, `packaging` and `typing_extensions` are now required dependencies
 
 ### Fixed
+- Character-level evaluation used to count a character once per overlapping span, so precision and F1 could exceed 1.0; each character now counts once. Scores on data with overlapping gold spans, such as RAGTruth, change slightly
 - Claude Code Stop hook: `--min-confidence` above `0.0` no longer drops every span in `--llm-model` mode. Unscored spans are kept, matching `BaseDetector._filter_spans_by_confidence` (#117, thanks @Clannad47)
 - A batch call with different numbers of prompts and answers used to drop the extra items silently in some detectors; every detector now raises (#113, #122, thanks @c71qu3 and @YassinNouh21)
 - The generic LLM judge is now asked to list spans in answer order, with one item per occurrence of a repeated text, so repeated span texts map to the right occurrences (#85, thanks @kocaemre)
