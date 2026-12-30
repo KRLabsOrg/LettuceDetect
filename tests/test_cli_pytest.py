@@ -30,6 +30,17 @@ class TestReadSource:
         result = _read_source("/nonexistent/path/that/does/not/exist.txt")
         assert result == "/nonexistent/path/that/does/not/exist.txt"
 
+    def test_returns_literal_too_long_to_be_a_file_name(self) -> None:
+        """Literal text longer than the file name limit of the OS is returned as-is."""
+        text = "The Eiffel Tower is in Paris. " * 200
+        assert _read_source(text) == text
+
+    def test_unreadable_path_still_raises(self) -> None:
+        """Only the file name limit means literal text; other OS errors are not hidden."""
+        with patch.object(Path, "is_file", side_effect=PermissionError(13, "Permission denied")):
+            with pytest.raises(PermissionError):
+                _read_source("private/context.txt")
+
     def test_stdin_sentinel_uses_stdin_text_arg(self) -> None:
         """When value is '-' and stdin_text is provided, stdin_text is returned."""
         assert _read_source("-", stdin_text="piped content") == "piped content"

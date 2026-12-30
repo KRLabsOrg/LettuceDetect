@@ -21,6 +21,7 @@ Example usage::
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import sys
 from pathlib import Path
@@ -43,9 +44,14 @@ def _read_source(value: str, stdin_text: str | None = None) -> str:
             return stdin_text
         return sys.stdin.read()
     path = Path(value)
-    if path.is_file():
-        return path.read_text(encoding="utf-8")
-    return value
+    try:
+        is_file = path.is_file()
+    except OSError as exc:
+        # Python 3.13 and older raise here for text longer than a file name can be.
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
+        is_file = False
+    return path.read_text(encoding="utf-8") if is_file else value
 
 
 def _build_parser() -> argparse.ArgumentParser:
